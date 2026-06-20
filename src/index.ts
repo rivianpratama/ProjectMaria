@@ -59,6 +59,7 @@ interface PendingChat {
   messages: PendingMessage[];
   timer: NodeJS.Timeout | null;
   isTyping: boolean;
+  isProcessing: boolean;
   agentClient: { chat: typeof chat, getGroupChatAction: typeof getGroupChatAction, getTextForEffect: typeof getTextForEffect, generateImage: typeof generateImage };
 }
 
@@ -127,23 +128,37 @@ async function processPendingChat(chatId: string) {
   const pending = pendingChats.get(chatId);
   if (!pending) return;
 
+  if (pending.isProcessing) {
+    return;
+  }
+
   if (pending.isTyping || userTypingState.get(chatId)) {
     startDebounceTimer(chatId);
     return;
   }
 
-  // Clear from map so new messages start a fresh buffer
-  pendingChats.delete(chatId);
+  if (pending.messages.length === 0) {
+    pendingChats.delete(chatId);
+    return;
+  }
 
-  // Combine all messages
-  const combinedText = pending.messages.map(m => m.text).filter(Boolean).join('\n\n');
-  const combinedImages = pending.messages.flatMap(m => m.images);
-  const combinedAudio = pending.messages.flatMap(m => m.audio);
-
-  // Use metadata from the latest message
-  const lastMsg = pending.messages[pending.messages.length - 1];
+  pending.isProcessing = true;
 
   try {
+    await waitForUserQuiet(chatId);
+
+    const messagesToProcess = pending.messages.splice(0);
+    if (messagesToProcess.length === 0) {
+      return;
+    }
+
+    // Combine all currently queued messages into one agent prompt.
+    const combinedText = messagesToProcess.map(m => m.text).filter(Boolean).join('\n\n');
+    const combinedImages = messagesToProcess.flatMap(m => m.images);
+    const combinedAudio = messagesToProcess.flatMap(m => m.audio);
+    const lastMsg = messagesToProcess[messagesToProcess.length - 1];
+
+    console.log(`[main] Processing ${messagesToProcess.length} queued message${messagesToProcess.length === 1 ? '' : 's'} as one prompt`);
     await processMessage(
       pending.agentClient,
       chatId,
@@ -158,6 +173,13 @@ async function processPendingChat(chatId: string) {
     );
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
+  } finally {
+    pending.isProcessing = false;
+    if (pending.messages.length > 0) {
+      startDebounceTimer(chatId);
+    } else {
+      pendingChats.delete(chatId);
+    }
   }
 }
 
@@ -171,7 +193,7 @@ function startDebounceTimer(chatId: string) {
 
   pending.timer = setTimeout(() => {
     pending.timer = null;
-    if (!pending.isTyping) {
+    if (!pending.isTyping && !pending.isProcessing) {
       processPendingChat(chatId);
     }
   }, USER_REPLY_WAIT_MS);
@@ -367,6 +389,7 @@ const createAgentWebhookHandler = (agentClient: { chat: typeof chat, getGroupCha
           messages: [],
           timer: null,
           isTyping: userTypingState.get(chatId) || false,
+          isProcessing: false,
           agentClient
         });
       }
