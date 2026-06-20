@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import {
   WebhookEvent,
   isMessageReceivedEvent,
+  isTypingIndicatorStartedEvent,
+  isTypingIndicatorStoppedEvent,
   extractTextContent,
   extractImageUrls,
   extractAudioUrls,
@@ -16,7 +18,9 @@ export interface MessageHandler {
   (chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService): Promise<void>;
 }
 
-export function createWebhookHandler(onMessage: MessageHandler) {
+export type TypingHandler = (chatId: string) => Promise<void>;
+
+export function createWebhookHandler(onMessage: MessageHandler, onTypingStarted?: TypingHandler, onTypingStopped?: TypingHandler) {
   // Bot numbers this agent runs on (comma-separated, supports multiple)
   // If not set, responds to messages to any number
   const botNumbers = process.env.LINQ_AGENT_BOT_NUMBERS?.split(',').map(p => p.trim()).filter(Boolean) || [];
@@ -34,6 +38,40 @@ export function createWebhookHandler(onMessage: MessageHandler) {
     // Acknowledge receipt immediately
     res.status(200).json({ received: true });
 
+    // Process chat.typing_indicator.started events
+    if (isTypingIndicatorStartedEvent(event) && onTypingStarted) {
+      const payload = event.data as any;
+      const chat_id = payload?.chat_id || payload?.chat?.id;
+      
+      console.log(`[webhook] typing started payload:`, JSON.stringify(payload));
+      
+      if (chat_id) {
+        try {
+          await onTypingStarted(chat_id);
+        } catch (error) {
+          console.error(`[webhook] Error handling typing started:`, error);
+        }
+      }
+      return;
+    }
+
+    // Process chat.typing_indicator.stopped events
+    if (isTypingIndicatorStoppedEvent(event) && onTypingStopped) {
+      const payload = event.data as any;
+      const chat_id = payload?.chat_id || payload?.chat?.id;
+      
+      console.log(`[webhook] typing stopped payload:`, JSON.stringify(payload));
+      
+      if (chat_id) {
+        try {
+          await onTypingStopped(chat_id);
+        } catch (error) {
+          console.error(`[webhook] Error handling typing stopped:`, error);
+        }
+      }
+      return;
+    }
+
     // Process message.received events
     if (isMessageReceivedEvent(event)) {
       // Debug: log full webhook payload (only in development)
@@ -41,7 +79,22 @@ export function createWebhookHandler(onMessage: MessageHandler) {
         console.log(`[webhook] Full payload:`, JSON.stringify(event, null, 2));
       }
 
-      const { chat_id, from, recipient_phone, message, service } = event.data;
+      // Safely extract properties from the actual Linq V3 payload structure
+      const payload = event.data as any;
+      const chat_id = payload?.chat?.id;
+      const recipient_phone = payload?.chat?.owner_handle?.handle;
+      const from = payload?.sender_handle?.handle;
+      const is_from_me = payload?.sender_handle?.is_me;
+      const message_id = payload?.id;
+      const parts = payload?.parts || [];
+      const service = payload?.service;
+      const incomingEffect = payload?.effect;
+      const incomingReplyTo = payload?.reply_to;
+
+      if (!chat_id || !from) {
+        console.log(`[webhook] Missing critical fields (chat_id or from). Payload format mismatch.`);
+        return;
+      }
 
       // Only process messages sent to this bot's phone numbers
       if (botNumbers.length > 0 && !botNumbers.includes(recipient_phone)) {
@@ -50,7 +103,7 @@ export function createWebhookHandler(onMessage: MessageHandler) {
       }
 
       // Skip messages from ourselves
-      if (event.data.is_from_me) {
+      if (is_from_me) {
         console.log(`[webhook] Skipping own message`);
         return;
       }
@@ -67,11 +120,9 @@ export function createWebhookHandler(onMessage: MessageHandler) {
         return;
       }
 
-      const text = extractTextContent(message.parts);
-      const images = extractImageUrls(message.parts);
-      const audio = extractAudioUrls(message.parts);
-      const incomingEffect = message.effect;
-      const incomingReplyTo = message.reply_to;
+      const text = extractTextContent(parts);
+      const images = extractImageUrls(parts);
+      const audio = extractAudioUrls(parts);
 
       if (!text.trim() && images.length === 0 && audio.length === 0) {
         console.log(`[webhook] Skipping empty message`);
@@ -87,7 +138,7 @@ export function createWebhookHandler(onMessage: MessageHandler) {
       console.log(`[webhook] Message from ${from}: "${text.substring(0, 50)}..."${mediaInfo ? ` [${mediaInfo}]` : ''}${effectInfo}${replyInfo}`);
 
       try {
-        await onMessage(chat_id, from, text, message.id, images, audio, incomingEffect, incomingReplyTo, service);
+        await onMessage(chat_id, from, text, message_id, images, audio, incomingEffect, incomingReplyTo, service);
       } catch (error) {
         console.error(`[webhook] Error handling message:`, error);
       }

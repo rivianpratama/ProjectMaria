@@ -666,7 +666,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
     // Add assistant response to history (only text part, strip --- delimiters for cleaner context)
     // Note: image generation is handled separately in index.ts after sending text first
     if (textResponse) {
-      const historyMessage = textResponse.split('---').map(m => m.trim()).filter(m => m).join(' ');
+      const historyMessage = textResponse.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(m => m).join(' ');
       await addMessage(chatId, 'assistant', historyMessage);
     } else if (effect) {
       // Save effect-only responses so Claude knows what it did (prevents effect loops)

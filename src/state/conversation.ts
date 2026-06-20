@@ -23,6 +23,10 @@ interface ConversationRecord {
   ttl: number;
 }
 
+// In-memory fallback stores
+const fallbackConversations = new Map<string, StoredMessage[]>();
+const fallbackUserProfiles = new Map<string, UserProfile>();
+
 export async function getConversation(chatId: string): Promise<StoredMessage[]> {
   try {
     const result = await docClient.send(new GetCommand({
@@ -35,14 +39,18 @@ export async function getConversation(chatId: string): Promise<StoredMessage[]> 
     const record = result.Item as ConversationRecord;
     return record.messages || [];
   } catch (error) {
-    console.error('[conversation] Error getting conversation:', error);
-    return [];
+    if (error instanceof Error && error.name === 'CredentialsProviderError') {
+      console.warn('[conversation] DynamoDB unavailable (no credentials). Falling back to in-memory database for getConversation.');
+    } else {
+      console.error('[conversation] Error getting conversation from DynamoDB. Falling back to in-memory database.', error);
+    }
+    return fallbackConversations.get(chatId) || [];
   }
 }
 
 export async function addMessage(chatId: string, role: 'user' | 'assistant', content: string, handle?: string): Promise<void> {
   try {
-    // Get existing conversation
+    // Get existing conversation (this will gracefully fallback to memory if DynamoDB is unavailable)
     const messages = await getConversation(chatId);
 
     // Add new message with optional sender handle
@@ -57,15 +65,20 @@ export async function addMessage(chatId: string, role: 'user' | 'assistant', con
 
     const now = Math.floor(Date.now() / 1000);
 
-    await docClient.send(new PutCommand({
-      TableName: TABLE_NAME,
-      Item: {
-        pk: `CHAT#${chatId}`,
-        messages: trimmedMessages,
-        lastActive: now,
-        ttl: now + CONVERSATION_TTL_SECONDS,
-      },
-    }));
+    try {
+      await docClient.send(new PutCommand({
+        TableName: TABLE_NAME,
+        Item: {
+          pk: `CHAT#${chatId}`,
+          messages: trimmedMessages,
+          lastActive: now,
+          ttl: now + CONVERSATION_TTL_SECONDS,
+        },
+      }));
+    } catch (dbError) {
+      // Fallback: save to in-memory store
+      fallbackConversations.set(chatId, trimmedMessages);
+    }
   } catch (error) {
     console.error('[conversation] Error adding message:', error);
   }
@@ -78,13 +91,14 @@ export async function clearConversation(chatId: string): Promise<void> {
       Key: { pk: `CHAT#${chatId}` },
     }));
   } catch (error) {
-    console.error('[conversation] Error clearing conversation:', error);
+    fallbackConversations.delete(chatId);
   }
 }
 
 // Not really needed with DynamoDB (TTL handles cleanup), but keep for compatibility
 export async function clearAllConversations(): Promise<void> {
   console.log('[conversation] clearAllConversations not implemented for DynamoDB');
+  fallbackConversations.clear();
 }
 
 // ============================================================================
@@ -116,8 +130,7 @@ export async function getUserProfile(handle: string): Promise<UserProfile | null
       lastSeen: result.Item.lastSeen,
     };
   } catch (error) {
-    console.error('[conversation] Error getting user profile:', error);
-    return null;
+    return fallbackUserProfiles.get(handle) || null;
   }
 }
 
@@ -139,12 +152,16 @@ export async function updateUserProfile(
       // No TTL - user profiles persist forever
     };
 
-    await docClient.send(new PutCommand({
-      TableName: TABLE_NAME,
-      Item: profile,
-    }));
-
-    console.log(`[conversation] Updated profile for ${handle}: name=${profile.name}, facts=${profile.facts.length}`);
+    try {
+      await docClient.send(new PutCommand({
+        TableName: TABLE_NAME,
+        Item: profile,
+      }));
+      console.log(`[conversation] Updated profile for ${handle}: name=${profile.name}, facts=${profile.facts.length}`);
+    } catch (dbError) {
+      fallbackUserProfiles.set(handle, profile);
+      console.log(`[conversation] (Fallback) Updated profile for ${handle}: name=${profile.name}, facts=${profile.facts.length}`);
+    }
   } catch (error) {
     console.error('[conversation] Error updating user profile:', error);
   }
@@ -196,7 +213,8 @@ export async function clearUserProfile(handle: string): Promise<boolean> {
     console.log(`[conversation] Cleared profile for ${handle}`);
     return true;
   } catch (error) {
-    console.error('[conversation] Error clearing user profile:', error);
-    return false;
+    const deleted = fallbackUserProfiles.delete(handle);
+    if (deleted) console.log(`[conversation] (Fallback) Cleared profile for ${handle}`);
+    return deleted;
   }
 }

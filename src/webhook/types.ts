@@ -63,6 +63,28 @@ export function isMessageReceivedEvent(event: WebhookEvent): event is MessageRec
   return event.event_type === 'message.received';
 }
 
+export interface TypingIndicatorStartedEvent extends WebhookEvent {
+  event_type: 'chat.typing_indicator.started';
+  data: {
+    chat_id: string;
+  };
+}
+
+export interface TypingIndicatorStoppedEvent extends WebhookEvent {
+  event_type: 'chat.typing_indicator.stopped';
+  data: {
+    chat_id: string;
+  };
+}
+
+export function isTypingIndicatorStartedEvent(event: WebhookEvent): event is TypingIndicatorStartedEvent {
+  return event.event_type === 'chat.typing_indicator.started';
+}
+
+export function isTypingIndicatorStoppedEvent(event: WebhookEvent): event is TypingIndicatorStoppedEvent {
+  return event.event_type === 'chat.typing_indicator.stopped';
+}
+
 export function extractTextContent(parts: MessagePart[]): string {
   return parts
     .filter((part): part is TextPart => part.type === 'text')
