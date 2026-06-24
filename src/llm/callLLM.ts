@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS } from './models.js';
+import { record } from '../diagnostics/trace.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef } from './types.js';
 
 const anthropic = new Anthropic();
@@ -131,15 +132,33 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
  * failure, falls back to OpenRouter when configured.
  */
 export async function callLLM(req: LlmRequest): Promise<LlmResult> {
+  const start = Date.now();
+  let result: LlmResult;
   try {
-    return await callAnthropic(req);
+    result = await callAnthropic(req);
   } catch (err) {
     if (openrouter && shouldFallback(err)) {
       console.warn(`[llm] Anthropic call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to OpenRouter`);
-      return await callOpenRouter(req);
+      result = await callOpenRouter(req);
+    } else {
+      record({
+        type: 'llm', role: req.role, label: req.trace?.label,
+        chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+        system: req.system, messages: req.messages, response: `ERROR: ${(err as Error)?.message ?? err}`,
+        latencyMs: Date.now() - start,
+      });
+      throw err;
     }
-    throw err;
   }
+  record({
+    type: 'llm', role: req.role, label: req.trace?.label,
+    chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+    provider: result.provider, model: result.model,
+    system: req.system, messages: req.messages,
+    response: result.text, toolCalls: result.toolCalls.map(t => ({ name: t.name, input: t.input })),
+    latencyMs: Date.now() - start,
+  });
+  return result;
 }
 
 export type { LlmRequest, LlmResult } from './types.js';

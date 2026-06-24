@@ -105,6 +105,7 @@ const KIND_TOOLS: Record<TaskKind, string[]> = {
   email_draft: ['draft_email', 'search_deal_emails', 'get_deal_facts'],
   client_history: ['client_history', 'search_deal_emails'],
   vision_escalation: [],
+  general: [], // arbitrary reasoning driven by the Convo-authored meta-prompt; no tools
 };
 
 export function toolsForKind(kind: TaskKind): LlmToolDef[] {

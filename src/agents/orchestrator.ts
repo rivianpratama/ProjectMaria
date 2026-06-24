@@ -2,6 +2,7 @@ import { callLLM } from '../llm/callLLM.js';
 import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
+import { record } from '../diagnostics/trace.js';
 import type { OpsTask, OpsResult } from './types.js';
 
 const CONVO_CONTEXT = loadContext('convo');
@@ -25,6 +26,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
       system: CONVO_CONTEXT,
       maxTokens: 700,
       messages: [{ role: 'user', content: instruction }],
+      trace: { taskId: result.taskId, label: 'convo:followup' },
     });
     return res.text || result.summary;
   } catch (err) {
@@ -42,6 +44,10 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
   try {
+    record({
+      type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+      label: `delegate:${task.kind}`, detail: { request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint },
+    });
     const result = await runTask(task);
 
     if (result.status === 'needs_auth' && !result.authUrl) {

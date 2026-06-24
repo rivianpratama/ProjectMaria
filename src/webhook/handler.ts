@@ -20,6 +20,22 @@ export interface MessageHandler {
 
 export type TypingHandler = (chatId: string) => Promise<void>;
 
+// Drop duplicate webhook deliveries (Linq may retry). Bounded FIFO of seen ids.
+const seenEvents = new Set<string>();
+const seenOrder: string[] = [];
+const SEEN_CAP = 2000;
+function alreadySeen(eventId: string | undefined): boolean {
+  if (!eventId) return false;
+  if (seenEvents.has(eventId)) return true;
+  seenEvents.add(eventId);
+  seenOrder.push(eventId);
+  if (seenOrder.length > SEEN_CAP) {
+    const old = seenOrder.shift();
+    if (old) seenEvents.delete(old);
+  }
+  return false;
+}
+
 export function createWebhookHandler(onMessage: MessageHandler, onTypingStarted?: TypingHandler, onTypingStopped?: TypingHandler) {
   // Bot numbers this agent runs on (comma-separated, supports multiple)
   // If not set, responds to messages to any number
@@ -37,6 +53,12 @@ export function createWebhookHandler(onMessage: MessageHandler, onTypingStarted?
 
     // Acknowledge receipt immediately
     res.status(200).json({ received: true });
+
+    // Drop duplicate deliveries (idempotency on event_id).
+    if (alreadySeen(event.event_id)) {
+      console.log(`[webhook] Skipping duplicate event ${event.event_id}`);
+      return;
+    }
 
     // Process chat.typing_indicator.started events
     if (isTypingIndicatorStartedEvent(event) && onTypingStarted) {

@@ -34,6 +34,14 @@ export interface LlmRequest {
   temperature?: number;
   enableWebSearch?: boolean; // Anthropic-only; dropped on OpenRouter fallback
   modelOverride?: string;
+  trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
+}
+
+export interface TraceTag {
+  chatId?: string;
+  handle?: string;
+  taskId?: string;
+  label?: string;
 }
 
 export interface LlmResult {

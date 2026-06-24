@@ -6,6 +6,7 @@ import type {
   StoredMessage, UserProfile, Deal, Property, Contact, Deadline, Reminder,
   GmailToken, OAuthState, Workflow,
 } from './types.js';
+import type { AgentMemory } from './repositories/memory.js';
 
 export const mem = {
   // chatId -> messages (also tracks lastActive for TTL emulation)
@@ -21,4 +22,5 @@ export const mem = {
   gmailTokens: new Map<string, GmailToken>(),
   oauthState: new Map<string, OAuthState>(),
   workflows: new Map<string, Workflow>(),
+  agentMemory: new Map<string, AgentMemory>(),
 };

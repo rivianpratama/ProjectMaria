@@ -12,7 +12,10 @@ function buildTaskPrompt(task: OpsTask): string {
     task.addressHint ? `address hint: ${task.addressHint}` : '',
     task.dealHint ? `deal hint: ${task.dealHint}` : '',
   ].filter(Boolean).join('\n');
-  return `Agent handle: ${task.agentHandle}\nTask kind: ${task.kind}\n${hints}\n\nThe agent asked: "${task.request}"\n\nGather what you need with the tools, persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
+  const meta = task.metaPrompt
+    ? `\nBrief from the front-line assistant (your primary instruction):\n${task.metaPrompt}\n`
+    : '';
+  return `Agent handle: ${task.agentHandle}\nTask kind: ${task.kind}\n${hints}${meta}\nThe agent asked: "${task.request}"\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
 }
 
 /** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic. */
@@ -24,7 +27,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
       ...(task.imageUrls ?? []).map((url): LlmContentBlock => ({ type: 'image', url })),
     ];
     try {
-      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, maxTokens: 1024, messages: [{ role: 'user', content }] });
+      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, maxTokens: 1024, messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
       return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'could not read the photo' };
     } catch (err) {
       console.error('[ops] vision_escalation failed', err);
@@ -37,7 +40,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
-      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, tools, messages });
+      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, tools, messages, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
 
       if (res.toolCalls.length === 0) {
         return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'no result' };
@@ -59,7 +62,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
       });
     }
     // Ran out of steps — ask for a best-effort summary with no tools.
-    const final = await callLLM({ role: 'ops', system: OPS_CONTEXT, messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }] });
+    const final = await callLLM({ role: 'ops', system: OPS_CONTEXT, messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
     return { taskId: task.id, kind: task.kind, status: 'ok', summary: final.text ?? 'no result' };
   } catch (err) {
     console.error('[ops] runTask failed', err);

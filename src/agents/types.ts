@@ -8,7 +8,8 @@ export type TaskKind =
   | 'contact_enrich'     // S3 identify a contact
   | 'email_draft'        // S7 draft a message
   | 'client_history'     // S8 prior deals / last contact / timeline
-  | 'vision_escalation'; // S4 hard photo read escalated to Opus
+  | 'vision_escalation'  // S4 hard photo read escalated to Opus
+  | 'general';           // arbitrary substantive reasoning, driven by a meta-prompt (no tools)
 
 export interface OpsTask {
   id: string;
@@ -16,6 +17,7 @@ export interface OpsTask {
   agentHandle: string;
   kind: TaskKind;
   request: string;          // the user's underlying ask, verbatim or distilled
+  metaPrompt?: string;      // Convo-authored instruction for Ops (what's needed + relevant context)
   addressHint?: string;
   dealHint?: string;
   imageUrls?: string[];

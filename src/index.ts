@@ -9,6 +9,7 @@ import { runOpsAndFollowUp } from './agents/orchestrator.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
 import { startSweeper } from './pipeline/sweeper.js';
+import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import type { OpsTask } from './agents/types.js';
 
 // Clean up LLM response formatting quirks before sending
@@ -507,6 +508,9 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
 // Gmail per-user OAuth callback (consent link is generated in chat by Maria).
 app.use(createOAuthRouter({ sendFollowUp, runDeferredTask }));
 
+// In-app prompt diagnostics dashboard (guarded by DEBUG_TOKEN / localhost).
+app.use(createDiagnosticsRouter());
+
 // Primary webhook — Maria (Convo agent, delegates to Ops). The casts bridge each
 // agent's concrete client to the relaxed AgentClient contract.
 app.post('/webhook', createAgentWebhookHandler(convoClient as unknown as AgentClient));
@@ -529,6 +533,7 @@ app.listen(PORT, () => {
 ║    POST /webhook                 - Maria (Convo→Ops)   ║
 ║    POST /webhook/deepseek        - legacy persona      ║
 ║    GET  /oauth/google/callback   - Gmail OAuth         ║
+║    GET  /debug                   - Prompt diagnostics  ║
 ║    GET  /health                  - Health check        ║
 ║                                                       ║
 ║  Next steps:                                          ║

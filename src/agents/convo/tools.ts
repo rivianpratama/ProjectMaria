@@ -42,23 +42,41 @@ export const REMEMBER_USER_TOOL: LlmToolDef = {
 export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   name: 'delegate_to_ops',
   description: [
-    'Hand a task to the Ops engine for deep work. Use this whenever the answer needs Gmail, DealMachine, or cross-deal data.',
-    'You will NOT get the answer this turn — so you MUST also write a short, warm holding text now (e.g. "on it, pulling that up 👍").',
-    'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or chit-chat — answer those yourself.',
+    'Hand a task to the Ops engine (a deliberate, powerful model) for deep work. Use whenever the answer needs Gmail, DealMachine, or cross-deal data,',
+    'OR when a request is substantive enough that careful reasoning would help (use kind "general" for those).',
+    'You will NOT get the answer this turn — so you MUST also write a short, warm holding text now (e.g. "on it, give me a sec 👍").',
+    'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat — answer those yourself, like a person would.',
   ].join(' '),
   inputSchema: {
     type: 'object',
     properties: {
       kind: {
         type: 'string',
-        enum: ['property_lookup', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'vision_escalation'],
-        description: 'property_lookup=DealMachine specs; contract_intel=contract/PDF facts from Gmail; pipeline_view=deadlines/status across deals; party_map=who is on a deal; contact_enrich=identify a number/person; email_draft=write a message; client_history=past deals/contact; vision_escalation=hard/safety photo read.',
+        enum: ['property_lookup', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'vision_escalation', 'general'],
+        description: 'property_lookup=DealMachine specs; contract_intel=contract/PDF facts from Gmail; pipeline_view=deadlines/status across deals; party_map=who is on a deal; contact_enrich=identify a number/person; email_draft=write a message; client_history=past deals/contact; vision_escalation=hard/safety photo read; general=any substantive request with no specific tool (Ops reasons from your meta_prompt).',
       },
       request: { type: 'string', description: "The agent's underlying ask, distilled." },
+      meta_prompt: {
+        type: 'string',
+        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the agent actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything — be specific and human, not a template.",
+      },
       address: { type: 'string', description: 'Property address if one was mentioned.' },
       deal_ref: { type: 'string', description: 'Deal nickname/reference if mentioned (e.g. "the Johnson deal").' },
     },
     required: ['kind', 'request'],
+  },
+};
+
+export const SET_PREFERENCE_TOOL: LlmToolDef = {
+  name: 'set_preference',
+  description: "Record a durable preference or onboarding fact about the agent. Use for things like declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, or communication style. Persisted and remembered across conversations. You usually also write a normal text reply.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      key: { type: 'string', description: "e.g. gmail_declined, commission_split, brokerage, market_area, preferred_lender, preferred_title, comms_style" },
+      value: { description: 'The value (string, number, or boolean).' },
+    },
+    required: ['key', 'value'],
   },
 };
 

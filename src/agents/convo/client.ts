@@ -4,10 +4,12 @@ import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
-  REQUEST_GMAIL_ACCESS_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL,
+  REQUEST_GMAIL_ACCESS_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
+import { getPreference, setPreference } from '../../db/repositories/memory.js';
+import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
   addUserFact, clearUserProfile, UserProfile, StoredMessage,
@@ -58,7 +60,7 @@ function emptyExtras() {
   };
 }
 
-function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean): string {
+function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
   let prompt = CONVO_CONTEXT;
 
   if (chatContext?.senderHandle) {
@@ -73,7 +75,16 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
     }
   }
 
-  prompt += `\n\n## Gmail status\nGmail is ${gmailConnected ? 'CONNECTED — you can delegate email/contract tasks.' : 'NOT connected yet — when a task needs their email, call request_gmail_access and ask them to tap the link.'}`;
+  if (gmailConnected) {
+    prompt += `\n\n## Gmail status\nGmail is CONNECTED — you can delegate email/contract tasks.`;
+  } else if (gmailDeclined) {
+    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up again on your own. Only if a request genuinely needs their email, gently note it's required and offer the link once more — otherwise stay quiet about it.`;
+  } else {
+    prompt += `\n\n## Gmail status\nGmail is NOT connected yet. You may offer to connect it ONCE (call request_gmail_access). If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
+  }
+
+  // Durable memory + recent/active-deal context (the agent's profile injected each turn).
+  if (contextBlock) prompt += `\n\n${contextBlock}`;
 
   if (chatContext?.isGroupChat) {
     const participants = chatContext.participantNames.join(', ');
@@ -141,7 +152,14 @@ export async function chat(
   }
 
   const history = await getConversation(chatId);
-  const gmailConnected = chatContext?.senderHandle ? !!(await getGmailToken(chatContext.senderHandle)) : false;
+  const handle = chatContext?.senderHandle;
+  const [gmailConnected, gmailDeclined, contextBlock] = handle
+    ? await Promise.all([
+        getGmailToken(handle).then(Boolean),
+        getPreference<boolean>(handle, 'gmail_declined').then(v => v === true),
+        buildContextBlock(handle),
+      ])
+    : [false, false, ''];
 
   // Transcribe audio and fold into the text.
   const transcriptions: string[] = [];
@@ -168,7 +186,7 @@ export async function chat(
   for (const img of images) content.push({ type: 'image', url: img.url, mimeType: img.mimeType });
   if (textToSend) content.push({ type: 'text', text: textToSend });
 
-  const tools: LlmToolDef[] = [REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL];
+  const tools: LlmToolDef[] = [REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
 
   const messages: LlmMessage[] = [
@@ -177,7 +195,13 @@ export async function chat(
   ];
 
   try {
-    const res = await callLLM({ role: 'convo', system: buildSystemPrompt(chatContext, gmailConnected), tools, messages });
+    const res = await callLLM({
+      role: 'convo',
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock),
+      tools,
+      messages,
+      trace: { chatId, handle, label: 'convo' },
+    });
 
     const textParts: string[] = res.text ? [res.text] : [];
     let reaction: Reaction | null = null;
@@ -213,6 +237,8 @@ export async function chat(
             };
           }
         }
+      } else if (call.name === 'set_preference' && handle) {
+        if (input.key) await setPreference(handle, String(input.key), input.value);
       } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
         delegatedTask = {
           id: randomUUID(),
@@ -220,6 +246,7 @@ export async function chat(
           agentHandle: chatContext.senderHandle,
           kind: input.kind as TaskKind,
           request: String(input.request ?? textToSend),
+          metaPrompt: input.meta_prompt ? String(input.meta_prompt) : undefined,
           addressHint: input.address ? String(input.address) : undefined,
           dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
           imageUrls: images.length ? images.map(i => i.url) : undefined,
@@ -246,6 +273,9 @@ export async function chat(
       const d = reaction.type === 'custom' ? (reaction as { type: 'custom'; emoji: string }).emoji : reaction.type;
       await addMessage(chatId, 'assistant', `[reacted with ${d}]`);
     }
+
+    // Refresh the durable memory dossier in the background (throttled; never blocks).
+    if (handle) void updateDossier(handle, await getConversation(chatId));
 
     return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, delegatedTask, gmailConsentUrl, generatedImage: null, groupChatIcon: null };
   } catch (error) {
