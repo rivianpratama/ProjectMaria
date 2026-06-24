@@ -5,6 +5,7 @@ import { exchangeCodeForTokens, DeferredTask } from './google.js';
 export interface OAuthRouterDeps {
   sendFollowUp: (chatId: string, text: string) => Promise<void>;
   runDeferredTask: (task: DeferredTask) => Promise<void>;
+  onConnected?: (handle: string, chatId: string) => void; // first-connect backfill hook
 }
 
 const PAGE = (title: string, body: string) =>
@@ -40,8 +41,9 @@ export function createOAuthRouter(deps: OAuthRouterDeps): Router {
 
     res.status(200).send(SUCCESS);
 
-    // Fire-and-forget the post-connect follow-up + deferred task.
+    // Fire-and-forget: backfill their inbox, post-connect follow-up, deferred task.
     const deferred = consumed.deferredTask as unknown as DeferredTask | null;
+    deps.onConnected?.(consumed.handle, consumed.chatId);
     void (async () => {
       try {
         await deps.sendFollowUp(consumed.chatId, 'gmail connected ✅ looking into that now');

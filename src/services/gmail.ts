@@ -16,6 +16,7 @@ export interface DealEmail {
   from: string;
   to: string[];
   date: string; // ISO-ish (raw header)
+  internalDate: number; // epoch ms (Gmail internalDate) — used for incremental ingestion
   subject: string;
   snippet: string;
   bodyText: string;
@@ -123,9 +124,54 @@ export async function findDealEmails(handle: string, opts: FindEmailsOptions): P
         from: header(payload, 'From'),
         to: header(payload, 'To').split(',').map(s => s.trim()).filter(Boolean),
         date: header(payload, 'Date'),
+        internalDate: Number(msg.internalDate ?? 0),
         subject: header(payload, 'Subject'),
         snippet: msg.snippet ?? '',
         bodyText: decodeBody(payload).slice(0, 20000),
+        attachments,
+      });
+    }
+  }
+  return results;
+}
+
+/**
+ * Fetch recent primary-inbox messages for ingestion/triage. Skips Promotions/Social
+ * up front (Gmail's own categorization) so triage sees mostly real mail.
+ * `afterEpochMs` filters to messages newer than the last processed watermark.
+ */
+export async function fetchInbox(
+  handle: string,
+  opts: { newerThanDays?: number; afterEpochMs?: number; maxResults?: number },
+): Promise<DealEmail[]> {
+  const gmail = await getGmailClientForHandle(handle);
+  const q = ['in:inbox', 'category:primary', opts.newerThanDays ? `newer_than:${opts.newerThanDays}d` : '']
+    .filter(Boolean).join(' ');
+
+  const list = await gmail.users.messages.list({ userId: 'me', q, maxResults: opts.maxResults ?? 25 });
+  const ids = (list.data.messages ?? []).map(m => m.id!).filter(Boolean);
+
+  const results: DealEmail[] = [];
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const fetched = await Promise.all(batch.map(id => gmail.users.messages.get({ userId: 'me', id, format: 'full' })));
+    for (const f of fetched) {
+      const msg = f.data;
+      const internalDate = Number(msg.internalDate ?? 0);
+      if (opts.afterEpochMs && internalDate <= opts.afterEpochMs) continue;
+      const payload = msg.payload;
+      const attachments: AttachmentRef[] = [];
+      collectAttachments(msg.id!, payload, attachments);
+      results.push({
+        id: msg.id!,
+        threadId: msg.threadId ?? '',
+        from: header(payload, 'From'),
+        to: header(payload, 'To').split(',').map(s => s.trim()).filter(Boolean),
+        date: header(payload, 'Date'),
+        internalDate,
+        subject: header(payload, 'Subject'),
+        snippet: msg.snippet ?? '',
+        bodyText: decodeBody(payload).slice(0, 8000),
         attachments,
       });
     }

@@ -9,6 +9,8 @@ import { runOpsAndFollowUp } from './agents/orchestrator.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
 import { startSweeper } from './pipeline/sweeper.js';
+import { ingestForHandle, startEmailPoller } from './pipeline/emailIngest.js';
+import { ensureChatId } from './db/repositories/memory.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import type { OpsTask } from './agents/types.js';
 
@@ -506,7 +508,15 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
 };
 
 // Gmail per-user OAuth callback (consent link is generated in chat by Maria).
-app.use(createOAuthRouter({ sendFollowUp, runDeferredTask }));
+// onConnected: persist their chat + backfill their inbox so reminders start flowing.
+app.use(createOAuthRouter({
+  sendFollowUp,
+  runDeferredTask,
+  onConnected: (handle, chatId) => {
+    void ensureChatId(handle, chatId);
+    void ingestForHandle(handle, chatId, { backfill: true });
+  },
+}));
 
 // In-app prompt diagnostics dashboard (guarded by DEBUG_TOKEN / localhost).
 app.use(createDiagnosticsRouter());
@@ -520,8 +530,10 @@ app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient as unknow
 
 // Start server
 app.listen(PORT, () => {
-  // Proactive deadline sweeper (in-process; reuses the paced sender).
+  // Proactive deadline sweeper (fires due reminders) + email poller (creates them
+  // from new mail once Gmail is connected). Both reuse the paced sender.
   startSweeper(sendFollowUp);
+  startEmailPoller();
 
   console.log(`
 ╔═══════════════════════════════════════════════════════╗

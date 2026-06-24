@@ -48,6 +48,13 @@ export async function getPreference<T = unknown>(handle: string, key: string): P
   return m?.prefs[key] as T | undefined;
 }
 
+/** Record the agent's primary chat so background jobs (sweeper/poller) can reach them. */
+export async function ensureChatId(handle: string, chatId: string): Promise<void> {
+  const m = await getMemory(handle);
+  if (m?.prefs?.chat_id === chatId) return;
+  await setPreference(handle, 'chat_id', chatId);
+}
+
 export async function setPreference(handle: string, key: string, value: unknown): Promise<void> {
   const existing = (await getMemory(handle)) ?? { handle, dossierMd: '', prefs: {} };
   const prefs = { ...existing.prefs, [key]: value };

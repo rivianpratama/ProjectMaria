@@ -62,6 +62,21 @@ export async function getGmailToken(handle: string): Promise<GmailToken | null> 
   return t && !t.revoked ? t : null;
 }
 
+/** List handles with a live (non-revoked) Gmail connection — used by the email poller. */
+export async function listConnectedHandles(): Promise<string[]> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('gmail_oauth_tokens').select('handle').eq('revoked', false);
+      if (error) throw error;
+      return (data ?? []).map((r: { handle: string }) => r.handle);
+    } catch (error) {
+      logDbError('listConnectedHandles', error);
+    }
+  }
+  return [...mem.gmailTokens.values()].filter(t => !t.revoked).map(t => t.handle);
+}
+
 export async function revokeGmailToken(handle: string): Promise<void> {
   const supabase = getSupabase();
   if (supabase) {

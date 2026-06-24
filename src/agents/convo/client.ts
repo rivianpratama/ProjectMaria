@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import OpenAI from 'openai';
 import { callLLM } from '../../llm/callLLM.js';
+import { transcribeAudio } from '../../llm/transcribe.js';
 import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
@@ -8,7 +8,7 @@ import {
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
-import { getPreference, setPreference } from '../../db/repositories/memory.js';
+import { getPreference, setPreference, ensureChatId } from '../../db/repositories/memory.js';
 import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
@@ -17,7 +17,6 @@ import {
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
 
-const openai = new OpenAI();
 const CONVO_CONTEXT = loadContext('convo');
 
 export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question';
@@ -105,21 +104,6 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   return prompt;
 }
 
-async function transcribeAudio(url: string): Promise<string | null> {
-  try {
-    const response = await fetch(url);
-    if (!response.ok) return null;
-    const arrayBuffer = await response.arrayBuffer();
-    const contentType = response.headers.get('content-type') || 'audio/mp4';
-    const file = new File([new Blob([arrayBuffer], { type: contentType })], 'voice_memo.m4a', { type: contentType });
-    const transcription = await openai.audio.transcriptions.create({ file, model: 'whisper-1' });
-    return transcription.text;
-  } catch (error) {
-    console.error('[convo] transcription error:', error);
-    return null;
-  }
-}
-
 function formatHistory(messages: StoredMessage[], isGroupChat: boolean): LlmMessage[] {
   return messages.map(msg => ({
     role: msg.role,
@@ -153,6 +137,7 @@ export async function chat(
 
   const history = await getConversation(chatId);
   const handle = chatContext?.senderHandle;
+  if (handle) void ensureChatId(handle, chatId); // so the sweeper/poller can reach them
   const [gmailConnected, gmailDeclined, contextBlock] = handle
     ? await Promise.all([
         getGmailToken(handle).then(Boolean),
@@ -165,7 +150,7 @@ export async function chat(
   const transcriptions: string[] = [];
   let transcriptionFailed = false;
   for (const a of audio) {
-    const t = await transcribeAudio(a.url);
+    const t = await transcribeAudio(a.url, a.mimeType);
     if (t) transcriptions.push(t); else transcriptionFailed = true;
   }
 

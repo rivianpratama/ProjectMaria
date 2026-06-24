@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import { transcribeAudio } from '../llm/transcribe.js';
 import { getConversation, addMessage, clearConversation, getUserProfile, setUserName, addUserFact, clearUserProfile, UserProfile, StoredMessage } from '../state/conversation.js';
 
 const client = new Anthropic();
@@ -391,37 +392,7 @@ export async function generateImage(prompt: string): Promise<string | null> {
   }
 }
 
-// Transcribe audio using OpenAI Whisper API
-async function transcribeAudio(url: string): Promise<string | null> {
-  try {
-    console.log(`[claude] Fetching audio for transcription: ${url.substring(0, 50)}...`);
-    const response = await fetch(url);
-    if (!response.ok) {
-      console.error(`[claude] Failed to fetch audio: ${response.status}`);
-      return null;
-    }
-
-    const arrayBuffer = await response.arrayBuffer();
-    const contentType = response.headers.get('content-type') || 'audio/mp4';
-    console.log(`[claude] Audio fetched: ${Math.round(arrayBuffer.byteLength / 1024)}KB, type: ${contentType}`);
-
-    // Create a File-like object for the Whisper API
-    const blob = new Blob([arrayBuffer], { type: contentType });
-    const file = new File([blob], 'voice_memo.m4a', { type: contentType });
-
-    console.log(`[claude] Transcribing with Whisper...`);
-    const transcription = await openai.audio.transcriptions.create({
-      file: file,
-      model: 'whisper-1',
-    });
-
-    console.log(`[claude] Transcription complete: "${transcription.text.substring(0, 50)}..."`);
-    return transcription.text;
-  } catch (error) {
-    console.error(`[claude] Transcription error:`, error);
-    return null;
-  }
-}
+// Voice-memo transcription now runs through OpenRouter audio (src/llm/transcribe.ts).
 
 export type MessageService = 'iMessage' | 'SMS' | 'RCS';
 
@@ -520,7 +491,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
   const transcriptions: string[] = [];
   let transcriptionFailed = false;
   for (const audioFile of audio) {
-    const transcript = await transcribeAudio(audioFile.url);
+    const transcript = await transcribeAudio(audioFile.url, audioFile.mimeType);
     if (transcript) {
       transcriptions.push(transcript);
     } else {

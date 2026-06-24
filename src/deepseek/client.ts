@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { transcribeAudio } from '../llm/transcribe.js';
 import { getConversation, addMessage, clearConversation, getUserProfile, setUserName, addUserFact, clearUserProfile, UserProfile, StoredMessage } from '../state/conversation.js';
 
 // Setup OpenAI client for Deepseek
@@ -6,9 +7,6 @@ const deepseek = new OpenAI({
   apiKey: process.env.DEEPSEEK_API_KEY,
   baseURL: 'https://api.deepseek.com',
 });
-
-// Setup OpenAI client for Whisper (audio transcription only)
-const openai = new OpenAI();
 
 const SYSTEM_PROMPT = `You are Maria.
 
@@ -609,37 +607,7 @@ export interface AudioInput {
   mimeType: string;
 }
 
-// Transcribe audio using OpenAI Whisper API
-async function transcribeAudio(url: string): Promise<string | null> {
-  try {
-    console.log(`[Maria] Fetching audio for transcription: ${url.substring(0, 50)}...`);
-    const response = await fetch(url);
-    if (!response.ok) {
-      console.error(`[Maria] Failed to fetch audio: ${response.status}`);
-      return null;
-    }
-
-    const arrayBuffer = await response.arrayBuffer();
-    const contentType = response.headers.get('content-type') || 'audio/mp4';
-    console.log(`[Maria] Audio fetched: ${Math.round(arrayBuffer.byteLength / 1024)}KB, type: ${contentType}`);
-
-    // Create a File-like object for the Whisper API
-    const blob = new Blob([arrayBuffer], { type: contentType });
-    const file = new File([blob], 'voice_memo.m4a', { type: contentType });
-
-    console.log(`[Maria] Transcribing with Whisper...`);
-    const transcription = await openai.audio.transcriptions.create({
-      file: file,
-      model: 'whisper-1',
-    });
-
-    console.log(`[Maria] Transcription complete: "${transcription.text.substring(0, 50)}..."`);
-    return transcription.text;
-  } catch (error) {
-    console.error(`[Maria] Transcription error:`, error);
-    return null;
-  }
-}
+// Voice-memo transcription now runs through OpenRouter audio (src/llm/transcribe.ts).
 
 export type MessageService = 'iMessage' | 'SMS' | 'RCS';
 export type ChatPlatformContext = 'anon_dating' | 'omegle' | 'standard';
@@ -725,7 +693,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
   const transcriptions: string[] = [];
   let transcriptionFailed = false;
   for (const audioFile of audio) {
-    const transcript = await transcribeAudio(audioFile.url);
+    const transcript = await transcribeAudio(audioFile.url, audioFile.mimeType);
     if (transcript) {
       transcriptions.push(transcript);
     } else {
