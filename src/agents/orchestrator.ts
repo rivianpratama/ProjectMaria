@@ -17,7 +17,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
   const instruction = result.status === 'needs_auth'
     ? `The agent asked something that needs their Gmail, which isn't connected. Warmly ask them to tap this link to connect (read-only): ${result.authUrl}\nKeep it short. Include the link verbatim on its own line.`
     : result.status === 'ok'
-      ? `Relay this verified result in your texting voice, and keep it SHORT. Lead with the direct answer to what they actually asked, then only the 1-2 facts that back it up. Drop any recap of how you found it. Aim for about 3 short bubbles, "---" between them. Do NOT add, drop, or alter any fact, name, date, dollar amount, or address. If there's extra detail they didn't ask for, don't dump it, just offer it ("want the full breakdown?").\n\nRESULT:\n${result.summary}`
+      ? `Relay this verified result in your texting voice. Rules:\n- Put "---" on its own line between EVERY bubble\n- Each bubble is one sentence, max 20 words. Count as you write: 1, 2, 3... hit 20, stop and start a new bubble\n- Lead with the direct answer first, then only the 1-2 facts that back it up\n- Drop any narration of how you found it\n- Do NOT add, drop, or alter any fact, name, date, dollar amount, or address\n- Extra detail they didn't ask for: don't dump it, offer it ("want the full breakdown?")\n\nRESULT:\n${result.summary}`
       : `The task didn't fully succeed (${result.status}). Tell the agent honestly and warmly, briefly, without inventing data.\n\nDETAIL:\n${result.summary}`;
 
   try {
