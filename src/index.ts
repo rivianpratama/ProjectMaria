@@ -129,13 +129,15 @@ const pendingChats = new Map<string, PendingChat>();
 const userTypingState = new Map<string, boolean>();
 const userTypingVersion = new Map<string, number>();
 
-// Reply pacing / latency. All env-overridable; defaults tuned for sub-2s replies.
-// The front agent should answer near-instantly — the only "pacing" we keep is an
-// honest typing indicator while the model generates plus a tiny gap between bubbles.
+// Reply pacing / latency. All env-overridable. Before every bubble we hold a LIVE typing
+// indicator for a simulated-typing beat (based on character count), refreshed so it never
+// lapses into dead air, and capped so a very long bubble never waits past ~10s.
 const REPLY_DEBOUNCE_MS = Number(process.env.REPLY_DEBOUNCE_MS || 0);          // burst-batch window before processing (0 = instant)
-const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send
-const BUBBLE_CADENCE_MS = Number(process.env.BUBBLE_CADENCE_MS || 300);        // gap between bubbles (never before the first)
-const BUBBLE_CADENCE_MAX_MS = Number(process.env.BUBBLE_CADENCE_MAX_MS || 800); // hard cap on the cadence
+const PAUSE_WHILE_TYPING = process.env.PAUSE_WHILE_TYPING === 'true';          // pause our send while the user is mid-typing (default OFF)
+const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send (only when PAUSE_WHILE_TYPING)
+const TYPING_CPM = Number(process.env.TYPING_CPM || 190);                      // chars/min for 2nd+ bubbles; 190 ≈ 38 WPM, the avg two-thumb phone typing speed (Aalto 37k-user study)
+const TYPING_DELAY_MAX_MS = Number(process.env.TYPING_DELAY_MAX_MS || 10000);  // hard cap: after this, stop simulating and just send the bubble
+const TYPING_REFRESH_MS = Number(process.env.TYPING_REFRESH_MS || 2000);       // re-ping the typing indicator this often so it stays visible (no dead air)
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -162,6 +164,7 @@ function clearTypingAfterMessage(chatId: string) {
 }
 
 async function waitForUserQuiet(chatId: string) {
+  if (!PAUSE_WHILE_TYPING) return;              // disabled by default: never hold our send for the user's typing
   if (!userTypingState.get(chatId)) return;
 
   console.log(`[main] Pausing agent send because user is currently typing...`);
@@ -264,19 +267,43 @@ interface SendBubbleOpts {
   record?: boolean;               // append the joined text to history (default true)
 }
 
+// Simulated typing time for a bubble, from its character count at a configurable
+// chars-per-minute speed, capped so a very long bubble never waits past the cap.
+function typingDelayMs(text: string): number {
+  const chars = text.trim().length || 1;
+  return Math.min((chars / TYPING_CPM) * 60000, TYPING_DELAY_MAX_MS);
+}
+
+// Hold the typing indicator visible for `totalMs`, re-pinging it every TYPING_REFRESH_MS
+// so it never auto-expires into dead air. The bubble is sent right after this returns,
+// while the indicator is still up, so the gap between the dots and the message stays small.
+async function holdTyping(chatId: string, totalMs: number): Promise<void> {
+  let waited = 0;
+  await startTyping(chatId);
+  while (waited < totalMs) {
+    const chunk = Math.min(TYPING_REFRESH_MS, totalMs - waited);
+    await sleep(chunk);
+    waited += chunk;
+    if (waited < totalMs) await startTyping(chatId);
+  }
+}
+
 /**
- * Send pre-split bubbles fast, with an HONEST typing indicator and no fake per-word
- * delay. The indicator is (re)started per bubble because it auto-expires; a small
- * env-tunable cadence separates bubbles so they don't all land at once. waitForUserQuiet
- * keeps us from talking over the user. This is the single send path for both the live
- * reply and out-of-band follow-ups (Ops, sweeper, email, post-OAuth).
+ * Send pre-split bubbles with a live typing indicator. Before EVERY bubble (the first
+ * included) we hold the typing indicator for a simulated-typing beat (based on character
+ * count, capped), refreshing it so it never lapses into dead air, then send. That makes
+ * each bubble read as typed out. waitForUserQuiet keeps us from talking over the user.
+ * Single send path for the live reply and out-of-band follow-ups (Ops, sweeper, email,
+ * post-OAuth).
  */
 async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOpts = {}): Promise<void> {
   if (bubbles.length === 0) return;
   for (let i = 0; i < bubbles.length; i++) {
-    if (i > 0) await sleep(Math.min(BUBBLE_CADENCE_MS, BUBBLE_CADENCE_MAX_MS));
     await waitForUserQuiet(chatId);
-    await startTyping(chatId);
+    // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
+    // (the first included), refreshed so it never lapses into dead air, then send.
+    await holdTyping(chatId, typingDelayMs(bubbles[i]));
+    await waitForUserQuiet(chatId);
     const isLast = i === bubbles.length - 1;
     await sendMessage(
       chatId,
