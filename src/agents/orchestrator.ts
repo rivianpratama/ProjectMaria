@@ -17,7 +17,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
   const instruction = result.status === 'needs_auth'
     ? `The agent asked something that needs their Gmail, which isn't connected. Warmly ask them to tap this link to connect (read-only): ${result.authUrl}\nKeep it short. Include the link verbatim on its own line.`
     : result.status === 'ok'
-      ? `Rewrite this verified result in your texting voice. Do NOT add, drop, or alter any fact, name, date, dollar amount, or address. Use "---" to split into short bubbles.\n\nRESULT:\n${result.summary}`
+      ? `Rewrite this verified result in your texting voice. Do NOT add, drop, or alter any fact, name, date, dollar amount, or address. Use "---" to split into short bubbles (~15-20 words each).\n\nRESULT:\n${result.summary}`
       : `The task didn't fully succeed (${result.status}). Tell the agent honestly and warmly, briefly, without inventing data.\n\nDETAIL:\n${result.summary}`;
 
   try {
