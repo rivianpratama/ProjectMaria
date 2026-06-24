@@ -65,19 +65,19 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   if (chatContext?.senderHandle) {
     const profile = chatContext.senderProfile;
     if (profile?.name || (profile?.facts && profile.facts.length > 0)) {
-      prompt += `\n\n## About the agent you're helping (already known — don't re-save)`;
+      prompt += `\n\n## About the agent you're helping (already known, don't re-save)`;
       prompt += `\nHandle: ${chatContext.senderHandle}`;
       if (profile.name) prompt += `\nName: ${profile.name} (already saved)`;
       if (profile.facts?.length) prompt += `\nKnown facts:\n- ${profile.facts.join('\n- ')}`;
     } else {
-      prompt += `\n\n## About the agent you're helping\nHandle: ${chatContext.senderHandle}\nYou don't know their name yet — collect it during onboarding and save it with remember_user.`;
+      prompt += `\n\n## About the agent you're helping\nHandle: ${chatContext.senderHandle}\nYou don't know their name yet, so collect it during onboarding and save it with remember_user.`;
     }
   }
 
   if (gmailConnected) {
-    prompt += `\n\n## Gmail status\nGmail is CONNECTED — you can delegate email/contract tasks.`;
+    prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks.`;
   } else if (gmailDeclined) {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up again on your own. Only if a request genuinely needs their email, gently note it's required and offer the link once more — otherwise stay quiet about it.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up again on your own. Only if a request genuinely needs their email, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
   } else {
     prompt += `\n\n## Gmail status\nGmail is NOT connected yet. You may offer to connect it ONCE (call request_gmail_access). If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
   }
@@ -97,8 +97,8 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
 
   if (chatContext?.service) {
     prompt += `\n\n## Platform\nThis conversation is over ${chatContext.service}.`;
-    if (chatContext.service === 'SMS') prompt += ' Plain SMS — no reactions/effects; keep it simple.';
-    else if (chatContext.service === 'RCS') prompt += ' RCS — reactions/typing work; no screen effects.';
+    if (chatContext.service === 'SMS') prompt += ' Plain SMS, no reactions or effects, keep it simple.';
+    else if (chatContext.service === 'RCS') prompt += ' RCS, reactions and typing work, no screen effects.';
   }
 
   return prompt;
@@ -243,7 +243,7 @@ export async function chat(
 
     // Never leave the user hanging when we delegated or generated a consent link.
     let textResponse = textParts.length ? textParts.join('\n') : null;
-    if (!textResponse && delegatedTask) textResponse = 'on it — pulling that up, give me a sec';
+    if (!textResponse && delegatedTask) textResponse = 'on it, pulling that up, give me a sec';
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
 
     if (textResponse) {

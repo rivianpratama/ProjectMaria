@@ -61,7 +61,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
         content: `${lines.join('\n\n')}\n\nUsing these results, either call another tool or write the final ANSWER/SOURCE/FLAGS summary now.`,
       });
     }
-    // Ran out of steps — ask for a best-effort summary with no tools.
+    // Ran out of steps, ask for a best-effort summary with no tools.
     const final = await callLLM({ role: 'ops', system: OPS_CONTEXT, messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
     return { taskId: task.id, kind: task.kind, status: 'ok', summary: final.text ?? 'no result' };
   } catch (err) {

@@ -40,7 +40,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
 
 /**
  * Fire-and-forget: run the delegated Ops task, then send a re-voiced follow-up.
- * Never rejects — all errors are handled so the floating promise is safe.
+ * Never rejects: all errors are handled so the floating promise is safe.
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
   try {
@@ -61,7 +61,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   } catch (err) {
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
-      await sendFollowUp(task.chatId, "ran into a snag pulling that up — mind trying again in a bit?");
+      await sendFollowUp(task.chatId, "ran into a snag pulling that up, mind trying again in a bit?");
     } catch { /* give up silently */ }
   }
 }

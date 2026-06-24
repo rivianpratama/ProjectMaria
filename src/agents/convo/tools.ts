@@ -44,8 +44,8 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   description: [
     'Hand a task to the Ops engine (a deliberate, powerful model) for deep work. Use whenever the answer needs Gmail, DealMachine, or cross-deal data,',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for those).',
-    'You will NOT get the answer this turn — so you MUST also write a short, warm holding text now (e.g. "on it, give me a sec 👍").',
-    'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat — answer those yourself, like a person would.',
+    'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now (e.g. "on it, give me a sec 👍").',
+    'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -58,7 +58,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
       request: { type: 'string', description: "The agent's underlying ask, distilled." },
       meta_prompt: {
         type: 'string',
-        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the agent actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything — be specific and human, not a template.",
+        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the agent actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything, so be specific and human, not a template.",
       },
       address: { type: 'string', description: 'Property address if one was mentioned.' },
       deal_ref: { type: 'string', description: 'Deal nickname/reference if mentioned (e.g. "the Johnson deal").' },

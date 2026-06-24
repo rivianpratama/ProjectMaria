@@ -17,6 +17,10 @@ import type { OpsTask } from './agents/types.js';
 // Clean up LLM response formatting quirks before sending
 function cleanResponse(text: string): string {
   return text
+    // Em-dashes / en-dashes read as an AI tell in a text. A mid-sentence dash
+    // becomes a comma pause; a dash next to other punctuation just becomes a space.
+    .replace(/(\w)\s*[—–]\s*(\w)/g, '$1, $2')
+    .replace(/\s*[—–]\s*/g, ' ')
     // Turn newline-dash into inline dash (e.g., "foo\n - bar" → "foo - bar")
     .replace(/\n\s*-\s*/g, ' - ')
     // Remove markdown underlines/italics (_text_ → text)
@@ -30,6 +34,17 @@ function cleanResponse(text: string): string {
     // Clean up extra newlines (but preserve intentional double-newlines for --- splits)
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+// Split a reply into chat bubbles. Breaks ONLY on "---", newlines, and em/en-dashes.
+// Normal sentence punctuation (. , ? !) is left intact so replies are not chopped
+// into too many bubbles. An em-dash that slips through (the persona bans them)
+// becomes a bubble break instead of an inline dash.
+function splitIntoBubbles(text: string): string[] {
+  return text
+    .split(/\s*---\s*|[\r\n]+|\s*[—–]\s*/)
+    .map(m => cleanResponse(m))
+    .filter(m => m.length > 0);
 }
 
 // Track message count per chat for contact card sharing
@@ -265,7 +280,7 @@ async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOp
  * separate bubbles. Records to history by default.
  */
 async function sendFollowUp(chatId: string, text: string, record = true): Promise<void> {
-  const bubbles = text.split(/(?:---|[\r\n]+)/).map(m => cleanResponse(m)).filter(m => m.length > 0);
+  const bubbles = splitIntoBubbles(text);
   await sendBubbles(chatId, bubbles, { record });
 }
 
@@ -401,8 +416,8 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   }
 
   if (finalText || generatedImage || groupChatIcon) {
-    // Split into multiple messages first, then clean each one
-    const messages = finalText ? finalText.split(/(?:---|[\r\n]+)/).map(m => cleanResponse(m)).filter(m => m.length > 0) : [];
+    // Split into separate chat bubbles (on --- / newlines / sentence punctuation).
+    const messages = finalText ? splitIntoBubbles(finalText) : [];
 
     // If the incoming message was a reply, continue the thread by replying to that message
     const replyTo = incomingReplyTo ? { message_id: messageId } : undefined;

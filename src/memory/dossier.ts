@@ -32,14 +32,14 @@ export async function buildContextBlock(handle: string): Promise<string> {
   if (prefLines.length) parts.push(prefLines.join('\n'));
 
   if (memory?.dossierMd) parts.push(memory.dossierMd);
-  if (!memory?.dossierMd && !prefLines.length) parts.push('(nothing yet — youre still getting to know them)');
+  if (!memory?.dossierMd && !prefLines.length) parts.push('(nothing yet, youre still getting to know them)');
 
   // Active-deals snapshot so Maria has cross-deal awareness without always delegating.
   if (deals.length) {
     const active = deals
       .filter(d => d.status !== 'closed' && d.status !== 'dead')
       .slice(0, 8)
-      .map(d => `- ${d.addressLine1}${d.nickname ? ` ("${d.nickname}")` : ''} — ${d.status}${d.closingDate ? `, closing ${d.closingDate}` : ''}`);
+      .map(d => `- ${d.addressLine1}${d.nickname ? ` ("${d.nickname}")` : ''}, ${d.status}${d.closingDate ? `, closing ${d.closingDate}` : ''}`);
     if (active.length) parts.push(`## Their active deals\n${active.join('\n')}`);
   }
   if (upcoming.length) {
