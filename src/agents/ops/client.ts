@@ -4,7 +4,6 @@ import { toolsForKind, runOpsTool, webSearchForKind, OPS_WEB_SEARCH_MAX_USES } f
 import type { OpsTask, OpsResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 
-const OPS_CONTEXT = loadContext('ops');
 const MAX_STEPS = 6;
 
 function buildTaskPrompt(task: OpsTask): string {
@@ -27,7 +26,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
       ...(task.imageUrls ?? []).map((url): LlmContentBlock => ({ type: 'image', url })),
     ];
     try {
-      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, maxTokens: 1024, messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
+      const res = await callLLM({ role: 'ops', system: loadContext('ops'), maxTokens: 1024, messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
       return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'could not read the photo' };
     } catch (err) {
       console.error('[ops] vision_escalation failed', err);
@@ -41,7 +40,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
-      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
+      const res = await callLLM({ role: 'ops', system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
 
       if (res.toolCalls.length === 0) {
         return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'no result' };
@@ -63,7 +62,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
       });
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
-    const final = await callLLM({ role: 'ops', system: OPS_CONTEXT, messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
+    const final = await callLLM({ role: 'ops', system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
     return { taskId: task.id, kind: task.kind, status: 'ok', summary: final.text ?? 'no result' };
   } catch (err) {
     console.error('[ops] runTask failed', err);

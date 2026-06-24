@@ -12,7 +12,15 @@ import { startSweeper } from './pipeline/sweeper.js';
 import { ingestForHandle, startEmailPoller } from './pipeline/emailIngest.js';
 import { ensureChatId } from './db/repositories/memory.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
+import { loadContext } from './agents/loadContext.js';
 import type { OpsTask } from './agents/types.js';
+
+// Short, stable fingerprint of a persona body so /health can confirm which version is live.
+function personaFingerprint(body: string): { chars: number; hash: string } {
+  let h = 0;
+  for (let i = 0; i < body.length; i++) h = (Math.imul(h, 31) + body.charCodeAt(i)) | 0;
+  return { chars: body.length, hash: (h >>> 0).toString(16).padStart(8, '0') };
+}
 
 // Clean up LLM response formatting quirks before sending
 function cleanResponse(text: string): string {
@@ -57,9 +65,15 @@ const PORT = process.env.PORT || 3000;
 // Parse JSON bodies
 app.use(express.json());
 
-// Health check
+// Health check — includes a live-persona fingerprint so you can confirm which
+// Context.md version the running process is actually serving (in dev it reflects
+// the latest file via loadContext's mtime hot-reload).
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    persona: { convo: personaFingerprint(loadContext('convo')), ops: personaFingerprint(loadContext('ops')) },
+  });
 });
 
 // Types for debounce queue

@@ -5,8 +5,6 @@ import { createConsentLink } from '../oauth/google.js';
 import { record } from '../diagnostics/trace.js';
 import type { OpsTask, OpsResult } from './types.js';
 
-const CONVO_CONTEXT = loadContext('convo');
-
 export type SendFollowUp = (chatId: string, text: string) => Promise<void>;
 
 /**
@@ -23,7 +21,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
   try {
     const res = await callLLM({
       role: 'convo',
-      system: CONVO_CONTEXT,
+      system: loadContext('convo'),
       maxTokens: 700,
       messages: [{ role: 'user', content: instruction }],
       trace: { taskId: result.taskId, label: 'convo:followup' },

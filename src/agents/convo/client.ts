@@ -17,8 +17,6 @@ import {
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
 
-const CONVO_CONTEXT = loadContext('convo');
-
 export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question';
 export type ReactionType = StandardReactionType | 'custom';
 export type MessageEffect = { type: 'screen' | 'bubble'; name: string };
@@ -60,7 +58,7 @@ function emptyExtras() {
 }
 
 function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
-  let prompt = CONVO_CONTEXT;
+  let prompt = loadContext('convo');
 
   if (chatContext?.senderHandle) {
     const profile = chatContext.senderProfile;
