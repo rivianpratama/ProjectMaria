@@ -31,6 +31,8 @@ export interface ChatContext {
   senderHandle?: string;
   senderProfile?: UserProfile | null;
   service?: MessageService;
+  incomingMessageId?: string;  // the inbound message id, so a delegated follow-up can thread back to it
+  repliedToText?: string;      // if the user tapped reply on an earlier Maria bubble, the text of that bubble
 }
 
 export interface ImageInput { url: string; mimeType: string }
@@ -55,6 +57,25 @@ function emptyExtras() {
     generatedImage: null, groupChatIcon: null, removeMember: null,
     delegatedTask: null, gmailConsentUrl: null,
   };
+}
+
+// Fallback holding text for the rare case where the model delegated but wrote no text
+// of its own. Kind-aware + randomized so even this path isn't one canned phrase.
+const HOLDING_TEXTS: Partial<Record<TaskKind, string[]>> = {
+  dealmachine: ['pulling that property up now', 'checking the property records, one sec', 'looking into that address 👍'],
+  contract_intel: ['digging through your inbox for that contract', 'lemme find that contract, one sec', 'checking the paperwork now'],
+  pipeline_view: ['pulling your deals together now', 'checking across your deals, one sec', 'lining up your pipeline 👍'],
+  party_map: ['pulling the people on that deal now', "checking who's on it, one sec"],
+  contact_enrich: ['looking that contact up now', 'checking who that is, one sec'],
+  email_draft: ['drafting that for you now', 'writing that up, one sec'],
+  client_history: ['pulling their history now', 'checking your past deals with them, one sec'],
+  vision_escalation: ['taking a closer look at that photo', 'looking at that more carefully, one sec'],
+  general: ['on it, give me a sec', 'looking into that now', 'let me think this through, one moment 👍'],
+};
+
+function holdingTextFor(kind: TaskKind): string {
+  const options = HOLDING_TEXTS[kind] ?? HOLDING_TEXTS.general!;
+  return options[Math.floor(Math.random() * options.length)];
 }
 
 function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
@@ -91,6 +112,11 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
 
   if (chatContext?.incomingEffect) {
     prompt += `\n\n## Incoming effect\nThe agent sent a ${chatContext.incomingEffect.type} effect "${chatContext.incomingEffect.name}". Acknowledge if relevant.`;
+  }
+
+  if (chatContext?.repliedToText) {
+    const snippet = chatContext.repliedToText.length > 200 ? `${chatContext.repliedToText.slice(0, 200)}…` : chatContext.repliedToText;
+    prompt += `\n\n## They're replying to your earlier message\nThey tapped reply on this message you sent: "${snippet}"\nAnswer in the context of that message, not just the latest line.`;
   }
 
   if (chatContext?.service) {
@@ -230,6 +256,7 @@ export async function chat(
           addressHint: input.address ? String(input.address) : undefined,
           dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
           imageUrls: images.length ? images.map(i => i.url) : undefined,
+          replyToMessageId: chatContext?.incomingMessageId,
           createdAt: Date.now(),
         };
       } else if (call.name === 'request_gmail_access' && chatContext?.senderHandle) {
@@ -241,7 +268,7 @@ export async function chat(
 
     // Never leave the user hanging when we delegated or generated a consent link.
     let textResponse = textParts.length ? textParts.join('\n') : null;
-    if (!textResponse && delegatedTask) textResponse = 'on it, pulling that up, give me a sec';
+    if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
 
     if (textResponse) {

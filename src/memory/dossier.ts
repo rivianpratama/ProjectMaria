@@ -11,6 +11,12 @@ import type { StoredMessage } from '../db/types.js';
 const THROTTLE_MS = 2 * 60 * 1000; // refresh a dossier at most this often
 const lastUpdate = new Map<string, number>();
 
+// How long a stashed Ops result stays usable for follow-ups before Convo should re-delegate.
+const RECENT_RESEARCH_TTL_MS = 45 * 60 * 1000;
+const RECENT_RESEARCH_MAX_CHARS = 600;
+
+interface RecentResearch { request?: string; kind?: string; summary?: string; at?: number }
+
 // Defense-in-depth: a dossier must never dictate the assistant's scope. Drop any markdown
 // section whose heading is about scope/capabilities/out-of-scope so a legacy/poisoned dossier
 // (written before updateDossier was hardened) can't make Maria refuse in-scope work.
@@ -63,6 +69,14 @@ export async function buildContextBlock(handle: string): Promise<string> {
   if (upcoming.length) {
     const lines = upcoming.slice(0, 8).map(d => `- ${d.dealAddress}: ${d.kind} due ${d.dueAt.slice(0, 10)}`);
     parts.push(`## Deadlines in the next 72h\n${lines.join('\n')}`);
+  }
+
+  // Recent research: the raw Ops result we just voiced. Injected while fresh so Convo can
+  // answer same-topic follow-ups directly instead of re-delegating (see convo Context.md).
+  const rr = prefs.recent_research as RecentResearch | undefined;
+  if (rr?.summary && typeof rr.at === 'number' && Date.now() - rr.at <= RECENT_RESEARCH_TTL_MS) {
+    const summary = String(rr.summary).slice(0, RECENT_RESEARCH_MAX_CHARS);
+    parts.push(`## Recent research (you just pulled this, reuse it for follow-ups)\nthey asked: "${rr.request ?? ''}"\n${summary}`);
   }
 
   return parts.join('\n\n');

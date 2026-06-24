@@ -14,6 +14,14 @@ const PAGE = (title: string, body: string) =>
   `</head><body>${body}</body></html>`;
 
 const SUCCESS = PAGE('Gmail connected', '<h1>✅ Gmail connected</h1><p>You can close this tab and head back to iMessage — Maria can read your deal emails now (read-only).</p>');
+
+// Post-connect follow-up text, rotated so it doesn't read like a fixed template.
+const CONNECTED_LINES = [
+  'gmail connected ✅ digging into that now',
+  'gmail hooked up ✅ pulling that up for you',
+  'all connected ✅ looking into it now',
+  'gmail linked ✅ on it now 👍',
+];
 const EXPIRED = PAGE('Link expired', '<h1>This link expired</h1><p>Text Maria again and she\'ll send a fresh connect link.</p>');
 const DENIED = PAGE('Not connected', '<h1>No problem</h1><p>You can connect Gmail later — just ask Maria.</p>');
 
@@ -46,7 +54,7 @@ export function createOAuthRouter(deps: OAuthRouterDeps): Router {
     deps.onConnected?.(consumed.handle, consumed.chatId);
     void (async () => {
       try {
-        await deps.sendFollowUp(consumed.chatId, 'gmail connected ✅ looking into that now');
+        await deps.sendFollowUp(consumed.chatId, CONNECTED_LINES[Math.floor(Math.random() * CONNECTED_LINES.length)]);
         if (deferred?.kind === 'reply_in_chat') await deps.runDeferredTask(deferred);
       } catch (e) {
         console.error('[oauth] post-connect follow-up failed', e);

@@ -11,6 +11,7 @@ import type { DeferredTask } from './oauth/google.js';
 import { startSweeper } from './pipeline/sweeper.js';
 import { ingestForHandle, startEmailPoller } from './pipeline/emailIngest.js';
 import { ensureChatId } from './db/repositories/memory.js';
+import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
 import type { OpsTask } from './agents/types.js';
@@ -305,12 +306,15 @@ async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOp
     await holdTyping(chatId, typingDelayMs(bubbles[i]));
     await waitForUserQuiet(chatId);
     const isLast = i === bubbles.length - 1;
-    await sendMessage(
+    const sent = await sendMessage(
       chatId,
       bubbles[i],
       isLast ? opts.effectForLast : undefined,
       i === 0 ? opts.replyToFirst : undefined,
     );
+    // Remember this bubble by its Linq id so a later inbound reply_to can be resolved
+    // back to what Maria said. Fire-and-forget; never blocks the send.
+    if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, bubbles[i]);
   }
   if (opts.record !== false) await addMessage(chatId, 'assistant', bubbles.join(' '));
 }
@@ -320,9 +324,9 @@ async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOp
  * using the same fast pacing as a normal reply. Splits on "---"/newlines into
  * separate bubbles. Records to history by default.
  */
-async function sendFollowUp(chatId: string, text: string, record = true): Promise<void> {
+async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo } = {}): Promise<void> {
   const bubbles = splitIntoBubbles(text);
-  await sendBubbles(chatId, bubbles, { record });
+  await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo });
 }
 
 /** Re-run a request after Gmail connects (the OAuth callback fires this). */
@@ -334,7 +338,7 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
       senderHandle: task.agentHandle, senderProfile: profile,
     });
     if (result.delegatedTask) void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
-    else if (result.text) await sendFollowUp(task.chatId, result.text, false);
+    else if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
   } catch (err) {
     console.error('[main] runDeferredTask failed', err);
   }
@@ -401,6 +405,10 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[main] Responding to group media (skipping classifier)`);
   }
 
+  // If the user tapped reply on an earlier message, resolve which of Maria's bubbles they meant
+  // so the agent can answer in that context (null if it was their own message or older than TTL).
+  const repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
+
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
   const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await agentClient.chat(chatId, text, images, audio, {
@@ -411,6 +419,8 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     senderHandle: from,
     senderProfile,
     service,
+    incomingMessageId: messageId,
+    repliedToText,
   });
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);

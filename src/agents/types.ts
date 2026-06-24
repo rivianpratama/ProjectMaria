@@ -21,6 +21,7 @@ export interface OpsTask {
   addressHint?: string;
   dealHint?: string;
   imageUrls?: string[];
+  replyToMessageId?: string; // inbound message that triggered this task; the follow-up threads back to it
   createdAt: number;
 }
 

@@ -161,6 +161,21 @@ export interface ToolOutcome {
   needsAuth?: boolean;
 }
 
+/** Plain-English explanation of a DealMachine status so the model (and the user it relays to)
+ *  get a legible reason instead of a cryptic code like "lookup not_configured". */
+function explainDealMachineStatus(status: string, detail?: string): string {
+  const tail = detail ? ` (${detail})` : '';
+  switch (status) {
+    case 'not_configured': return `DealMachine isn't configured — no API key set, so property/owner lookups are unavailable right now${tail}.`;
+    case 'unauthorized': return `DealMachine rejected the API key (401) — it's missing, invalid, or expired${tail}.`;
+    case 'forbidden': return `DealMachine access forbidden (403) — that product/endpoint likely isn't enabled on this plan${tail}.`;
+    case 'rate_limited': return `DealMachine rate limit / daily cap reached — try again later${tail}.`;
+    case 'blocked': return `that DealMachine action is turned off (write/spend blocked)${tail}.`;
+    case 'not_found': return `DealMachine found no record for that input${tail}.`;
+    default: return `DealMachine request failed${tail}.`;
+  }
+}
+
 /** Find an existing deal for an address, or create a lightweight one so facts/parties can attach. */
 async function ensureDeal(task: OpsTask, address: string): Promise<string> {
   const matches = await searchDealsByAddress(task.agentHandle, address);
@@ -182,7 +197,7 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         if (res.status === 'ok' || res.status === 'unconfirmed_fields') {
           return { result: formatPropertyForIMessage(res.property!).join('\n') + (res.warnings.length ? `\n(warnings: ${res.warnings.join('; ')})` : '') };
         }
-        return { result: `lookup ${res.status}${res.warnings.length ? `: ${res.warnings.join('; ')}` : ''}` };
+        return { result: explainDealMachineStatus(res.status, res.warnings.join('; ') || undefined) };
       }
       case 'dealmachine_docs': {
         return { result: getDealMachineDocs(input.section ? String(input.section) : undefined) };
@@ -194,6 +209,9 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           query: asObject(input.query),
           body: asObject(input.body),
         });
+        if (r.status !== 'ok' && r.status !== 'not_found') {
+          return { result: `${explainDealMachineStatus(r.status, r.error)}\n${summarizeRequestResult(r)}` };
+        }
         return { result: summarizeRequestResult(r) };
       }
       case 'search_deal_emails': {

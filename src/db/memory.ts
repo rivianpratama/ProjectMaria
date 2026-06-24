@@ -23,4 +23,7 @@ export const mem = {
   oauthState: new Map<string, OAuthState>(),
   workflows: new Map<string, Workflow>(),
   agentMemory: new Map<string, AgentMemory>(),
+  // Linq message_id -> the bubble Maria sent, so an inbound reply_to can be resolved
+  // back to the text she said. `at` drives TTL emulation.
+  sentMessages: new Map<string, { chatId: string; content: string; at: number }>(),
 };

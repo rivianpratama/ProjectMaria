@@ -44,7 +44,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   description: [
     'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the agent\'s Gmail, cross-deal data, current market data, or investor analytics (ARV, cap rate, rental yield, wholesale math, CMAs),',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for investor/market/business reasoning and anything else with no specific tool).',
-    'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now (e.g. "on it, give me a sec 👍").',
+    'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the comps on 412 Maple now", "lemme check your inbox for that contract", "running those cap-rate numbers, one sec", "looking into who owns it 👍". Do NOT reuse the same canned phrase every time.',
     'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would.',
   ].join(' '),
   inputSchema: {

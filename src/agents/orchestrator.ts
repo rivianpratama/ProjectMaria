@@ -2,10 +2,12 @@ import { callLLM } from '../llm/callLLM.js';
 import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
+import { setPreference } from '../db/repositories/memory.js';
 import { record } from '../diagnostics/trace.js';
+import type { ReplyTo } from '../webhook/types.js';
 import type { OpsTask, OpsResult } from './types.js';
 
-export type SendFollowUp = (chatId: string, text: string) => Promise<void>;
+export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
 
 /**
  * Re-voice Ops' accurate summary in Maria's warm texting voice WITHOUT changing
@@ -15,14 +17,14 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
   const instruction = result.status === 'needs_auth'
     ? `The agent asked something that needs their Gmail, which isn't connected. Warmly ask them to tap this link to connect (read-only): ${result.authUrl}\nKeep it short. Include the link verbatim on its own line.`
     : result.status === 'ok'
-      ? `Rewrite this verified result in your texting voice. Do NOT add, drop, or alter any fact, name, date, dollar amount, or address. Use "---" to split into short bubbles (~15-20 words each).\n\nRESULT:\n${result.summary}`
+      ? `Relay this verified result in your texting voice, and keep it SHORT. Lead with the direct answer to what they actually asked, then only the 1-2 facts that back it up. Drop any recap of how you found it. Aim for about 3 short bubbles, "---" between them. Do NOT add, drop, or alter any fact, name, date, dollar amount, or address. If there's extra detail they didn't ask for, don't dump it, just offer it ("want the full breakdown?").\n\nRESULT:\n${result.summary}`
       : `The task didn't fully succeed (${result.status}). Tell the agent honestly and warmly, briefly, without inventing data.\n\nDETAIL:\n${result.summary}`;
 
   try {
     const res = await callLLM({
       role: 'convo',
       system: loadContext('convo'),
-      maxTokens: 700,
+      maxTokens: 400,
       messages: [{ role: 'user', content: instruction }],
       trace: { taskId: result.taskId, label: 'convo:followup' },
     });
@@ -54,8 +56,17 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       });
     }
 
+    // Stash the raw research so Convo can answer same-topic follow-ups without re-delegating
+    // (buildContextBlock injects it while fresh). Fire-and-forget; never blocks the reply.
+    if (result.status === 'ok') {
+      void setPreference(task.agentHandle, 'recent_research', {
+        request: task.request, kind: task.kind, summary: result.summary, at: Date.now(),
+      }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
+    }
+
     const text = await composeFollowUp(result);
-    await sendFollowUp(task.chatId, text);
+    // Anchor the out-of-band answer to the user's original question so the late reply is clearly threaded.
+    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
