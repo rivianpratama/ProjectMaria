@@ -3,7 +3,7 @@
 // GmailReauthRequired, which the runTask loop converts into a needs_auth result.
 import type { LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
-import { lookupPropertyByAddress, formatPropertyForIMessage } from '../../services/dealmachine.js';
+import { lookupPropertyByAddress, formatPropertyForIMessage, dealmachineRequest, summarizeRequestResult, getDealMachineDocs } from '../../services/dealmachine.js';
 import { findDealEmails } from '../../services/gmail.js';
 import { extractContractFacts } from '../../services/contracts.js';
 import { assemblePartyMap } from '../../services/parties.js';
@@ -21,8 +21,27 @@ import {
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   lookup_property: {
     name: 'lookup_property',
-    description: 'Look up property specs/owner/history for a street address via DealMachine. Use for any property data question (beds, baths, sqft, year built, owner, lot, sale history, equity, owner-occupancy, type/zoning).',
+    description: 'Fast path for a single street address: returns formatted property specs/owner/history (beds, baths, sqft, year built, owner, lot, sale history, equity, owner-occupancy, type/zoning) via DealMachine, cached. Use this first for a plain "tell me about this address". If fields come back thin/unconfirmed, fall back to dealmachine_request on /v1/enrichment/address and read the raw record.',
     inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
+  },
+  dealmachine_docs: {
+    name: 'dealmachine_docs',
+    description: 'Read the official DealMachine API reference. Call this FIRST whenever you are unsure which endpoint or which request body/params to use, before calling dealmachine_request. Omit "section" for the full reference, or pass a heading (e.g. "Enrichment", "Properties", "People", "Comparable Properties", "Filters & Fields", "Lists", "CRM") to get just that part.',
+    inputSchema: { type: 'object', properties: { section: { type: 'string', description: 'Optional section heading to return just that slice.' } } },
+  },
+  dealmachine_request: {
+    name: 'dealmachine_request',
+    description: 'Make an authenticated call to any DealMachine endpoint (Gmail-free). Use for anything beyond a simple address lookup: property/people search, enrichment by address/apn/email/phone/name, comps, filters/fields discovery, locations, usage, etc. Read dealmachine_docs first if unsure of the path or body. Path MUST start with /v1/ (e.g. /v1/properties/search/count). Reads are allowed; writes/spend (creating lists, CRM writes, sending mail, checkout) are blocked unless the server enables them. Prefer free endpoints first: /v1/properties/search/count, estimate_cost:true on searches, /v1/filters, /v1/fields.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], description: 'HTTP method.' },
+        path: { type: 'string', description: 'Endpoint path starting with /v1/ (no host).' },
+        query: { type: 'object', additionalProperties: true, description: 'Optional query-string params.' },
+        body: { type: 'object', additionalProperties: true, description: 'Optional JSON request body.' },
+      },
+      required: ['method', 'path'],
+    },
   },
   search_deal_emails: {
     name: 'search_deal_emails',
@@ -97,7 +116,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 };
 
 const KIND_TOOLS: Record<TaskKind, string[]> = {
-  property_lookup: ['lookup_property'],
+  dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property'],
   contract_intel: ['search_deal_emails', 'extract_contract_facts', 'get_deal_facts'],
   pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled'],
   party_map: ['assemble_party_map', 'search_deal_emails'],
@@ -109,7 +128,19 @@ const KIND_TOOLS: Record<TaskKind, string[]> = {
 };
 
 export function toolsForKind(kind: TaskKind): LlmToolDef[] {
-  return KIND_TOOLS[kind].map(n => ALL_OPS_TOOLS[n]);
+  return (KIND_TOOLS[kind] ?? KIND_TOOLS.general).map(n => ALL_OPS_TOOLS[n]);
+}
+
+/** Coerce a model-supplied object arg (some providers stringify nested JSON). */
+function asObject(v: unknown): Record<string, unknown> | undefined {
+  if (v == null) return undefined;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return undefined;
+    try { const parsed = JSON.parse(t); return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : undefined; }
+    catch { return undefined; }
+  }
+  return typeof v === 'object' ? v as Record<string, unknown> : undefined;
 }
 
 export interface ToolOutcome {
@@ -139,6 +170,18 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           return { result: formatPropertyForIMessage(res.property!).join('\n') + (res.warnings.length ? `\n(warnings: ${res.warnings.join('; ')})` : '') };
         }
         return { result: `lookup ${res.status}${res.warnings.length ? `: ${res.warnings.join('; ')}` : ''}` };
+      }
+      case 'dealmachine_docs': {
+        return { result: getDealMachineDocs(input.section ? String(input.section) : undefined) };
+      }
+      case 'dealmachine_request': {
+        const r = await dealmachineRequest({
+          method: String(input.method ?? 'GET'),
+          path: String(input.path ?? ''),
+          query: asObject(input.query),
+          body: asObject(input.body),
+        });
+        return { result: summarizeRequestResult(r) };
       }
       case 'search_deal_emails': {
         const emails = await findDealEmails(task.agentHandle, {

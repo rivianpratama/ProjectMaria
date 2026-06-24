@@ -25,8 +25,8 @@
   ],
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc && cpx \"src/agents/**/*.md\" dist/agents",
-    "copy:context": "cpx \"src/agents/**/*.md\" dist/agents",
+    "build": "tsc && cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
+    "copy:context": "cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
     "start": "node dist/index.js"
   },
   "dependencies": {

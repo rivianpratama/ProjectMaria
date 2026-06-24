@@ -1,7 +1,7 @@
 // Orchestration contract shared by the Convo (front-line) and Ops (back-line) agents.
 
 export type TaskKind =
-  | 'property_lookup'    // S2 DealMachine
+  | 'dealmachine'        // DealMachine property/people/owner/comps/contact intel (Gmail-free)
   | 'contract_intel'     // S1 Gmail/PDF contract facts
   | 'pipeline_view'      // S5 cross-deal deadlines / status / stalled
   | 'party_map'          // S6 parties on a deal

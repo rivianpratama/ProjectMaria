@@ -75,11 +75,11 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   }
 
   if (gmailConnected) {
-    prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks.`;
+    prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks too.`;
   } else if (gmailDeclined) {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up again on your own. Only if a request genuinely needs their email, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
   } else {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected yet. You may offer to connect it ONCE (call request_gmail_access). If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected. It's optional and only unlocks work on their OWN inbox (contracts, threads, party maps of their live deals). Property, owner, value, comps, and people lookups already work without it via DealMachine, so don't push Gmail as a setup step. Offer it (request_gmail_access) only when a request actually needs their inbox. If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
   }
 
   // Durable memory + recent/active-deal context (the agent's profile injected each turn).
