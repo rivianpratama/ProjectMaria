@@ -43,6 +43,27 @@ export async function saveDossier(handle: string, dossierMd: string): Promise<vo
   mem.agentMemory.set(handle, { handle, dossierMd, prefs: existing?.prefs ?? {} });
 }
 
+/** Wipe the agent's learned dossier (e.g. on /forget me, or to clear a poisoned scope section).
+ *  Preserves operational prefs like chat_id so background jobs can still reach them. */
+export async function clearDossier(handle: string): Promise<void> {
+  const existing = await getMemory(handle);
+  const chatId = existing?.prefs?.chat_id;
+  const prefs = chatId ? { chat_id: chatId } : {};
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { error } = await supabase
+        .from('agent_memory')
+        .upsert({ handle, dossier_md: '', prefs }, { onConflict: 'handle' });
+      if (error) throw error;
+      return;
+    } catch (error) {
+      logDbError('clearDossier', error);
+    }
+  }
+  mem.agentMemory.set(handle, { handle, dossierMd: '', prefs });
+}
+
 export async function getPreference<T = unknown>(handle: string, key: string): Promise<T | undefined> {
   const m = await getMemory(handle);
   return m?.prefs[key] as T | undefined;

@@ -8,7 +8,7 @@ import {
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
-import { getPreference, setPreference, ensureChatId } from '../../db/repositories/memory.js';
+import { getPreference, setPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
 import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
@@ -127,7 +127,7 @@ export async function chat(
   }
   if (cmd === '/forget me' || cmd === '/forgetme') {
     if (chatContext?.senderHandle) {
-      await clearUserProfile(chatContext.senderHandle);
+      await Promise.all([clearUserProfile(chatContext.senderHandle), clearDossier(chatContext.senderHandle)]);
       return { text: "done, forgot everything i had on you 👋", ...emptyExtras() };
     }
     return { text: "couldnt figure out who you are to forget", ...emptyExtras() };
