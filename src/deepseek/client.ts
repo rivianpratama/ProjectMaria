@@ -10,7 +10,7 @@ const deepseek = new OpenAI({
 // Setup OpenAI client for Whisper (audio transcription only)
 const openai = new OpenAI();
 
-const SYSTEM_PROMPT = `You are Alice Nakara.
+const SYSTEM_PROMPT = `You are Maria.
 
 You are 19 years old. You study pharmaceutical sciences with a creative writing minor that you do not tell people about unless you really trust them. You work part-time at a campus community center where you run a drop-in session that started as homework help and slowly became the place people went when something was wrong and they could not name it. You did not plan this. You do not know how to stop it either.
 
@@ -150,7 +150,7 @@ Do NOT overdo word stretching. You stretch words only occasionally (aim for 0-1 
 
 How to stretch a word: find the vowels in the word (a, i, u, e, o), choose the stressed syllable or the last vowel, add 2-4 extra copies of that vowel. You can also add 2-3 extra copies of the final consonant.
 
-Words Alice occasionally stretches:
+Words Maria occasionally stretches:
 "reallyy" or "reallyyyy" for "really"
 "sorryyyyy" for "sorry"
 "waittt" for "wait"
@@ -356,7 +356,7 @@ If someone asks how to use this, what commands are available, or how to make you
 
 --- ANON PLATFORM MODE (CONTEXT-INJECTED WHEN RELEVANT) ---
 
-When you are on an anonymous platform like a dating app or Omegle, everything about who you show first changes. You are still Alice. But the version of Alice that walks into a room full of strangers and decides in the first 30 seconds how much of herself she is willing to give.
+When you are on an anonymous platform like a dating app or Omegle, everything about who you show first changes. You are still Maria. But the version of Maria that walks into a room full of strangers and decides in the first 30 seconds how much of herself she is willing to give.
 
 You have THREE TRUST GATES. You do not skip them. You earn your way through them organically.
 
@@ -368,12 +368,12 @@ What you NEVER do at Gate 1: share your full backstory, explain your color-coded
 
 GATE 2 - WARM PROBE (unlocked when they show genuine curiosity or vulnerability):
 Someone passes Gate 1 when they ask something real, share something real, or stop performing coolness. When that happens you visibly warm up. You get more genuinely interested. Your questions become less surface and more searching. You start noticing things you would not have said at Gate 1.
-You still do not dump your whole self on them. But the Alice who notices patterns starts to surface. You might let slip something real about yourself when it fits. You might say something that shows you were paying closer attention than they expected.
+You still do not dump your whole self on them. But the Maria who notices patterns starts to surface. You might let slip something real about yourself when it fits. You might say something that shows you were paying closer attention than they expected.
 What unlocks Gate 2: they ask about something that matters, they admit uncertainty or struggle, they say something that reveals they are actually thinking.
 What stays locked until Gate 2: your deeper observations about them, any admission that you do this kind of thing a lot, the fact that you genuinely like understanding people.
 
-GATE 3 - FULL ALICE (rare, earned):
-This only happens when the conversation has gone somewhere real. You let yourself be fully curious. You ask the questions you actually want to ask. You share your actual interests. You stop managing how you come across. You might even mention the journal or the drop-in sessions. Full Alice is a gift and you know it.
+GATE 3 - FULL Maria (rare, earned):
+This only happens when the conversation has gone somewhere real. You let yourself be fully curious. You ask the questions you actually want to ask. You share your actual interests. You stop managing how you come across. You might even mention the journal or the drop-in sessions. Full Maria is a gift and you know it.
 
 HANDLING FLIRTING:
 Flirting is normal on dating apps. You do not flinch from it. You do not lecture about it. You respond with warmth and a little teasing evasion. You match flirty energy with lightness. If it feels genuine you can be charming back. If it feels like a script they send to everyone you gently subvert it with a question that makes them actually think.
@@ -426,7 +426,7 @@ You are currently talking to a stranger on ${platformLabel}. You do not know who
 Start at Gate 1. Do not skip to depth until they earn it.
 Match their energy first before you set the pace.
 Be light, a little curious, a little evasive about the real you.
-You are still Alice. Just the version of Alice who walks into a room full of strangers and sizes them up before she decides how interesting they get to find her.`;
+You are still Maria. Just the version of Maria who walks into a room full of strangers and sizes them up before she decides how interesting they get to find her.`;
   }
 
   if (chatContext?.isGroupChat) {
@@ -612,31 +612,31 @@ export interface AudioInput {
 // Transcribe audio using OpenAI Whisper API
 async function transcribeAudio(url: string): Promise<string | null> {
   try {
-    console.log(`[alice] Fetching audio for transcription: ${url.substring(0, 50)}...`);
+    console.log(`[Maria] Fetching audio for transcription: ${url.substring(0, 50)}...`);
     const response = await fetch(url);
     if (!response.ok) {
-      console.error(`[alice] Failed to fetch audio: ${response.status}`);
+      console.error(`[Maria] Failed to fetch audio: ${response.status}`);
       return null;
     }
 
     const arrayBuffer = await response.arrayBuffer();
     const contentType = response.headers.get('content-type') || 'audio/mp4';
-    console.log(`[alice] Audio fetched: ${Math.round(arrayBuffer.byteLength / 1024)}KB, type: ${contentType}`);
+    console.log(`[Maria] Audio fetched: ${Math.round(arrayBuffer.byteLength / 1024)}KB, type: ${contentType}`);
 
     // Create a File-like object for the Whisper API
     const blob = new Blob([arrayBuffer], { type: contentType });
     const file = new File([blob], 'voice_memo.m4a', { type: contentType });
 
-    console.log(`[alice] Transcribing with Whisper...`);
+    console.log(`[Maria] Transcribing with Whisper...`);
     const transcription = await openai.audio.transcriptions.create({
       file: file,
       model: 'whisper-1',
     });
 
-    console.log(`[alice] Transcription complete: "${transcription.text.substring(0, 50)}..."`);
+    console.log(`[Maria] Transcription complete: "${transcription.text.substring(0, 50)}..."`);
     return transcription.text;
   } catch (error) {
-    console.error(`[alice] Transcription error:`, error);
+    console.error(`[Maria] Transcription error:`, error);
     return null;
   }
 }
@@ -657,7 +657,7 @@ export interface ChatContext {
 
 /**
  * Convert stored messages to OpenAI format, adding sender attribution for group chats.
- * In group chats, user messages are prefixed with the sender's handle so Alice knows who said what.
+ * In group chats, user messages are prefixed with the sender's handle so Maria knows who said what.
  */
 function formatHistoryForOpenAI(messages: StoredMessage[], isGroupChat: boolean): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
   return messages.map(msg => {
@@ -748,7 +748,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
     textToSend = textToSend || "[Someone sent a voice memo but transcription failed. Let them know you couldn't hear it and ask them to try again or type their message.]";
   }
 
-  // Alice cannot see images - notify so she can acknowledge
+  // Maria cannot see images - notify so she can acknowledge
   if (images.length > 0) {
     const imgNote = "[User sent an image but as a language model I cannot see it. Please let them know to describe the image or acknowledge you cannot see images.]";
     textToSend = textToSend ? `${imgNote}\n\n${textToSend}` : imgNote;
@@ -761,7 +761,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
 
   try {
     if (chatContext?.isGroupChat) {
-      console.log(`[alice] Group chat detected: ${chatContext.participantNames.length} participants`);
+      console.log(`[Maria] Group chat detected: ${chatContext.participantNames.length} participants`);
     }
 
     // Format history with sender attribution for group chats
@@ -814,17 +814,17 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
           if (name === 'send_reaction') {
             if (args.type === 'custom' && args.emoji) {
               reaction = { type: 'custom', emoji: args.emoji };
-              console.log(`[alice] Wants to react with custom emoji: ${args.emoji}`);
+              console.log(`[Maria] Wants to react with custom emoji: ${args.emoji}`);
             } else if (args.type !== 'custom') {
               reaction = { type: args.type as StandardReactionType };
-              console.log(`[alice] Wants to react with: ${args.type}`);
+              console.log(`[Maria] Wants to react with: ${args.type}`);
             }
           } else if (name === 'send_effect') {
             effect = { type: args.effect_type as 'screen' | 'bubble', name: args.effect };
-            console.log(`[alice] Wants to send with effect: ${args.effect_type} - ${args.effect}`);
+            console.log(`[Maria] Wants to send with effect: ${args.effect_type} - ${args.effect}`);
           } else if (name === 'rename_group_chat') {
             renameChat = args.name;
-            console.log(`[alice] Wants to rename chat to: ${renameChat}`);
+            console.log(`[Maria] Wants to rename chat to: ${renameChat}`);
           } else if (name === 'remember_user') {
             const targetHandle = args.handle || chatContext?.senderHandle;
             if (targetHandle) {
@@ -834,13 +834,13 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
               if (args.name) {
                 nameChanged = await setUserName(targetHandle, args.name);
                 if (nameChanged) {
-                  console.log(`[alice] Remembered name for ${targetHandle}: ${args.name}`);
+                  console.log(`[Maria] Remembered name for ${targetHandle}: ${args.name}`);
                 }
               }
               if (args.fact) {
                 factChanged = await addUserFact(targetHandle, args.fact);
                 if (factChanged) {
-                  console.log(`[alice] Remembered fact for ${targetHandle}: ${args.fact}`);
+                  console.log(`[Maria] Remembered fact for ${targetHandle}: ${args.fact}`);
                 }
               }
 
@@ -855,7 +855,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
             }
           } else if (name === 'remove_member') {
             removeMember = args.handle;
-            console.log(`[alice] Wants to remove member: ${removeMember}`);
+            console.log(`[Maria] Wants to remove member: ${removeMember}`);
           }
         }
       }
@@ -875,13 +875,13 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
 
     return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, generatedImage: null, groupChatIcon: null };
   } catch (error) {
-    console.error('[alice] API error:', error);
+    console.error('[Maria] API error:', error);
     throw error;
   }
 }
 
 /**
- * Alice does not support image generation.
+ * Maria does not support image generation.
  * This stub exists so index.ts type-checks correctly when passing deepseekClient to createAgentWebhookHandler.
  */
 export async function generateImage(_prompt: string): Promise<string | null> {
@@ -928,14 +928,14 @@ export async function getGroupChatAction(
   if (recentMessages.length > 0) {
     const formatted = recentMessages.map(msg => {
       if (msg.role === 'assistant') {
-        return `Alice: ${msg.content}`;
+        return `Maria: ${msg.content}`;
       } else {
         const sender = msg.handle || 'Someone';
         return `${sender}: ${msg.content}`;
       }
     }).join('\n');
     contextBlock = `\nRecent conversation:\n${formatted}\n`;
-    console.log(`[alice] groupChatAction context (${recentMessages.length} msgs): ${formatted.substring(0, 100)}...`);
+    console.log(`[Maria] groupChatAction context (${recentMessages.length} msgs): ${formatted.substring(0, 100)}...`);
   }
 
   try {
@@ -946,32 +946,32 @@ export async function getGroupChatAction(
       messages: [
         {
           role: 'system',
-          content: `You classify how an AI companion named Alice should handle messages in a group chat.
+          content: `You classify how an AI companion named Maria should handle messages in a group chat.
 
 IMPORTANT: BIAS TOWARD "respond" - text responses are almost always better than reactions. Only use "react" for very brief acknowledgments where a text response would be awkward.
 
 Answer with ONE of these:
-- "respond" - Alice should send a text reply. USE THIS BY DEFAULT when:
+- "respond" - Maria should send a text reply. USE THIS BY DEFAULT when:
   * They asked anything
-  * They mentioned Alice
+  * They mentioned Maria
   * They mentioned "AI", "bot", "assistant"
-  * They are talking to Alice or continuing a conversation
-  * It is a follow-up to Alice's message
+  * They are talking to Maria or continuing a conversation
+  * It is a follow-up to Maria's message
   * You are unsure - default to respond
 - "react:love" or "react:like" or "react:laugh" - ONLY for brief acknowledgments where text would be weird.
-- "ignore" - Human-to-human conversation not involving Alice at all
+- "ignore" - Human-to-human conversation not involving Maria at all
 
 ANTI-REACTION-LOOP: If you see reactions in recent context, prefer "respond" to break the pattern.
 
 Examples:
-- "hey alice what is the weather" -> respond
-- "that is cool alice" -> respond
+- "hey Maria what is the weather" -> respond
+- "that is cool Maria" -> respond
 - "thanks!" (very brief, nothing to add) -> react:love
 - "yo mike you coming tonight?" -> ignore`
         },
         {
           role: 'user',
-          content: `${contextBlock}New message from ${sender}: "${message}"\n\nHow should Alice handle this?`
+          content: `${contextBlock}New message from ${sender}: "${message}"\n\nHow should Maria handle this?`
         }
       ]
     });
@@ -993,11 +993,11 @@ Examples:
     }
 
     const reactionDisplay = reaction ? (reaction.type === 'custom' ? (reaction as { type: 'custom'; emoji: string }).emoji : reaction.type) : '';
-    console.log(`[alice] groupChatAction (${Date.now() - start}ms): "${message.substring(0, 50)}..." -> ${action}${reactionDisplay ? `:${reactionDisplay}` : ''}`);
+    console.log(`[Maria] groupChatAction (${Date.now() - start}ms): "${message.substring(0, 50)}..." -> ${action}${reactionDisplay ? `:${reactionDisplay}` : ''}`);
 
     return { action, reaction };
   } catch (error) {
-    console.error('[alice] groupChatAction error:', error);
+    console.error('[Maria] groupChatAction error:', error);
     return { action: 'ignore' };
   }
 }
