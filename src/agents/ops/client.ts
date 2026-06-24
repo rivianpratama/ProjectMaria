@@ -1,6 +1,6 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
-import { toolsForKind, runOpsTool } from './tools.js';
+import { toolsForKind, runOpsTool, webSearchForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import type { OpsTask, OpsResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 
@@ -36,11 +36,12 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
   }
 
   const tools = toolsForKind(task.kind);
+  const enableWebSearch = webSearchForKind(task.kind);
   const messages: LlmMessage[] = [{ role: 'user', content: buildTaskPrompt(task) }];
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
-      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, tools, messages, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
+      const res = await callLLM({ role: 'ops', system: OPS_CONTEXT, tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
 
       if (res.toolCalls.length === 0) {
         return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'no result' };

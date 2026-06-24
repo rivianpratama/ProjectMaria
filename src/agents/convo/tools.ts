@@ -42,8 +42,8 @@ export const REMEMBER_USER_TOOL: LlmToolDef = {
 export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   name: 'delegate_to_ops',
   description: [
-    'Hand a task to the Ops engine (a deliberate, powerful model) for deep work. Use whenever the answer needs DealMachine property/people data, the agent\'s Gmail, or cross-deal data,',
-    'OR when a request is substantive enough that careful reasoning would help (use kind "general" for those).',
+    'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the agent\'s Gmail, cross-deal data, current market data, or investor analytics (ARV, cap rate, rental yield, wholesale math, CMAs),',
+    'OR when a request is substantive enough that careful reasoning would help (use kind "general" for investor/market/business reasoning and anything else with no specific tool).',
     'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now (e.g. "on it, give me a sec 👍").',
     'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would.',
   ].join(' '),
@@ -53,7 +53,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
       kind: {
         type: 'string',
         enum: ['dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'vision_escalation', 'general'],
-        description: 'dealmachine=property specs/owner/value/comps + people/owner contact info from public property data via DealMachine (Gmail-free); contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the agent\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; vision_escalation=hard/safety photo read; general=any substantive request with no specific tool (Ops reasons from your meta_prompt).',
+        description: 'dealmachine=property specs/owner/value/comps + people/owner contact info from public property data via DealMachine (Gmail-free), and property-data-driven investor numbers; contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the agent\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; vision_escalation=hard/safety photo read; general=investor analytics / market / business reasoning or any substantive request with no specific tool (Ops reasons + web-searches from your meta_prompt).',
       },
       request: { type: 'string', description: "The agent's underlying ask, distilled." },
       meta_prompt: {

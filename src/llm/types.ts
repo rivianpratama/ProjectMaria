@@ -33,6 +33,7 @@ export interface LlmRequest {
   maxTokens?: number;
   temperature?: number;
   enableWebSearch?: boolean; // Anthropic-only; dropped on OpenRouter fallback
+  webSearchMaxUses?: number; // cap searches per request when enableWebSearch (Anthropic web_search max_uses)
   modelOverride?: string;
   trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
 }

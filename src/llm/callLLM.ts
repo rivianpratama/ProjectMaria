@@ -28,6 +28,11 @@ function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.Cont
   });
 }
 
+// The web_search server tool can return stop_reason 'pause_turn' mid-turn; we must echo the
+// response content back verbatim (it carries encrypted citation tokens) and continue. Bound the
+// continuations so a runaway can't loop. SDK 0.39 doesn't type these wire features — hence the casts.
+const MAX_PAUSE_CONTINUATIONS = 4;
+
 async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const model = req.modelOverride || MODELS[req.role].anthropic;
   const tools: Anthropic.Tool[] = (req.tools ?? []).map(t => ({
@@ -36,7 +41,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
   }));
   if (req.enableWebSearch) {
-    tools.push({ type: 'web_search_20250305', name: 'web_search' } as unknown as Anthropic.Tool);
+    tools.push({ type: 'web_search_20250305', name: 'web_search', max_uses: req.webSearchMaxUses ?? 3 } as unknown as Anthropic.Tool);
   }
 
   const messages: Anthropic.MessageParam[] = req.messages.map(m => ({
@@ -44,7 +49,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     content: toAnthropicContent(m.content),
   }));
 
-  const resp = await anthropic.messages.create({
+  const create = () => anthropic.messages.create({
     model,
     max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
     ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
@@ -53,14 +58,30 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     messages,
   });
 
+  let resp = await create();
   const textParts: string[] = [];
-  const toolCalls: LlmResult['toolCalls'] = [];
-  for (const block of resp.content) {
-    if (block.type === 'text') textParts.push(block.text);
-    else if (block.type === 'tool_use') {
-      toolCalls.push({ id: block.id, name: block.name, input: block.input as Record<string, unknown> });
+  let toolCalls: LlmResult['toolCalls'] = [];
+
+  for (let i = 0; ; i++) {
+    const stepToolCalls: LlmResult['toolCalls'] = [];
+    for (const block of resp.content) {
+      if (block.type === 'text') textParts.push(block.text);
+      else if (block.type === 'tool_use') {
+        stepToolCalls.push({ id: block.id, name: block.name, input: block.input as Record<string, unknown> });
+      }
+      // server_tool_use / web_search_tool_result blocks are resolved server-side; ignore them here.
     }
+    toolCalls = stepToolCalls;
+
+    // Continue the same turn while the server tool (web_search) pauses, bounded.
+    if ((resp.stop_reason as string) === 'pause_turn' && i < MAX_PAUSE_CONTINUATIONS) {
+      messages.push({ role: 'assistant', content: resp.content as unknown as Anthropic.MessageParam['content'] });
+      resp = await create();
+      continue;
+    }
+    break;
   }
+
   return {
     text: textParts.length ? textParts.join('\n') : null,
     toolCalls,

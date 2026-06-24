@@ -131,6 +131,19 @@ export function toolsForKind(kind: TaskKind): LlmToolDef[] {
   return (KIND_TOOLS[kind] ?? KIND_TOOLS.general).map(n => ALL_OPS_TOOLS[n]);
 }
 
+// Web search (Anthropic server tool) is enabled only for the open-reasoning / market-data kinds; the
+// model self-gates whether it actually searches. Gmail/DB-grounded kinds never search (privacy + cost).
+const WEB_SEARCH_ENABLED = process.env.OPS_WEB_SEARCH_ENABLED !== 'false';
+export const OPS_WEB_SEARCH_MAX_USES = Number(process.env.OPS_WEB_SEARCH_MAX_USES || 3);
+const KIND_WEB_SEARCH: Partial<Record<TaskKind, boolean>> = {
+  dealmachine: true,
+  general: true,
+};
+
+export function webSearchForKind(kind: TaskKind): boolean {
+  return WEB_SEARCH_ENABLED && !!KIND_WEB_SEARCH[kind];
+}
+
 /** Coerce a model-supplied object arg (some providers stringify nested JSON). */
 function asObject(v: unknown): Record<string, unknown> | undefined {
   if (v == null) return undefined;
