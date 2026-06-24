@@ -25,20 +25,22 @@
   ],
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "build": "tsc && cpx \"src/agents/**/*.md\" dist/agents",
+    "copy:context": "cpx \"src/agents/**/*.md\" dist/agents",
     "start": "node dist/index.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
-    "@aws-sdk/client-dynamodb": "^3.971.0",
-    "@aws-sdk/lib-dynamodb": "^3.971.0",
+    "@supabase/supabase-js": "^2.108.2",
     "dotenv": "^17.2.3",
     "express": "^4.21.0",
+    "googleapis": "^173.0.0",
     "openai": "^6.16.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.0.0",
+    "cpx2": "^9.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
   }

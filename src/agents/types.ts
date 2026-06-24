@@ -1,0 +1,34 @@
+// Orchestration contract shared by the Convo (front-line) and Ops (back-line) agents.
+
+export type TaskKind =
+  | 'property_lookup'    // S2 DealMachine
+  | 'contract_intel'     // S1 Gmail/PDF contract facts
+  | 'pipeline_view'      // S5 cross-deal deadlines / status / stalled
+  | 'party_map'          // S6 parties on a deal
+  | 'contact_enrich'     // S3 identify a contact
+  | 'email_draft'        // S7 draft a message
+  | 'client_history'     // S8 prior deals / last contact / timeline
+  | 'vision_escalation'; // S4 hard photo read escalated to Opus
+
+export interface OpsTask {
+  id: string;
+  chatId: string;
+  agentHandle: string;
+  kind: TaskKind;
+  request: string;          // the user's underlying ask, verbatim or distilled
+  addressHint?: string;
+  dealHint?: string;
+  imageUrls?: string[];
+  createdAt: number;
+}
+
+export type OpsStatus = 'ok' | 'not_found' | 'needs_auth' | 'rate_limited' | 'error';
+
+export interface OpsResult {
+  taskId: string;
+  kind: TaskKind;
+  status: OpsStatus;
+  summary: string;          // accurate plain text; Convo re-voices this
+  data?: Record<string, unknown>;
+  authUrl?: string;         // set when status === 'needs_auth'
+}

@@ -2,9 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import { createWebhookHandler } from './webhook/handler.js';
 import { sendMessage, markAsRead, startTyping, stopTyping, sendReaction, shareContactCard, getChat, renameGroupChat, setGroupChatIcon, removeParticipant } from './linq/client.js';
-import { chat, getGroupChatAction, getTextForEffect, generateImage } from './claude/client.js';
+import * as convoClient from './agents/convo/client.js';
 import * as deepseekClient from './deepseek/client.js';
 import { getUserProfile, addMessage } from './state/conversation.js';
+import { runOpsAndFollowUp } from './agents/orchestrator.js';
+import { createOAuthRouter } from './oauth/routes.js';
+import type { DeferredTask } from './oauth/google.js';
+import { startSweeper } from './pipeline/sweeper.js';
+import type { OpsTask } from './agents/types.js';
 
 // Clean up LLM response formatting quirks before sending
 function cleanResponse(text: string): string {
@@ -54,13 +59,38 @@ interface PendingMessage {
   service?: MessageService;
 }
 
+// Reaction shape used by the Linq sendReaction call.
+type Reaction = { type: 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question' } | { type: 'custom'; emoji: string };
+
+// Result returned by an agent's chat(). New orchestration fields (delegatedTask,
+// gmailConsentUrl) are optional so the legacy Deepseek agent still satisfies it.
+interface AgentChatResult {
+  text: string | null;
+  reaction: Reaction | null;
+  effect: { type: 'screen' | 'bubble'; name: string } | null;
+  renameChat: string | null;
+  rememberedUser: { name?: string; fact?: string; isForSender?: boolean } | null;
+  generatedImage: { url: string; prompt: string } | null;
+  groupChatIcon: { prompt: string } | null;
+  removeMember: string | null;
+  delegatedTask?: OpsTask | null;
+  gmailConsentUrl?: string | null;
+}
+
+interface AgentClient {
+  chat: (chatId: string, userMessage: string, images: ExtractedMedia[], audio: ExtractedMedia[], chatContext?: unknown) => Promise<AgentChatResult>;
+  getGroupChatAction: (message: string, sender: string, chatId: string) => Promise<{ action: 'respond' | 'react' | 'ignore'; reaction?: Reaction }>;
+  getTextForEffect: (effectName: string) => Promise<string>;
+  generateImage: (prompt: string) => Promise<string | null>;
+}
+
 interface PendingChat {
   chatId: string;
   messages: PendingMessage[];
   timer: NodeJS.Timeout | null;
   isTyping: boolean;
   isProcessing: boolean;
-  agentClient: { chat: typeof chat, getGroupChatAction: typeof getGroupChatAction, getTextForEffect: typeof getTextForEffect, generateImage: typeof generateImage };
+  agentClient: AgentClient;
 }
 
 const pendingChats = new Map<string, PendingChat>();
@@ -199,8 +229,42 @@ function startDebounceTimer(chatId: string) {
   }, USER_REPLY_WAIT_MS);
 }
 
+/**
+ * Send an out-of-band message (Ops follow-up, proactive alert, post-OAuth reply)
+ * using the same human pacing + typing-awareness as a normal reply. Splits on
+ * "---"/newlines into separate bubbles. Records to history by default.
+ */
+async function sendFollowUp(chatId: string, text: string, record = true): Promise<void> {
+  const messages = text.split(/(?:---|[\r\n]+)/).map(m => cleanResponse(m)).filter(m => m.length > 0);
+  if (messages.length === 0) return;
+  for (let i = 0; i < messages.length; i++) {
+    await waitForUserQuiet(chatId);
+    await sleep(randomBetween(1000, 2000));
+    await startTyping(chatId);
+    await sleep(getHumanTypingDurationMs(messages[i]));
+    await waitForUserQuiet(chatId);
+    await sendMessage(chatId, messages[i]);
+  }
+  if (record) await addMessage(chatId, 'assistant', messages.join(' '));
+}
+
+/** Re-run a request after Gmail connects (the OAuth callback fires this). */
+async function runDeferredTask(task: DeferredTask): Promise<void> {
+  try {
+    const profile = await getUserProfile(task.agentHandle);
+    const result = await convoClient.chat(task.chatId, task.request, [], [], {
+      isGroupChat: false, participantNames: [], chatName: null,
+      senderHandle: task.agentHandle, senderProfile: profile,
+    });
+    if (result.delegatedTask) void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
+    else if (result.text) await sendFollowUp(task.chatId, result.text, false);
+  } catch (err) {
+    console.error('[main] runDeferredTask failed', err);
+  }
+}
+
 // The core processing logic extracted from the webhook handler
-async function processMessage(agentClient: { chat: typeof chat, getGroupChatAction: typeof getGroupChatAction, getTextForEffect: typeof getTextForEffect, generateImage: typeof generateImage }, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService) {
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -262,7 +326,7 @@ async function processMessage(agentClient: { chat: typeof chat, getGroupChatActi
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
-  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember } = await agentClient.chat(chatId, text, images, audio, {
+  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await agentClient.chat(chatId, text, images, audio, {
     isGroupChat,
     participantNames,
     chatName: chatInfo.display_name,
@@ -377,10 +441,24 @@ async function processMessage(agentClient: { chat: typeof chat, getGroupChatActi
     console.log(`[main] Reaction-only response (saved to history for context)`);
   }
 
+  // Send the Gmail consent link as its own tappable bubble (after the ack text).
+  if (gmailConsentUrl) {
+    await waitForUserQuiet(chatId);
+    await sleep(randomBetween(500, 1200));
+    await sendMessage(chatId, gmailConsentUrl);
+    console.log(`[main] Sent Gmail consent link to ${from}`);
+  }
+
+  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp.
+  if (delegatedTask) {
+    console.log(`[main] Delegating ${delegatedTask.kind} task to Ops`);
+    void runOpsAndFollowUp(delegatedTask, sendFollowUp);
+  }
+
   console.log(`[main] Reply sent to ${from}`);
 }
 
-const createAgentWebhookHandler = (agentClient: { chat: typeof chat, getGroupChatAction: typeof getGroupChatAction, getTextForEffect: typeof getTextForEffect, generateImage: typeof generateImage }) => {
+const createAgentWebhookHandler = (agentClient: AgentClient) => {
   return createWebhookHandler(
     async (chatId, from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service) => {
       if (!pendingChats.has(chatId)) {
@@ -426,24 +504,32 @@ const createAgentWebhookHandler = (agentClient: { chat: typeof chat, getGroupCha
   );
 };
 
-// Webhook endpoint for Linq Blue (Claude)
-app.post('/webhook', createAgentWebhookHandler({ chat, getGroupChatAction, getTextForEffect, generateImage }));
+// Gmail per-user OAuth callback (consent link is generated in chat by Maria).
+app.use(createOAuthRouter({ sendFollowUp, runDeferredTask }));
 
-// Webhook endpoint for Linq Blue (Deepseek)
-app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient));
+// Primary webhook — Maria (Convo agent, delegates to Ops). The casts bridge each
+// agent's concrete client to the relaxed AgentClient contract.
+app.post('/webhook', createAgentWebhookHandler(convoClient as unknown as AgentClient));
+
+// Legacy webhook — original Deepseek persona, kept as a regression anchor.
+app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient as unknown as AgentClient));
 
 // Start server
 app.listen(PORT, () => {
+  // Proactive deadline sweeper (in-process; reuses the paced sender).
+  startSweeper(sendFollowUp);
+
   console.log(`
 ╔═══════════════════════════════════════════════════════╗
-║     Linq Blue <-> Claude & Deepseek Bridge            ║
+║          Project Maria — Real-Estate Assistant         ║
 ╠═══════════════════════════════════════════════════════╣
 ║  Server running on http://localhost:${PORT}              ║
 ║                                                       ║
 ║  Endpoints:                                           ║
-║    POST /webhook           - Claude receiver          ║
-║    POST /webhook/deepseek  - Deepseek receiver        ║
-║    GET  /health            - Health check             ║
+║    POST /webhook                 - Maria (Convo→Ops)   ║
+║    POST /webhook/deepseek        - legacy persona      ║
+║    GET  /oauth/google/callback   - Gmail OAuth         ║
+║    GET  /health                  - Health check        ║
 ║                                                       ║
 ║  Next steps:                                          ║
 ║    1. Run: ngrok http ${PORT}                            ║

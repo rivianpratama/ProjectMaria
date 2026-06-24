@@ -1,0 +1,45 @@
+// Provider-neutral LLM shapes so agents never import SDK types directly.
+
+export type LlmRole = 'convo' | 'ops' | 'classify';
+
+export interface LlmTextBlock { type: 'text'; text: string }
+export interface LlmImageBlock { type: 'image'; url: string; mimeType?: string }
+/** PDF/document block — Anthropic-native (used for contract extraction). */
+export interface LlmDocumentBlock { type: 'document'; mediaType: string; data: string } // base64
+export type LlmContentBlock = LlmTextBlock | LlmImageBlock | LlmDocumentBlock;
+
+export interface LlmMessage {
+  role: 'user' | 'assistant';
+  content: string | LlmContentBlock[];
+}
+
+export interface LlmToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface LlmToolCall {
+  id?: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+export interface LlmRequest {
+  role: LlmRole;
+  system?: string;
+  messages: LlmMessage[];
+  tools?: LlmToolDef[];
+  maxTokens?: number;
+  temperature?: number;
+  enableWebSearch?: boolean; // Anthropic-only; dropped on OpenRouter fallback
+  modelOverride?: string;
+}
+
+export interface LlmResult {
+  text: string | null;
+  toolCalls: LlmToolCall[];
+  stopReason: string | null;
+  provider: 'anthropic' | 'openrouter';
+  model: string;
+}

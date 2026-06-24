@@ -1,0 +1,24 @@
+// In-memory fallback store mirroring every table. Used for local dev (no
+// Supabase creds) and as a degradation path on transient Supabase errors.
+// Data is per-process and lost on restart — never for production.
+
+import type {
+  StoredMessage, UserProfile, Deal, Property, Contact, Deadline, Reminder,
+  GmailToken, OAuthState, Workflow,
+} from './types.js';
+
+export const mem = {
+  // chatId -> messages (also tracks lastActive for TTL emulation)
+  messages: new Map<string, { content: StoredMessage; at: number }[]>(),
+  profiles: new Map<string, UserProfile>(),
+  deals: new Map<string, Deal>(),
+  properties: new Map<string, Property>(),
+  contacts: new Map<string, Contact>(),
+  dealParties: new Map<string, { dealId: string; contactId: string; role: string }>(),
+  contractFacts: new Map<string, { id: string; dealId: string; sourceMessageId?: string; sourceAttachmentId?: string; facts: Record<string, unknown>; extractedAt: number }>(),
+  deadlines: new Map<string, Deadline>(),
+  reminders: new Map<string, Reminder>(),
+  gmailTokens: new Map<string, GmailToken>(),
+  oauthState: new Map<string, OAuthState>(),
+  workflows: new Map<string, Workflow>(),
+};

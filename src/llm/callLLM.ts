@@ -1,0 +1,145 @@
+import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
+import { MODELS, MAX_TOKENS } from './models.js';
+import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef } from './types.js';
+
+const anthropic = new Anthropic();
+const openrouter = process.env.OPENROUTER_API_KEY
+  ? new OpenAI({ apiKey: process.env.OPENROUTER_API_KEY, baseURL: 'https://openrouter.ai/api/v1' })
+  : null;
+
+/** Retryable = transient. 4xx auth/validation must fail loud (no silent double-billing). */
+function shouldFallback(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (typeof status === 'number') return status >= 500 || status === 429;
+  // Network/connection errors (no status) are retryable.
+  return true;
+}
+
+// --- Anthropic ------------------------------------------------------------
+function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.ContentBlockParam[] | string {
+  if (typeof content === 'string') return content;
+  return content.map((b): Anthropic.ContentBlockParam => {
+    if (b.type === 'text') return { type: 'text', text: b.text };
+    if (b.type === 'image') return { type: 'image', source: { type: 'url', url: b.url } };
+    // document (PDF)
+    return { type: 'document', source: { type: 'base64', media_type: b.mediaType as 'application/pdf', data: b.data } };
+  });
+}
+
+async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
+  const model = req.modelOverride || MODELS[req.role].anthropic;
+  const tools: Anthropic.Tool[] = (req.tools ?? []).map(t => ({
+    name: t.name,
+    description: t.description,
+    input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
+  }));
+  if (req.enableWebSearch) {
+    tools.push({ type: 'web_search_20250305', name: 'web_search' } as unknown as Anthropic.Tool);
+  }
+
+  const messages: Anthropic.MessageParam[] = req.messages.map(m => ({
+    role: m.role,
+    content: toAnthropicContent(m.content),
+  }));
+
+  const resp = await anthropic.messages.create({
+    model,
+    max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
+    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+    ...(req.system ? { system: req.system } : {}),
+    ...(tools.length ? { tools } : {}),
+    messages,
+  });
+
+  const textParts: string[] = [];
+  const toolCalls: LlmResult['toolCalls'] = [];
+  for (const block of resp.content) {
+    if (block.type === 'text') textParts.push(block.text);
+    else if (block.type === 'tool_use') {
+      toolCalls.push({ id: block.id, name: block.name, input: block.input as Record<string, unknown> });
+    }
+  }
+  return {
+    text: textParts.length ? textParts.join('\n') : null,
+    toolCalls,
+    stopReason: resp.stop_reason ?? null,
+    provider: 'anthropic',
+    model,
+  };
+}
+
+// --- OpenRouter (OpenAI-compatible) --------------------------------------
+function toOpenRouterContent(content: string | LlmContentBlock[]): OpenAI.Chat.Completions.ChatCompletionContentPart[] | string {
+  if (typeof content === 'string') return content;
+  const parts: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [];
+  for (const b of content) {
+    if (b.type === 'text') parts.push({ type: 'text', text: b.text });
+    else if (b.type === 'image') parts.push({ type: 'image_url', image_url: { url: b.url } });
+    // document/PDF blocks are dropped on the OpenRouter fallback (Anthropic-only feature)
+    else parts.push({ type: 'text', text: '[a PDF attachment could not be processed on the fallback provider]' });
+  }
+  return parts;
+}
+
+function toOpenRouterTools(tools: LlmToolDef[]): OpenAI.Chat.Completions.ChatCompletionTool[] {
+  return tools.map(t => ({
+    type: 'function',
+    function: { name: t.name, description: t.description, parameters: t.inputSchema },
+  }));
+}
+
+async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
+  if (!openrouter) throw new Error('OPENROUTER_API_KEY not configured (fallback unavailable)');
+  const model = req.modelOverride || MODELS[req.role].openrouter;
+  if (req.enableWebSearch) console.warn('[llm] web_search dropped on OpenRouter fallback (Anthropic-only)');
+
+  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
+  if (req.system) messages.push({ role: 'system', content: req.system });
+  for (const m of req.messages) {
+    messages.push({ role: m.role, content: toOpenRouterContent(m.content) } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
+  }
+
+  const resp = await openrouter.chat.completions.create({
+    model,
+    max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
+    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+    messages,
+    ...(req.tools?.length ? { tools: toOpenRouterTools(req.tools) } : {}),
+  });
+
+  const choice = resp.choices[0];
+  const toolCalls: LlmResult['toolCalls'] = [];
+  for (const tc of choice.message.tool_calls ?? []) {
+    if (tc.type === 'function') {
+      let input: Record<string, unknown> = {};
+      try { input = JSON.parse(tc.function.arguments || '{}'); } catch { /* ignore malformed */ }
+      toolCalls.push({ id: tc.id, name: tc.function.name, input });
+    }
+  }
+  return {
+    text: choice.message.content || null,
+    toolCalls,
+    stopReason: choice.finish_reason ?? null,
+    provider: 'openrouter',
+    model,
+  };
+}
+
+/**
+ * Single entry point used by both agents. Anthropic primary; on a transient
+ * failure, falls back to OpenRouter when configured.
+ */
+export async function callLLM(req: LlmRequest): Promise<LlmResult> {
+  try {
+    return await callAnthropic(req);
+  } catch (err) {
+    if (openrouter && shouldFallback(err)) {
+      console.warn(`[llm] Anthropic call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to OpenRouter`);
+      return await callOpenRouter(req);
+    }
+    throw err;
+  }
+}
+
+export type { LlmRequest, LlmResult } from './types.js';

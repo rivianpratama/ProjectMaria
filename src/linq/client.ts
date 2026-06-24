@@ -65,6 +65,27 @@ export async function getChat(chatId: string): Promise<ChatInfo> {
   return data;
 }
 
+// Weak proxy for "do I already have a thread with this number?" — Linq Blue has
+// no person/network lookup. Returns the matching chat or null. Degrades to null
+// (never throws) on error or unknown pagination shape.
+export async function findChatByHandle(handle: string): Promise<ChatInfo | null> {
+  if (!API_TOKEN) return null;
+  try {
+    const response = await fetch(`${BASE_URL}/chats`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${API_TOKEN}` },
+    });
+    if (!response.ok) return null;
+    const data = await response.json() as { chats?: ChatInfo[] } | ChatInfo[];
+    const chats: ChatInfo[] = Array.isArray(data) ? data : (data.chats ?? []);
+    const norm = handle.replace(/[^\d+]/g, '');
+    return chats.find(c => c.handles?.some(h => h.handle.replace(/[^\d+]/g, '').endsWith(norm.slice(-10)))) ?? null;
+  } catch (error) {
+    console.error('[linq] findChatByHandle failed (non-fatal):', error);
+    return null;
+  }
+}
+
 export type ScreenEffect = 'confetti' | 'fireworks' | 'lasers' | 'sparkles' | 'celebration' | 'hearts' | 'love' | 'balloons' | 'happy_birthday' | 'echo' | 'spotlight';
 export type BubbleEffect = 'slam' | 'loud' | 'gentle' | 'invisible_ink';
 export type MessageEffect = { type: 'screen' | 'bubble'; name: string };

@@ -1,0 +1,238 @@
+// Ops agent tool definitions + dispatcher. Each handler returns a compact string
+// the Opus model reads back. Gmail tools that hit a missing/expired token throw
+// GmailReauthRequired, which the runTask loop converts into a needs_auth result.
+import type { LlmToolDef } from '../../llm/types.js';
+import type { OpsTask, TaskKind } from '../types.js';
+import { lookupPropertyByAddress, formatPropertyForIMessage } from '../../services/dealmachine.js';
+import { findDealEmails } from '../../services/gmail.js';
+import { extractContractFacts } from '../../services/contracts.js';
+import { assemblePartyMap } from '../../services/parties.js';
+import { clientHistory } from '../../services/clientHistory.js';
+import { draftEmail, DraftType } from '../../services/drafting.js';
+import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
+import { GmailReauthRequired } from '../../oauth/google.js';
+import { resolveDeal } from '../../pipeline/resolveDeal.js';
+import { createDeal, searchDealsByAddress, normalizeAddress } from '../../db/repositories/deals.js';
+import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
+import {
+  deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck,
+} from '../../pipeline/queries.js';
+
+export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
+  lookup_property: {
+    name: 'lookup_property',
+    description: 'Look up property specs/owner/history for a street address via DealMachine. Use for any property data question (beds, baths, sqft, year built, owner, lot, sale history, equity, owner-occupancy, type/zoning).',
+    inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
+  },
+  search_deal_emails: {
+    name: 'search_deal_emails',
+    description: "Search the agent's Gmail for deal correspondence. Provide an address and/or keywords (contract, addendum, counter, inspection, lender, title, appraisal). Returns matching emails with ids and attachment ids.",
+    inputSchema: { type: 'object', properties: { address: { type: 'string' }, query: { type: 'string' }, client: { type: 'string' } } },
+  },
+  extract_contract_facts: {
+    name: 'extract_contract_facts',
+    description: 'Extract structured contract facts (deadlines, price, earnest money, contingencies, inclusions, AS-IS, etc.) from a PDF attachment found via search_deal_emails. Requires message_id and attachment_id; pass the address so the facts attach to the right deal.',
+    inputSchema: { type: 'object', properties: { message_id: { type: 'string' }, attachment_id: { type: 'string' }, address: { type: 'string' }, mime_type: { type: 'string' }, size_bytes: { type: 'number' } }, required: ['message_id', 'attachment_id', 'address'] },
+  },
+  get_deal_facts: {
+    name: 'get_deal_facts',
+    description: 'Read already-extracted contract facts for a deal (fast path, no re-extraction). Provide the address.',
+    inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
+  },
+  assemble_party_map: {
+    name: 'assemble_party_map',
+    description: 'List the parties on a deal (buyer, seller, agents, lender, title, inspector, attorney) with contact info, assembled from Gmail. Provide the address.',
+    inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
+  },
+  client_history: {
+    name: 'client_history',
+    description: "Summarize a client's history: prior deals, last contact date, recent threads. Provide a name or email.",
+    inputSchema: { type: 'object', properties: { client: { type: 'string' } }, required: ['client'] },
+  },
+  draft_email: {
+    name: 'draft_email',
+    description: 'Draft a professional email/letter (never sends). Provide draft_type, the agent instructions, and optionally an address for deal context.',
+    inputSchema: { type: 'object', properties: { draft_type: { type: 'string' }, address: { type: 'string' }, instructions: { type: 'string' }, tone: { type: 'string' } }, required: ['draft_type', 'instructions'] },
+  },
+  contact_identify: {
+    name: 'contact_identify',
+    description: 'Identify who a phone number belongs to using contacts + Gmail. Provide the phone number.',
+    inputSchema: { type: 'object', properties: { phone: { type: 'string' } }, required: ['phone'] },
+  },
+  contact_find_email: {
+    name: 'contact_find_email',
+    description: "Find a person's email / a thread with them from contacts + Gmail. Provide a name or email.",
+    inputSchema: { type: 'object', properties: { person: { type: 'string' } }, required: ['person'] },
+  },
+  pipeline_deadline_sweep: {
+    name: 'pipeline_deadline_sweep',
+    description: 'List upcoming open deadlines across all the agent\'s deals within N hours (default 72).',
+    inputSchema: { type: 'object', properties: { within_hours: { type: 'number' } } },
+  },
+  pipeline_closing_week: {
+    name: 'pipeline_closing_week',
+    description: 'List deals closing within the next 7 days.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  pipeline_open_contingencies: {
+    name: 'pipeline_open_contingencies',
+    description: 'List all open contingencies across active deals.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  pipeline_deal_status: {
+    name: 'pipeline_deal_status',
+    description: 'Status of a single deal: phase + open deadlines + next deadline. Provide the deal reference (address or nickname).',
+    inputSchema: { type: 'object', properties: { deal_ref: { type: 'string' } }, required: ['deal_ref'] },
+  },
+  pipeline_weekly_check: {
+    name: 'pipeline_weekly_check',
+    description: 'Weekly sanity check: upcoming deadlines (7d), closings this week, and stalled deals.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  pipeline_stalled: {
+    name: 'pipeline_stalled',
+    description: 'List deals with no email activity for over N days (default 7).',
+    inputSchema: { type: 'object', properties: { idle_days: { type: 'number' } } },
+  },
+};
+
+const KIND_TOOLS: Record<TaskKind, string[]> = {
+  property_lookup: ['lookup_property'],
+  contract_intel: ['search_deal_emails', 'extract_contract_facts', 'get_deal_facts'],
+  pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled'],
+  party_map: ['assemble_party_map', 'search_deal_emails'],
+  contact_enrich: ['contact_identify', 'contact_find_email'],
+  email_draft: ['draft_email', 'search_deal_emails', 'get_deal_facts'],
+  client_history: ['client_history', 'search_deal_emails'],
+  vision_escalation: [],
+};
+
+export function toolsForKind(kind: TaskKind): LlmToolDef[] {
+  return KIND_TOOLS[kind].map(n => ALL_OPS_TOOLS[n]);
+}
+
+export interface ToolOutcome {
+  result: string;
+  needsAuth?: boolean;
+}
+
+/** Find an existing deal for an address, or create a lightweight one so facts/parties can attach. */
+async function ensureDeal(task: OpsTask, address: string): Promise<string> {
+  const matches = await searchDealsByAddress(task.agentHandle, address);
+  if (matches.length) return matches[0].id;
+  const deal = await createDeal({
+    agentHandle: task.agentHandle,
+    chatId: task.chatId,
+    addressLine1: address,
+    addressNorm: normalizeAddress(address),
+  });
+  return deal.id;
+}
+
+export async function runOpsTool(name: string, input: Record<string, unknown>, task: OpsTask): Promise<ToolOutcome> {
+  try {
+    switch (name) {
+      case 'lookup_property': {
+        const res = await lookupPropertyByAddress(String(input.address));
+        if (res.status === 'ok' || res.status === 'unconfirmed_fields') {
+          return { result: formatPropertyForIMessage(res.property!).join('\n') + (res.warnings.length ? `\n(warnings: ${res.warnings.join('; ')})` : '') };
+        }
+        return { result: `lookup ${res.status}${res.warnings.length ? `: ${res.warnings.join('; ')}` : ''}` };
+      }
+      case 'search_deal_emails': {
+        const emails = await findDealEmails(task.agentHandle, {
+          address: input.address ? String(input.address) : undefined,
+          query: input.query ? String(input.query) : undefined,
+          clientName: input.client ? String(input.client) : undefined,
+        });
+        if (!emails.length) return { result: 'no matching emails found' };
+        return { result: emails.map(e =>
+          `- id=${e.id} | ${e.date} | from: ${e.from} | subj: ${e.subject}` +
+          (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '')
+        ).join('\n') };
+      }
+      case 'extract_contract_facts': {
+        const dealId = await ensureDeal(task, String(input.address));
+        const res = await extractContractFacts({
+          handle: task.agentHandle,
+          messageId: String(input.message_id),
+          attachmentId: String(input.attachment_id),
+          mimeType: input.mime_type ? String(input.mime_type) : undefined,
+          sizeBytes: input.size_bytes ? Number(input.size_bytes) : undefined,
+          dealId,
+        });
+        if (res.status !== 'ok') return { result: `extraction ${res.status}${res.warning ? `: ${res.warning}` : ''}` };
+        return { result: JSON.stringify(res.facts) };
+      }
+      case 'get_deal_facts': {
+        const r = await resolveDeal(task.agentHandle, String(input.address));
+        if (r.status !== 'found' || !r.deal) return { result: r.status === 'ambiguous' ? `multiple deals match; ask which: ${r.candidates!.map(c => c.addressLine1).join(' / ')}` : 'no deal found for that address' };
+        const facts = await getContractFactsForDeal(r.deal.id);
+        return { result: facts.length ? JSON.stringify(facts.map(f => f.facts)) : 'no extracted facts yet for this deal' };
+      }
+      case 'assemble_party_map': {
+        const r = await resolveDeal(task.agentHandle, String(input.address));
+        const dealId = r.status === 'found' && r.deal ? r.deal.id : await ensureDeal(task, String(input.address));
+        const map = await assemblePartyMap(task.agentHandle, dealId);
+        if (map.status !== 'ok' || !map.parties.length) return { result: 'no parties found for that deal yet' };
+        return { result: map.parties.map(p => `${p.role}: ${p.name ?? '(unknown)'} ${p.email ?? ''}`.trim()).join('\n') };
+      }
+      case 'client_history': {
+        const h = await clientHistory(task.agentHandle, String(input.client));
+        if (h.status === 'none') return { result: 'no history found for that client' };
+        return { result: JSON.stringify(h) };
+      }
+      case 'draft_email': {
+        const d = await draftEmail(task.agentHandle, {
+          draftType: String(input.draft_type) as DraftType,
+          address: input.address ? String(input.address) : undefined,
+          instructions: String(input.instructions),
+          tone: input.tone as 'standard' | 'firm' | 'warm' | undefined,
+        });
+        if (d.status !== 'ok') return { result: 'draft failed' };
+        return { result: `Subject: ${d.subject}\n\n${d.body}\n\n(context used: ${d.contextUsed.join(', ') || 'none'})` };
+      }
+      case 'contact_identify': {
+        const r = await identifyInbound(task.agentHandle, String(input.phone));
+        return { result: `${r.status}: ${r.name ?? 'unknown'} ${r.email ?? ''} (${r.note})`.trim() };
+      }
+      case 'contact_find_email': {
+        const r = await findEmailForPerson(task.agentHandle, String(input.person));
+        return { result: r.found ? `email: ${r.email}${r.subject ? ` | last subj: ${r.subject}` : ''}` : 'no email found' };
+      }
+      case 'pipeline_deadline_sweep': {
+        const items = await deadlineSweep(task.agentHandle, input.within_hours ? Number(input.within_hours) : 72);
+        return { result: items.length ? items.map(d => `${d.dealAddress}: ${d.kind} due ${d.dueAt.slice(0, 10)}${d.label ? ` (${d.label})` : ''}`).join('\n') : 'no deadlines in that window' };
+      }
+      case 'pipeline_closing_week': {
+        const deals = await closingThisWeek(task.agentHandle);
+        return { result: deals.length ? deals.map(d => `${d.addressLine1}: closing ${d.closingDate}`).join('\n') : 'no closings this week' };
+      }
+      case 'pipeline_open_contingencies': {
+        const items = await openContingencies(task.agentHandle);
+        return { result: items.length ? items.map(i => `${i.deal.addressLine1}: ${i.deadline.kind} due ${i.deadline.dueAt.slice(0, 10)}`).join('\n') : 'no open contingencies' };
+      }
+      case 'pipeline_deal_status': {
+        const s = await dealStatus(task.agentHandle, String(input.deal_ref));
+        if (s.status === 'none') return { result: 'no deal matches that reference' };
+        if (s.status === 'ambiguous') return { result: `multiple deals match: ${s.candidates!.map(c => c.addressLine1).join(' / ')}` };
+        const dls = (s.openDeadlines ?? []).map(d => `${d.kind} due ${d.dueAt.slice(0, 10)}`).join(', ') || 'none';
+        return { result: `${s.deal!.addressLine1} | status ${s.deal!.status} | open deadlines: ${dls}` };
+      }
+      case 'pipeline_weekly_check': {
+        const c = await weeklySanityCheck(task.agentHandle);
+        return { result: `upcoming(7d): ${c.upcoming.map(d => `${d.dealAddress} ${d.kind} ${d.dueAt.slice(0, 10)}`).join('; ') || 'none'}\nclosings: ${c.closings.map(d => `${d.addressLine1} ${d.closingDate}`).join('; ') || 'none'}\nstalled: ${c.stalled.map(d => d.addressLine1).join('; ') || 'none'}` };
+      }
+      case 'pipeline_stalled': {
+        const deals = await stalledDeals(task.agentHandle, input.idle_days ? Number(input.idle_days) : 7);
+        return { result: deals.length ? deals.map(d => d.addressLine1).join('\n') : 'nothing stalled' };
+      }
+      default:
+        return { result: `unknown tool ${name}` };
+    }
+  } catch (err) {
+    if (err instanceof GmailReauthRequired) return { result: 'GMAIL_NOT_CONNECTED', needsAuth: true };
+    console.error(`[ops] tool ${name} failed`, err);
+    return { result: `tool ${name} error: ${(err as Error)?.message ?? 'unknown'}` };
+  }
+}
