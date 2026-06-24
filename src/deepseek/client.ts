@@ -2,11 +2,18 @@ import OpenAI from 'openai';
 import { transcribeAudio } from '../llm/transcribe.js';
 import { getConversation, addMessage, clearConversation, getUserProfile, setUserName, addUserFact, clearUserProfile, UserProfile, StoredMessage } from '../state/conversation.js';
 
-// Setup OpenAI client for Deepseek
-const deepseek = new OpenAI({
-  apiKey: process.env.DEEPSEEK_API_KEY,
-  baseURL: 'https://api.deepseek.com',
-});
+// Legacy Deepseek client (only the /webhook/deepseek route). Lazy-init so a missing
+// DEEPSEEK_API_KEY doesn't crash the whole app at boot — Maria itself never uses this.
+let _deepseek: OpenAI | null = null;
+function getDeepseek(): OpenAI {
+  if (!_deepseek) {
+    _deepseek = new OpenAI({
+      apiKey: process.env.DEEPSEEK_API_KEY,
+      baseURL: 'https://api.deepseek.com',
+    });
+  }
+  return _deepseek;
+}
 
 const SYSTEM_PROMPT = `You are Maria.
 
@@ -750,7 +757,7 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
       messages.push({ role: 'user', content: textToSend });
     }
 
-    const response = await deepseek.chat.completions.create({
+    const response = await getDeepseek().chat.completions.create({
       model: 'deepseek-chat',
       temperature: 1.2,
       messages,
@@ -861,7 +868,7 @@ export async function generateImage(_prompt: string): Promise<string | null> {
  */
 export async function getTextForEffect(effectName: string): Promise<string> {
   try {
-    const response = await deepseek.chat.completions.create({
+    const response = await getDeepseek().chat.completions.create({
       model: 'deepseek-chat',
       temperature: 1.2,
       messages: [{
@@ -907,7 +914,7 @@ export async function getGroupChatAction(
   }
 
   try {
-    const response = await deepseek.chat.completions.create({
+    const response = await getDeepseek().chat.completions.create({
       model: 'deepseek-chat',
       temperature: 1.2,
       max_tokens: 20,

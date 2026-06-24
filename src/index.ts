@@ -99,19 +99,16 @@ interface PendingChat {
 const pendingChats = new Map<string, PendingChat>();
 const userTypingState = new Map<string, boolean>();
 const userTypingVersion = new Map<string, number>();
-const USER_REPLY_WAIT_MS = 5000;
-const HUMAN_TYPING_WPM = 50;
+
+// Reply pacing / latency. All env-overridable; defaults tuned for sub-2s replies.
+// The front agent should answer near-instantly — the only "pacing" we keep is an
+// honest typing indicator while the model generates plus a tiny gap between bubbles.
+const REPLY_DEBOUNCE_MS = Number(process.env.REPLY_DEBOUNCE_MS || 0);          // burst-batch window before processing (0 = instant)
+const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send
+const BUBBLE_CADENCE_MS = Number(process.env.BUBBLE_CADENCE_MS || 300);        // gap between bubbles (never before the first)
+const BUBBLE_CADENCE_MAX_MS = Number(process.env.BUBBLE_CADENCE_MAX_MS || 800); // hard cap on the cadence
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-
-function randomBetween(minMs: number, maxMs: number): number {
-  return minMs + Math.random() * (maxMs - minMs);
-}
-
-function getHumanTypingDurationMs(text: string): number {
-  const wordCount = text.trim().split(/\s+/).filter(Boolean).length || 1;
-  return (wordCount / HUMAN_TYPING_WPM) * 60000;
-}
 
 function setUserTyping(chatId: string, isTyping: boolean) {
   userTypingState.set(chatId, isTyping);
@@ -147,13 +144,13 @@ async function waitForUserQuiet(chatId: string) {
     }
 
     const quietVersion = userTypingVersion.get(chatId) || 0;
-    await sleep(USER_REPLY_WAIT_MS);
+    await sleep(USER_QUIET_WAIT_MS);
 
     if (!userTypingState.get(chatId) && (userTypingVersion.get(chatId) || 0) === quietVersion) {
       return;
     }
 
-    console.log(`[main] User typed again during quiet window. Restarting ${USER_REPLY_WAIT_MS}ms wait...`);
+    console.log(`[main] User typed again during quiet window. Restarting ${USER_QUIET_WAIT_MS}ms wait...`);
   }
 }
 
@@ -229,26 +226,47 @@ function startDebounceTimer(chatId: string) {
     if (!pending.isTyping && !pending.isProcessing) {
       processPendingChat(chatId);
     }
-  }, USER_REPLY_WAIT_MS);
+  }, REPLY_DEBOUNCE_MS);
+}
+
+interface SendBubbleOpts {
+  effectForLast?: MessageEffect;  // an iMessage effect attaches only to the final text bubble
+  replyToFirst?: ReplyTo;         // thread-reply attaches only to the first bubble
+  record?: boolean;               // append the joined text to history (default true)
+}
+
+/**
+ * Send pre-split bubbles fast, with an HONEST typing indicator and no fake per-word
+ * delay. The indicator is (re)started per bubble because it auto-expires; a small
+ * env-tunable cadence separates bubbles so they don't all land at once. waitForUserQuiet
+ * keeps us from talking over the user. This is the single send path for both the live
+ * reply and out-of-band follow-ups (Ops, sweeper, email, post-OAuth).
+ */
+async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOpts = {}): Promise<void> {
+  if (bubbles.length === 0) return;
+  for (let i = 0; i < bubbles.length; i++) {
+    if (i > 0) await sleep(Math.min(BUBBLE_CADENCE_MS, BUBBLE_CADENCE_MAX_MS));
+    await waitForUserQuiet(chatId);
+    await startTyping(chatId);
+    const isLast = i === bubbles.length - 1;
+    await sendMessage(
+      chatId,
+      bubbles[i],
+      isLast ? opts.effectForLast : undefined,
+      i === 0 ? opts.replyToFirst : undefined,
+    );
+  }
+  if (opts.record !== false) await addMessage(chatId, 'assistant', bubbles.join(' '));
 }
 
 /**
  * Send an out-of-band message (Ops follow-up, proactive alert, post-OAuth reply)
- * using the same human pacing + typing-awareness as a normal reply. Splits on
- * "---"/newlines into separate bubbles. Records to history by default.
+ * using the same fast pacing as a normal reply. Splits on "---"/newlines into
+ * separate bubbles. Records to history by default.
  */
 async function sendFollowUp(chatId: string, text: string, record = true): Promise<void> {
-  const messages = text.split(/(?:---|[\r\n]+)/).map(m => cleanResponse(m)).filter(m => m.length > 0);
-  if (messages.length === 0) return;
-  for (let i = 0; i < messages.length; i++) {
-    await waitForUserQuiet(chatId);
-    await sleep(randomBetween(1000, 2000));
-    await startTyping(chatId);
-    await sleep(getHumanTypingDurationMs(messages[i]));
-    await waitForUserQuiet(chatId);
-    await sendMessage(chatId, messages[i]);
-  }
-  if (record) await addMessage(chatId, 'assistant', messages.join(' '));
+  const bubbles = text.split(/(?:---|[\r\n]+)/).map(m => cleanResponse(m)).filter(m => m.length > 0);
+  await sendBubbles(chatId, bubbles, { record });
 }
 
 /** Re-run a request after Gmail connects (the OAuth callback fires this). */
@@ -389,21 +407,14 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     // If the incoming message was a reply, continue the thread by replying to that message
     const replyTo = incomingReplyTo ? { message_id: messageId } : undefined;
 
-    // Send text messages first (before generating image)
+    // Send text messages first (before generating image). The Convo client already
+    // recorded the assistant turn, so don't double-record here (record: false).
     if (messages.length > 0) {
-      for (let i = 0; i < messages.length; i++) {
-        const isLastMessage = i === messages.length - 1;
-        const messageEffect = (isLastMessage && !generatedImage) ? effect ?? undefined : undefined;
-        const messageReplyTo = (i === 0) ? replyTo : undefined;
-
-        await waitForUserQuiet(chatId);
-        await sleep(randomBetween(1000, 2000));
-        await startTyping(chatId);
-        await sleep(getHumanTypingDurationMs(messages[i]));
-        await waitForUserQuiet(chatId);
-
-        await sendMessage(chatId, messages[i], messageEffect, messageReplyTo);
-      }
+      await sendBubbles(chatId, messages, {
+        effectForLast: !generatedImage ? (effect ?? undefined) : undefined,
+        replyToFirst: replyTo,
+        record: false,
+      });
       console.log(`[timing] sendMessage (${messages.length} text msg${messages.length !== 1 ? 's' : ''}): ${Date.now() - start}ms`);
     }
 
@@ -446,9 +457,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // Send the Gmail consent link as its own tappable bubble (after the ack text).
   if (gmailConsentUrl) {
-    await waitForUserQuiet(chatId);
-    await sleep(randomBetween(500, 1200));
-    await sendMessage(chatId, gmailConsentUrl);
+    await sendBubbles(chatId, [gmailConsentUrl], { record: false });
     console.log(`[main] Sent Gmail consent link to ${from}`);
   }
 

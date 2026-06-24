@@ -2,6 +2,11 @@ node_modules/
 dist/
 *.log
 
+# Secrets — NEVER commit. Use .env.example as the template.
+.env
+.env.*
+!.env.example
+
 # Local dev notes (contains internal ARNs, phone numbers, etc.)
 CLAUDE.md
 

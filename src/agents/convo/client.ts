@@ -146,13 +146,10 @@ export async function chat(
       ])
     : [false, false, ''];
 
-  // Transcribe audio and fold into the text.
-  const transcriptions: string[] = [];
-  let transcriptionFailed = false;
-  for (const a of audio) {
-    const t = await transcribeAudio(a.url, a.mimeType);
-    if (t) transcriptions.push(t); else transcriptionFailed = true;
-  }
+  // Transcribe audio (in parallel) and fold into the text.
+  const transcriptionResults = await Promise.all(audio.map(a => transcribeAudio(a.url, a.mimeType)));
+  const transcriptions = transcriptionResults.filter((t): t is string => Boolean(t));
+  const transcriptionFailed = transcriptionResults.some(t => !t);
 
   let textToSend = userMessage.trim();
   if (transcriptions.length) {
@@ -260,7 +257,14 @@ export async function chat(
     }
 
     // Refresh the durable memory dossier in the background (throttled; never blocks).
-    if (handle) void updateDossier(handle, await getConversation(chatId));
+    // Reuse the already-loaded history plus this turn's messages instead of re-querying
+    // the DB on the hot path (updateDossier only reads the last ~12 messages).
+    if (handle) {
+      const recent: StoredMessage[] = [...history];
+      if (textToSend) recent.push({ role: 'user', content: textToSend, handle });
+      if (textResponse) recent.push({ role: 'assistant', content: textResponse });
+      void updateDossier(handle, recent);
+    }
 
     return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, delegatedTask, gmailConsentUrl, generatedImage: null, groupChatIcon: null };
   } catch (error) {
