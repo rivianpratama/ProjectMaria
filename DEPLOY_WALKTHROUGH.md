@@ -321,7 +321,7 @@ The script runs top to bottom and narrates each phase with `>>` lines. In plain 
 ============================================================
 
 FINAL STEP — add your API keys to the VM, then deploy:
-  gcloud compute ssh project-maria --zone us-central1-a --tunnel-through-iap --command 'sudo nano /opt/maria/.env'
+  gcloud compute ssh project-maria --zone us-central1-a --tunnel-through-iap --ssh-flag="-t" --command 'sudo nano /opt/maria/.env'
 ```
 
 Write down that **`<VM_IP>`** and the **`<VM_IP>.nip.io`** host — you'll use them to verify HTTPS later.
@@ -376,7 +376,7 @@ You will edit the file directly on the VM. SSH is closed to the public internet,
 
 ```bash
 gcloud compute ssh project-maria --zone <ZONE> --tunnel-through-iap \
-  --command 'sudo nano /opt/maria/.env'
+  --ssh-flag="-t" --command 'sudo nano /opt/maria/.env'
 ```
 
 Replace `<ZONE>` with the zone you set at the top of `gcp-setup.sh` (the default is `us-central1-a`).
@@ -625,7 +625,7 @@ Open the env file over the IAP tunnel:
 
 ```bash
 gcloud compute ssh project-maria --zone <ZONE> --tunnel-through-iap \
-  --command 'sudo nano /opt/maria/.env'
+  --ssh-flag="-t" --command 'sudo nano /opt/maria/.env'
 ```
 
 Change these three lines from the `nip.io` values to your domain (note `SITE_ADDRESS` is the bare host with **no** scheme, while the other two are full `https://` URLs):
@@ -689,7 +689,7 @@ https://<host>/oauth/google/callback
 
 ```bash
 gcloud compute ssh project-maria --zone <ZONE> --tunnel-through-iap \
-  --command 'sudo nano /opt/maria/.env'
+  --ssh-flag="-t" --command 'sudo nano /opt/maria/.env'
 ```
 
 The bootstrap wrote `GOOGLE_OAUTH_REDIRECT_URI` with the **nip.io** value, and it only became your domain if you edited it in the domain step above. So don't reconstruct the URL from memory — read the actual `GOOGLE_OAUTH_REDIRECT_URI` line in this file and register **that exact string** in the console (step 2). That guarantees the two sides match byte-for-byte whether you're on nip.io or a domain. Then set these two:
@@ -765,7 +765,7 @@ Every deploy pushes a `:<commit-sha>` tag, and those tags live in Artifact Regis
 
 ```bash
 gcloud compute ssh project-maria --zone <ZONE> --tunnel-through-iap \
-  --command "sudo nano /opt/maria/.env"
+  --ssh-flag="-t" --command "sudo nano /opt/maria/.env"
 ```
 
 Change the `IMAGE` line to pin the known-good SHA (find it on the Actions run, or in `git log`):

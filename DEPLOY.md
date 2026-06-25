@@ -70,7 +70,7 @@ The VM's `/opt/maria/.env` is already scaffolded (image, URLs, HTTPS host, and a
 
 ```bash
 gcloud compute ssh project-maria --zone us-central1-a --tunnel-through-iap \
-  --command 'sudo nano /opt/maria/.env'
+  --ssh-flag="-t" --command 'sudo nano /opt/maria/.env'
 ```
 
 Set `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LINQ_API_TOKEN`, and `LINQ_AGENT_BOT_NUMBERS`
