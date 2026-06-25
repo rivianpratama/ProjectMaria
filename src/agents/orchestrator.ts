@@ -13,7 +13,7 @@ export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: Rep
  * Re-voice Ops' accurate summary in Maria's warm texting voice WITHOUT changing
  * any fact, date, dollar amount, name, or address. Splits into --- bubbles.
  */
-async function composeFollowUp(result: OpsResult): Promise<string> {
+async function composeFollowUp(result: OpsResult, chatId: string, handle: string): Promise<string> {
   const instruction = result.status === 'needs_auth'
     ? `The agent asked something that needs their Gmail, which isn't connected. Warmly ask them to tap this link to connect (read-only): ${result.authUrl}\nKeep it short. Include the link verbatim on its own line.`
     : result.status === 'ok'
@@ -26,7 +26,7 @@ async function composeFollowUp(result: OpsResult): Promise<string> {
       system: loadContext('convo'),
       maxTokens: 400,
       messages: [{ role: 'user', content: instruction }],
-      trace: { taskId: result.taskId, label: 'convo:followup' },
+      trace: { chatId, handle, taskId: result.taskId, label: 'convo:followup' },
     });
     return res.text || result.summary;
   } catch (err) {
@@ -64,7 +64,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
     }
 
-    const text = await composeFollowUp(result);
+    const text = await composeFollowUp(result, task.chatId, task.agentHandle);
     // Anchor the out-of-band answer to the user's original question so the late reply is clearly threaded.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {

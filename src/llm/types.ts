@@ -45,10 +45,19 @@ export interface TraceTag {
   label?: string;
 }
 
+/** Token usage for one LLM call. Cache fields are Anthropic-only (0 on the OpenRouter fallback). */
+export interface LlmUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+}
+
 export interface LlmResult {
   text: string | null;
   toolCalls: LlmToolCall[];
   stopReason: string | null;
   provider: 'anthropic' | 'openrouter';
   model: string;
+  usage?: LlmUsage;          // optional: not every provider path reports usage
 }

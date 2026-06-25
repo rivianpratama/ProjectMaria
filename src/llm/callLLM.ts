@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS } from './models.js';
 import { record } from '../diagnostics/trace.js';
+import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef } from './types.js';
 
 const anthropic = new Anthropic();
@@ -61,8 +62,17 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   let resp = await create();
   const textParts: string[] = [];
   let toolCalls: LlmResult['toolCalls'] = [];
+  // Accumulate usage across pause_turn continuations (web_search), each leg billed separately.
+  const usage = { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 };
 
   for (let i = 0; ; i++) {
+    const u = resp.usage;
+    if (u) {
+      usage.inputTokens += u.input_tokens ?? 0;
+      usage.outputTokens += u.output_tokens ?? 0;
+      usage.cacheCreationInputTokens += u.cache_creation_input_tokens ?? 0;
+      usage.cacheReadInputTokens += u.cache_read_input_tokens ?? 0;
+    }
     const stepToolCalls: LlmResult['toolCalls'] = [];
     for (const block of resp.content) {
       if (block.type === 'text') textParts.push(block.text);
@@ -88,6 +98,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     stopReason: resp.stop_reason ?? null,
     provider: 'anthropic',
     model,
+    usage,
   };
 }
 
@@ -139,12 +150,16 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
       toolCalls.push({ id: tc.id, name: tc.function.name, input });
     }
   }
+  const u = resp.usage;
   return {
     text: choice.message.content || null,
     toolCalls,
     stopReason: choice.finish_reason ?? null,
     provider: 'openrouter',
     model,
+    usage: u
+      ? { inputTokens: u.prompt_tokens ?? 0, outputTokens: u.completion_tokens ?? 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      : undefined,
   };
 }
 
@@ -179,6 +194,15 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
     response: result.text, toolCalls: result.toolCalls.map(t => ({ name: t.name, input: t.input })),
     latencyMs: Date.now() - start,
   });
+  // Persist token usage for analytics (per-call, bound to the phone number via trace.handle).
+  // Fire-and-forget: analytics must never break a reply.
+  if (result.usage) {
+    void recordTokenUsage({
+      handle: req.trace?.handle, chatId: req.trace?.chatId, taskId: req.trace?.taskId,
+      role: req.role, label: req.trace?.label,
+      provider: result.provider, model: result.model, usage: result.usage,
+    }).catch(() => { /* swallow: never surface analytics failures */ });
+  }
   return result;
 }
 

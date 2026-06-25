@@ -309,6 +309,7 @@ export async function getGroupChatAction(message: string, sender: string, chatId
       maxTokens: 20,
       system: `Classify how the real-estate assistant "Maria" should handle a group-chat message. Reply with one of: "respond" (default when addressed/asked/mentioned or unsure), "react:like" / "react:love" / "react:laugh" (brief ack only), or "ignore" (human-to-human, not about Maria).`,
       messages: [{ role: 'user', content: `${recent ? `Recent:\n${recent}\n\n` : ''}New from ${sender}: "${message}"\n\nHow should Maria handle this?` }],
+      trace: { chatId, handle: sender, label: 'classify' },
     });
     const answer = (res.text || 'ignore').toLowerCase().trim();
     if (answer.includes('respond')) return { action: 'respond' };
@@ -329,6 +330,7 @@ export async function getTextForEffect(effectName: string): Promise<string> {
       role: 'classify',
       maxTokens: 60,
       messages: [{ role: 'user', content: `Write a very short, warm message (under 10 words) to send with a ${effectName} iMessage effect. Just the message.` }],
+      trace: { label: 'classify:effect' },
     });
     return res.text || `${effectName}!`;
   } catch {
