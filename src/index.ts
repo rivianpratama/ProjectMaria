@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './loadEnv.js';   // MUST be first — loads deploy/app.env + local .env before anything reads process.env
 import express from 'express';
 import { createWebhookHandler } from './webhook/handler.js';
 import { sendMessage, markAsRead, startTyping, stopTyping, sendReaction, shareContactCard, getChat, renameGroupChat, setGroupChatIcon, removeParticipant } from './linq/client.js';
