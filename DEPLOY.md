@@ -65,8 +65,9 @@ secret + variables for you**; and prints your VM IP and `<ip>.nip.io` HTTPS host
 
 ## 2. Add your API keys — *Cloud Shell → the VM*
 
-The VM's `/opt/maria/.env` is already scaffolded (image, URLs, HTTPS host, and a generated
-`TOKEN_ENCRYPTION_KEY`). You only fill in the keys:
+The VM's `/opt/maria/.env` holds **only secrets** (image, URLs, HTTPS host, and a generated
+`TOKEN_ENCRYPTION_KEY` are already scaffolded). You fill in the API keys here — all *non-secret*
+config lives in `deploy/app.env` (committed; see "Everyday workflow"). Edit the secrets:
 
 ```bash
 gcloud compute ssh project-maria --zone us-central1-a --tunnel-through-iap \
@@ -111,6 +112,11 @@ curl https://<YOUR_VM_IP>.nip.io/health
 ```bash
 git push origin main      # builds, ships, restarts, and health-checks automatically
 ```
+
+**Config vs secrets — what to edit where:**
+- **Non-secret config** (models, pacing, `SWEEP_*`/`EMAIL_*`, `LINQ_AGENT_BOT_NUMBERS`, feature flags) lives in **`deploy/app.env`** — edit in your IDE, commit, push. The deploy ships it to `/opt/maria/app.env` and restarts. No SSH.
+- **Secrets** (API keys, `SUPABASE_*`, OAuth client secret, `TOKEN_ENCRYPTION_KEY`) live **only** in `/opt/maria/.env` on the VM. A deploy never touches that file, so a push can't clobber your keys — edit them over SSH (Step 2) only when a key changes.
+- On any overlapping key, `app.env` wins, so the committed config is authoritative.
 
 **Logs / rollback** (from Cloud Shell or local, over IAP):
 

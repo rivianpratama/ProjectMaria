@@ -8,7 +8,9 @@ services:
   app:
     image: ${IMAGE}                 # set in .env, e.g. us-central1-docker.pkg.dev/PROJECT/project-maria/project-maria:latest
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - .env        # VM-only: secrets + this-deployment values (IMAGE / URLs / keys)
+      - app.env     # committed, IDE-editable config shipped by each deploy (wins on overlap)
     expose:
       - "8080"                      # reachable only by caddy on the internal network
     mem_limit: 768m

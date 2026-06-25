@@ -62,7 +62,7 @@ VM_IP="$(gcloud compute instances describe "$VM_NAME" --zone="$ZONE" --format='g
 echo ">> Bootstrapping the VM over IAP SSH (this also CONFIRMS the tunnel works before any CI run)..."
 for i in $(seq 1 12); do
   if gcloud compute scp --tunnel-through-iap --zone="$ZONE" --quiet \
-       "$SCRIPT_DIR/vm-bootstrap.sh" "$SCRIPT_DIR/env.vm.example" "$VM_NAME:/tmp/"; then break; fi
+       "$SCRIPT_DIR/vm-bootstrap.sh" "$SCRIPT_DIR/env.vm.example" "$SCRIPT_DIR/app.env" "$VM_NAME:/tmp/"; then break; fi
   echo "   ...VM SSH not ready yet ($i/12); retrying in 15s"; sleep 15
 done
 gcloud compute ssh --tunnel-through-iap --zone="$ZONE" --quiet "$VM_NAME" --command "bash /tmp/vm-bootstrap.sh"

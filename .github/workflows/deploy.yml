@@ -52,7 +52,7 @@ jobs:
       - name: Ship compose files to the VM (IAP SSH)
         run: |
           gcloud compute scp --tunnel-through-iap --zone "${{ vars.GCP_ZONE }}" --quiet \
-            deploy/docker-compose.yml deploy/Caddyfile \
+            deploy/docker-compose.yml deploy/Caddyfile deploy/app.env \
             "${{ vars.GCP_VM_NAME }}:/tmp/"
 
       - name: Pull latest image + restart on the VM (IAP SSH)
@@ -61,8 +61,9 @@ jobs:
             "${{ vars.GCP_VM_NAME }}" --command '
               command -v docker >/dev/null 2>&1 || { echo "FATAL: Docker not installed — run gcp-setup.sh (it bootstraps the VM)."; exit 1; } &&
               test -f /opt/maria/.env || { echo "FATAL: /opt/maria/.env not found — run gcp-setup.sh and add your API keys first (DEPLOY.md)."; exit 1; } &&
+              test -f /tmp/app.env || { echo "FATAL: app.env was not shipped — did you commit it? Run: git add deploy/app.env"; exit 1; } &&
               sudo install -d -m 0755 /opt/maria &&
-              sudo install -m 0644 /tmp/docker-compose.yml /tmp/Caddyfile /opt/maria/ &&
+              sudo install -m 0644 /tmp/docker-compose.yml /tmp/Caddyfile /tmp/app.env /opt/maria/ &&
               cd /opt/maria &&
               sudo docker compose pull &&
               ( sudo docker compose up -d --wait --wait-timeout 120 || { echo "App did not become healthy:"; sudo docker compose logs --tail=50 app; exit 1; } ) &&

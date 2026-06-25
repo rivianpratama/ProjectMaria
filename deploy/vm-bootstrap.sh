@@ -59,6 +59,9 @@ if [ ! -f /opt/maria/.env ]; then
   echo "   wrote /opt/maria/.env (IMAGE, SITE_ADDRESS, URLs, and TOKEN_ENCRYPTION_KEY filled in)"
 fi
 
+# Seed the committed config (the deploy overwrites /opt/maria/app.env on every push).
+[ -f /tmp/app.env ] && sudo install -m 0644 /tmp/app.env /opt/maria/app.env
+
 echo ">> Installing a systemd unit so the stack comes back after a reboot..."
 sudo tee /etc/systemd/system/maria.service >/dev/null <<'UNIT'
 [Unit]
