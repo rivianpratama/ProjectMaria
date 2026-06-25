@@ -26,8 +26,11 @@ function personaFingerprint(body: string): { chars: number; hash: string } {
 // Clean up LLM response formatting quirks before sending
 function cleanResponse(text: string): string {
   return text
-    // Em-dashes / en-dashes read as an AI tell in a text. A mid-sentence dash
-    // becomes a comma pause; a dash next to other punctuation just becomes a space.
+    // Numeric/currency ranges (3–5, 10%–12%, $1,800–$2,000) keep a hyphen — never a
+    // comma/list and never a bubble break — so a range is relayed faithfully, not chopped.
+    .replace(/(\d%?)\s*[—–]\s*([$€£¥]?\d)/g, '$1-$2')
+    // Em-dashes / en-dashes otherwise read as an AI tell. A mid-sentence dash between
+    // words becomes a comma pause; any other stray dash just becomes a space.
     .replace(/(\w)\s*[—–]\s*(\w)/g, '$1, $2')
     .replace(/\s*[—–]\s*/g, ' ')
     // Turn newline-dash into inline dash (e.g., "foo\n - bar" → "foo - bar")
@@ -45,13 +48,15 @@ function cleanResponse(text: string): string {
     .trim();
 }
 
-// Split a reply into chat bubbles. Breaks ONLY on "---", newlines, and em/en-dashes.
-// Normal sentence punctuation (. , ? !) is left intact so replies are not chopped
-// into too many bubbles. An em-dash that slips through (the persona bans them)
-// becomes a bubble break instead of an inline dash.
+// Split a reply into chat bubbles. Breaks ONLY on "---", newlines, and a SPACED
+// em/en-dash (" — "), which is how a stray dash-used-as-a-pause shows up. A TIGHT
+// dash (3–5, $1,800–2,000, word—word) is part of a range/compound, NOT a bubble
+// break — it's left intact for cleanResponse to normalize, so ranges are never
+// chopped across two bubbles. Normal sentence punctuation (. , ? !) is left intact
+// so replies are not chopped into too many bubbles.
 function splitIntoBubbles(text: string): string[] {
   return text
-    .split(/\s*---\s*|[\r\n]+|\s*[—–]\s*/)
+    .split(/\s*---\s*|[\r\n]+|\s+[—–]\s+/)
     .map(m => cleanResponse(m))
     .filter(m => m.length > 0);
 }
