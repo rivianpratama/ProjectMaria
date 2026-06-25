@@ -73,7 +73,11 @@ app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    persona: { convo: personaFingerprint(loadContext('convo')), ops: personaFingerprint(loadContext('ops')) },
+    persona: {
+      convo: personaFingerprint(loadContext('convo')),
+      ops: personaFingerprint(loadContext('ops')),
+      composer: personaFingerprint(loadContext('composer')),
+    },
   });
 });
 

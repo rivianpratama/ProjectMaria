@@ -14,19 +14,22 @@ export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: Rep
  * any fact, date, dollar amount, name, or address. Splits into --- bubbles.
  */
 async function composeFollowUp(result: OpsResult, chatId: string, handle: string): Promise<string> {
+  // The composer persona (src/agents/composer/Context.md) carries all the HOW —
+  // fidelity rules, bubble splitting, the three branches, voice. The user message
+  // just hands over the result and names which branch it is.
   const instruction = result.status === 'needs_auth'
-    ? `The agent asked something that needs their Gmail, which isn't connected. Warmly ask them to tap this link to connect (read-only): ${result.authUrl}\nKeep it short. Include the link verbatim on its own line.`
+    ? `RESULT TYPE: branch 2 — the request needs their Gmail, which isn't connected.\nRead-only consent link (relay verbatim, on its own line): ${result.authUrl}`
     : result.status === 'ok'
-      ? `Relay this verified result in your texting voice. Rules:\n- Put "---" on its own line between EVERY bubble\n- Each bubble is one sentence, max 20 words. Count as you write: 1, 2, 3... hit 20, stop and start a new bubble\n- Lead with the direct answer first, then only the 1-2 facts that back it up\n- Drop any narration of how you found it\n- Do NOT add, drop, or alter any fact, name, date, dollar amount, or address\n- Extra detail they didn't ask for: don't dump it, offer it ("want the full breakdown?")\n\nRESULT:\n${result.summary}`
-      : `The task didn't fully succeed (${result.status}). Tell the agent honestly and warmly, briefly, without inventing data.\n\nDETAIL:\n${result.summary}`;
+      ? `RESULT TYPE: branch 1 — a verified answer. Relay it.\n\n${result.summary}`
+      : `RESULT TYPE: branch 3 — it didn't fully land (${result.status}).\n\n${result.summary}`;
 
   try {
     const res = await callLLM({
       role: 'convo',
-      system: loadContext('convo'),
+      system: loadContext('composer'),
       maxTokens: 400,
       messages: [{ role: 'user', content: instruction }],
-      trace: { chatId, handle, taskId: result.taskId, label: 'convo:followup' },
+      trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
     });
     return res.text || result.summary;
   } catch (err) {
