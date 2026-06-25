@@ -27,8 +27,11 @@ RUN npm ci --omit=dev
 # Copy built files from builder
 COPY --from=builder /app/dist ./dist
 
-# Expose port
-EXPOSE 3000
+# Expose port (matches PORT=8080 in the VM .env / Caddy reverse_proxy target)
+EXPOSE 8080
+
+# Run as the image's built-in non-root user
+USER node
 
 # Start the server
 CMD ["node", "dist/index.js"]
