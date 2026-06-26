@@ -9,6 +9,7 @@ import { createAutomation } from '../db/repositories/automations.js';
 import { getMemory, setPreference } from '../db/repositories/memory.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
+import { dateTimeInZone } from './zonedTime.js';
 import type { DealEmail } from '../services/gmail.js';
 
 const DAY = 86_400_000;
@@ -93,7 +94,9 @@ export async function ingestForHandle(
     const t = await triageEmail(email);
     if (!t.important || t.category === 'spam' || t.category === 'promo') continue;
 
-    const deadlineMs = t.deadlineDate ? Date.parse(`${t.deadlineDate}T17:00:00`) : undefined;
+    // Anchor "5pm on the deadline date" to the agent's IANA timezone, not the host's,
+    // so severitySchedule's lead times are computed off the correct local instant.
+    const deadlineMs = t.deadlineDate ? dateTimeInZone(t.deadlineDate, { hour: 17 }) : undefined;
     const fires = severitySchedule(t.severity, Number.isNaN(deadlineMs) ? undefined : deadlineMs);
     for (const fire of fires) {
       // Branch A automation: Autonome voices the triaged summary in Maria's tone

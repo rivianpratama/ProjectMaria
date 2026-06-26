@@ -27,7 +27,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc && cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
     "copy:context": "cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "TZ=UTC tsx --test \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",

@@ -8,6 +8,7 @@ import { updateDeal } from '../db/repositories/deals.js';
 import { saveContractFacts } from '../db/repositories/contractFacts.js';
 import { upsertDeadline } from '../db/repositories/deadlines.js';
 import { createAutomation } from '../db/repositories/automations.js';
+import { dateTimeInZone } from '../pipeline/zonedTime.js';
 import type { DeadlineKind } from '../db/types.js';
 
 const MAX_PDF_BYTES = 30 * 1024 * 1024; // headroom under Anthropic's 32MB request cap
@@ -138,11 +139,12 @@ async function promoteDeadlines(dealId: string, facts: ContractFacts): Promise<v
 
   for (const d of dated) {
     if (!d.date) continue;
-    // Guard against a malformed LLM-extracted date: new Date(...).toISOString() throws
-    // RangeError on an invalid date, which would abort the whole loop and drop every
-    // later deadline. Skip just this one instead. (Note: this parses in the server's
-    // local tz, a pre-existing skew tracked separately.)
-    const dueMs = Date.parse(`${d.date}T17:00:00`);
+    // Anchor the 5pm deadline to the agent's IANA timezone (not the host's), so the
+    // instant — and its 48h reminder — land at the intended local time even on a
+    // UTC-deployed server. dateTimeInZone returns NaN for a malformed/non-existent
+    // LLM-extracted date; skip just that one rather than aborting the whole loop
+    // (new Date(NaN).toISOString() would throw and drop every later deadline).
+    const dueMs = dateTimeInZone(d.date, { hour: 17 });
     if (Number.isNaN(dueMs)) { console.warn(`[contracts] skipping unparseable ${d.kind} date: ${d.date}`); continue; }
     const dueIso = new Date(dueMs).toISOString();
     const deadline = await upsertDeadline(dealId, { kind: d.kind, dueAt: dueIso, label: d.label, source: 'contract' });
