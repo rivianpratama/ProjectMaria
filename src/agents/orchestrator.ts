@@ -3,6 +3,7 @@ import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
+import { redactInternalTools } from './guardrails.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
 import type { OpsTask, OpsResult } from './types.js';
@@ -62,8 +63,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // Stash the raw research so Convo can answer same-topic follow-ups without re-delegating
     // (buildContextBlock injects it while fresh). Fire-and-forget; never blocks the reply.
     if (result.status === 'ok') {
+      // Scrub internal tool names from the summary before stashing: recent_research is
+      // injected back into Convo's user-facing prompt, so this keeps the brand out of the
+      // model's own context (the facts/numbers it needs for follow-ups are untouched).
       void setPreference(task.agentHandle, 'recent_research', {
-        request: task.request, kind: task.kind, summary: result.summary, at: Date.now(),
+        request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
       }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
     }
 

@@ -14,6 +14,7 @@ import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
   addUserFact, clearUserProfile, UserProfile, StoredMessage,
 } from '../../state/conversation.js';
+import { redactInternalTools } from '../guardrails.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
 
@@ -270,6 +271,10 @@ export async function chat(
     let textResponse = textParts.length ? textParts.join('\n') : null;
     if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
+    // Guardrail: scrub internal tool names (e.g. DealMachine) before this text is recorded to
+    // history or returned, so the transcript the model reads next turn stays clean too. The
+    // meta-prompt to Ops is a separate field and is intentionally NOT scrubbed.
+    if (textResponse) textResponse = redactInternalTools(textResponse);
 
     if (textResponse) {
       const historyMessage = textResponse.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(Boolean).join(' ');

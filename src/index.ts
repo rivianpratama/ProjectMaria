@@ -14,6 +14,7 @@ import { ensureChatId } from './db/repositories/memory.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
+import { redactInternalTools } from './agents/guardrails.js';
 import type { OpsTask } from './agents/types.js';
 
 // Short, stable fingerprint of a persona body so /health can confirm which version is live.
@@ -306,8 +307,13 @@ async function holdTyping(chatId: string, totalMs: number): Promise<void> {
  * Single send path for the live reply and out-of-band follow-ups (Ops, sweeper, email,
  * post-OAuth).
  */
-async function sendBubbles(chatId: string, bubbles: string[], opts: SendBubbleOpts = {}): Promise<void> {
-  if (bubbles.length === 0) return;
+async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbleOpts = {}): Promise<void> {
+  if (rawBubbles.length === 0) return;
+  // Hard guardrail: this is the single send path for EVERY user-facing bubble (live reply,
+  // Ops follow-up, sweeper, post-OAuth). Scrub internal tool names here so nothing — not a
+  // model slip, not the composer-failure path that falls back to Ops' raw summary — can ever
+  // leak them to the user. Inter-agent text (meta-prompts to Ops) never passes through here.
+  const bubbles = rawBubbles.map(redactInternalTools);
   for (let i = 0; i < bubbles.length; i++) {
     await waitForUserQuiet(chatId);
     // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
