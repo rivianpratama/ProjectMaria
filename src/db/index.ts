@@ -9,6 +9,7 @@ export * from './repositories/properties.js';
 export * from './repositories/contacts.js';
 export * from './repositories/deadlines.js';
 export * from './repositories/reminders.js';
+export * from './repositories/automations.js';
 export * from './repositories/contractFacts.js';
 export * from './repositories/tokens.js';
 export * from './repositories/oauth.js';

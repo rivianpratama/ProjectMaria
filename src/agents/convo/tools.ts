@@ -89,6 +89,47 @@ export const REQUEST_GMAIL_ACCESS_TOOL: LlmToolDef = {
   },
 };
 
+export const SCHEDULE_AUTOMATION_TOOL: LlmToolDef = {
+  name: 'schedule_automation',
+  description: [
+    'Set up a reminder or recurring automation that YOU (Maria) will deliver later, unprompted, at a scheduled time. Use this whenever the agent asks to be reminded of anything, or to receive something on a schedule.',
+    'Be versatile: any reminder counts, e.g. "remind me friday about the option period", "ping me in 30 min", "every monday give me my pipeline deadlines", "text me each morning with today\'s closings".',
+    'Compute the time using the Current time block in your context. For a one-time reminder, set schedule_kind="once" and fire_at to an absolute ISO 8601 timestamp. For anything repeating, set schedule_kind="cron" with a standard 5-field cron expression and the timezone.',
+    'Set needs_ops=true ONLY if delivering it requires fresh data at fire time (their pipeline, a property lookup, their inbox) and give an ops_kind hint; for a plain reminder of something they told you, leave needs_ops false.',
+    'Write instruction as a clear note to your future self: what to tell or do, and enough context to deliver it well. You MUST also write a short, warm confirming text now (e.g. "got it, i\'ll flag that friday at 9am 👍"). Gently steer them off antisocial hours if they pick one.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      title: { type: 'string', description: 'Short label for the reminder, for later listing/cancel (e.g. "option period 412 maple").' },
+      instruction: { type: 'string', description: 'A note to your future self: what to tell or do at fire time, with context.' },
+      schedule_kind: { type: 'string', enum: ['once', 'cron'], description: 'once=single fire; cron=recurring.' },
+      fire_at: { type: 'string', description: 'Absolute ISO 8601 timestamp for a one-time reminder (compute from the Current time block).' },
+      cron: { type: 'string', description: 'Standard 5-field cron expression for a recurring automation (e.g. "0 9 * * 1" = every Monday 9am).' },
+      timezone: { type: 'string', description: 'IANA timezone for the schedule (default America/Chicago).' },
+      needs_ops: { type: 'boolean', description: 'true if fulfilling it needs fresh data at fire time (pipeline/property/inbox).' },
+      ops_kind: { type: 'string', enum: ['dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'general'], description: 'Hint for what kind of fresh data to pull when needs_ops is true.' },
+    },
+    required: ['instruction', 'schedule_kind'],
+  },
+};
+
+export const LIST_AUTOMATIONS_TOOL: LlmToolDef = {
+  name: 'list_automations',
+  description: "List the reminders/automations the agent currently has set up. Use when they ask things like 'what reminders do i have' or 'what have you got scheduled'. The actual list is appended to your reply automatically, so just write a short intro line.",
+  inputSchema: { type: 'object', properties: {} },
+};
+
+export const CANCEL_AUTOMATION_TOOL: LlmToolDef = {
+  name: 'cancel_automation',
+  description: "Cancel a reminder/automation the agent set up. Use when they ask to cancel/stop/remove one. Pass `match`: a few words identifying which one (its title or what it's about, e.g. 'monday pipeline' or 'option period'). You MUST also write a short confirming text.",
+  inputSchema: {
+    type: 'object',
+    properties: { match: { type: 'string', description: "Words identifying which automation to cancel (title or topic)." } },
+    required: ['match'],
+  },
+};
+
 export const RENAME_CHAT_TOOL: LlmToolDef = {
   name: 'rename_group_chat',
   description: 'Rename the group chat. Only when explicitly asked. Also send a text response.',

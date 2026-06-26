@@ -3,10 +3,58 @@ import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
+import { getConversation } from '../state/conversation.js';
+import { createAutomation } from '../db/repositories/automations.js';
+import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools } from './guardrails.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
+import type { LlmMessage } from '../llm/types.js';
 import type { OpsTask, OpsResult } from './types.js';
+
+// Shape Ops may (optionally) surface in result.data to request proactive follow-ups.
+// The primary path is Ops' schedule_followup tool (writes directly); this is a
+// defensive, future-proof second path that stays a no-op until data.followups exists.
+interface FollowupSpec {
+  instruction: string;
+  fireAt?: string;
+  cron?: string;
+  needsOps?: boolean;
+  opsKind?: string;
+  timezone?: string;
+  title?: string;
+  dedupeKey?: string;
+}
+
+async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<void> {
+  const raw = (result.data as { followups?: unknown } | undefined)?.followups;
+  if (!Array.isArray(raw)) return;
+  for (const f of raw as FollowupSpec[]) {
+    if (!f?.instruction) continue;
+    // Normalize: an empty-string cron is "no cron", not a cron job (avoids a
+    // schedule_kind='once' row carrying cron='' that fails the DB CHECK).
+    const cron = typeof f.cron === 'string' && f.cron.trim() ? f.cron.trim() : null;
+    const timezone = f.timezone ?? 'America/Chicago';
+    const common = {
+      agentHandle: task.agentHandle, chatId: task.chatId, source: 'ops' as const,
+      title: f.title ?? null, instruction: f.instruction,
+      needsOps: f.needsOps === true, opsKind: f.opsKind ?? null,
+      timezone, respectQuietHours: true, dedupeKey: f.dedupeKey ?? null,
+    };
+    try {
+      if (cron) {
+        if (!isValidCron(cron, timezone)) { console.error('[orchestrator] followup skipped: invalid cron', cron); continue; }
+        await createAutomation({ ...common, scheduleKind: 'cron', cron });
+      } else {
+        const ts = f.fireAt ? Date.parse(f.fireAt) : NaN;
+        if (Number.isNaN(ts) || ts <= Date.now()) { console.error('[orchestrator] followup skipped: missing/past fireAt'); continue; }
+        await createAutomation({ ...common, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString() });
+      }
+    } catch (err) {
+      console.error('[orchestrator] failed to materialize followup', err);
+    }
+  }
+}
 
 export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
 
@@ -25,11 +73,19 @@ async function composeFollowUp(result: OpsResult, chatId: string, handle: string
       : `RESULT TYPE: branch 3 — it didn't fully land (${result.status}).\n\n${result.summary}`;
 
   try {
+    // Recent history for VOICE/continuity only — so the late reply reads like the
+    // same Maria. Facts still come ONLY from `instruction` (the verified result),
+    // placed last; the composer persona enforces "history is not a fact source".
+    const history = await getConversation(chatId);
+    const messages: LlmMessage[] = [
+      ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
+      { role: 'user', content: instruction },
+    ];
     const res = await callLLM({
       role: 'convo',
       system: loadContext('composer'),
       maxTokens: 400,
-      messages: [{ role: 'user', content: instruction }],
+      messages,
       trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
     });
     return res.text || result.summary;
@@ -69,6 +125,10 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       void setPreference(task.agentHandle, 'recent_research', {
         request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
       }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
+
+      // Materialize any structured follow-ups Ops surfaced (defensive; Ops' own
+      // schedule_followup tool already writes directly during its loop). Never blocks.
+      void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
     }
 
     const text = await composeFollowUp(result, task.chatId, task.agentHandle);

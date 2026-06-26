@@ -4,7 +4,7 @@
 
 import type {
   StoredMessage, UserProfile, Deal, Property, Contact, Deadline, Reminder,
-  GmailToken, OAuthState, Workflow,
+  Automation, GmailToken, OAuthState, Workflow,
 } from './types.js';
 import type { AgentMemory } from './repositories/memory.js';
 
@@ -19,6 +19,7 @@ export const mem = {
   contractFacts: new Map<string, { id: string; dealId: string; sourceMessageId?: string; sourceAttachmentId?: string; facts: Record<string, unknown>; extractedAt: number }>(),
   deadlines: new Map<string, Deadline>(),
   reminders: new Map<string, Reminder>(),
+  automations: new Map<string, Automation>(),
   gmailTokens: new Map<string, GmailToken>(),
   oauthState: new Map<string, OAuthState>(),
   workflows: new Map<string, Workflow>(),

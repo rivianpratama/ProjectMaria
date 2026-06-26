@@ -1,0 +1,135 @@
+// Autonome — the proactive, unprompted Maria. Fired by the scheduler
+// (src/pipeline/automations.ts) when an automation comes due, NOT by an inbound
+// message. It composes the reach-out in Maria's voice (persona in ./Context.md).
+//
+// For a plain reminder it voices the stored instruction (branch A). For an
+// automation that needs fresh data it first runs the Ops engine (the same
+// runTask the reactive Convo->Ops flow uses), then re-voices the verified result
+// with composer-grade fidelity (branch B), or reaches out honestly if Ops
+// couldn't finish (branch C). It reads recent history for VOICE/continuity only —
+// every fact still comes from the stored instruction or the verified result.
+import { randomUUID } from 'node:crypto';
+import { callLLM } from '../../llm/callLLM.js';
+import { loadContext } from '../loadContext.js';
+import { runTask } from '../ops/client.js';
+import { createConsentLink } from '../../oauth/google.js';
+import { getConversation, StoredMessage } from '../../state/conversation.js';
+import { redactInternalTools } from '../guardrails.js';
+import { record } from '../../diagnostics/trace.js';
+import type { LlmMessage } from '../../llm/types.js';
+import type { Automation } from '../../db/types.js';
+import type { OpsTask, OpsResult, TaskKind } from '../types.js';
+
+// Recent window prepended for register/continuity only (never a fact source).
+const HISTORY_WINDOW = 10;
+
+function buildOpsTask(a: Automation): OpsTask {
+  return {
+    id: randomUUID(),
+    chatId: a.chatId,
+    agentHandle: a.agentHandle,
+    kind: (a.opsKind as TaskKind) || 'general',
+    request: a.instruction,
+    metaPrompt: a.instruction,
+    createdAt: Date.now(),
+  };
+}
+
+/**
+ * The final user turn handed to the Autonome persona — the "brief". Mirrors
+ * composeFollowUp's instruction shape: a branch label, the stored instruction
+ * (orienting + fact channel for plain reminders), and for branch B the verified
+ * Ops summary (the only fact source). History is supplied separately, as prior
+ * turns, and is voice-only.
+ */
+function buildBrief(a: Automation, result: OpsResult | null): string {
+  if (!result) {
+    return [
+      'RESULT TYPE: branch A — a static reminder the agent set up earlier.',
+      'STORED INSTRUCTION (this is the truth; orient from it and deliver it, add no facts):',
+      a.instruction,
+    ].join('\n');
+  }
+  if (result.status === 'ok') {
+    return [
+      'RESULT TYPE: branch B — a fresh-data automation, verified. Relay it faithfully.',
+      'STORED INSTRUCTION (what they set up; use it to orient):',
+      a.instruction,
+      '',
+      'VERIFIED RESULT (the only fact source; every figure/date/name exact, keep every ~):',
+      result.summary,
+    ].join('\n');
+  }
+  if (result.status === 'needs_auth' && result.authUrl) {
+    return [
+      "RESULT TYPE: branch C — this needs their gmail, which isn't connected.",
+      'STORED INSTRUCTION (use it to orient):',
+      a.instruction,
+      `Read-only consent link (relay verbatim, on its own line): ${result.authUrl}`,
+    ].join('\n');
+  }
+  return [
+    `RESULT TYPE: branch C — the data step didn't land (${result.status}).`,
+    'STORED INSTRUCTION (use it to orient):',
+    a.instruction,
+    '',
+    result.summary,
+  ].join('\n');
+}
+
+/** Plain-text fallback if the model returns nothing, so the user still hears back. */
+function fallbackText(a: Automation, result: OpsResult | null): string {
+  if (result?.status === 'needs_auth' && result.authUrl) {
+    return `quick heads up on something you set up\n---\nthat one needs your gmail connected\n---\ntap to connect (read-only):\n${result.authUrl}`;
+  }
+  if (result && result.status !== 'ok') {
+    return `tried to run something you set up\n---\ncouldnt finish it just now\n---\nwant me to try again in a bit?`;
+  }
+  return result?.summary || a.instruction;
+}
+
+function formatHistory(messages: StoredMessage[]): LlmMessage[] {
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+}
+
+/**
+ * Run one due automation and return the proactive message to send (--- bubbles),
+ * or null if it produced nothing. Never throws for an expected Ops failure — it
+ * folds that into branch C — but a hard error (LLM/network) propagates so the
+ * runner can apply backoff.
+ */
+export async function runAutonomeJob(a: Automation): Promise<string | null> {
+  // Resolve fresh data first if the automation needs it.
+  let result: OpsResult | null = null;
+  if (a.needsOps) {
+    const task = buildOpsTask(a);
+    record({
+      type: 'delegation', chatId: a.chatId, handle: a.agentHandle, taskId: task.id,
+      label: `autonome:${task.kind}`, detail: { source: a.source, instruction: a.instruction },
+    });
+    result = await runTask(task);
+    if (result.status === 'needs_auth' && !result.authUrl) {
+      result.authUrl = await createConsentLink(a.agentHandle, a.chatId, {
+        kind: 'reply_in_chat', chatId: a.chatId, agentHandle: a.agentHandle, request: a.instruction,
+      });
+    }
+  }
+
+  const history = await getConversation(a.chatId);
+  const brief = buildBrief(a, result);
+
+  try {
+    const res = await callLLM({
+      role: 'autonome',
+      system: loadContext('autonome'),
+      maxTokens: 400,
+      messages: [...formatHistory(history), { role: 'user', content: brief }],
+      trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },
+    });
+    return redactInternalTools(res.text || fallbackText(a, result));
+  } catch (err) {
+    console.error('[autonome] voicing failed', err);
+    // The data step (if any) already succeeded; don't lose the reach-out.
+    return redactInternalTools(fallbackText(a, result));
+  }
+}

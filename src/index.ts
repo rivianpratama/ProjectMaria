@@ -8,7 +8,7 @@ import { getUserProfile, addMessage } from './state/conversation.js';
 import { runOpsAndFollowUp } from './agents/orchestrator.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
-import { startSweeper } from './pipeline/sweeper.js';
+import { startAutonome } from './pipeline/automations.js';
 import { ingestForHandle, startEmailPoller } from './pipeline/emailIngest.js';
 import { ensureChatId } from './db/repositories/memory.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
@@ -83,6 +83,7 @@ app.get('/health', (_req, res) => {
       convo: personaFingerprint(loadContext('convo')),
       ops: personaFingerprint(loadContext('ops')),
       composer: personaFingerprint(loadContext('composer')),
+      autonome: personaFingerprint(loadContext('autonome')),
     },
   });
 });
@@ -620,9 +621,10 @@ app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient as unknow
 
 // Start server
 app.listen(PORT, () => {
-  // Proactive deadline sweeper (fires due reminders) + email poller (creates them
-  // from new mail once Gmail is connected). Both reuse the paced sender.
-  startSweeper(sendFollowUp);
+  // Autonome runner (fires all due automations — user-asked, email-triaged, and
+  // Ops-scheduled — voicing each through Maria's proactive persona) + email poller
+  // (queues automations from new mail once Gmail is connected). Both reuse the paced sender.
+  startAutonome(sendFollowUp);
   startEmailPoller();
 
   console.log(`

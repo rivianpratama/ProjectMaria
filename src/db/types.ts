@@ -154,6 +154,59 @@ export interface NewReminder {
   dedupeKey?: string | null;
 }
 
+// ---------------------------------------------------------------------------
+// Automations — the single source of truth for proactive outreach. Written by
+// Convo (user-asked), the email pipeline (triaged), and Ops/orchestrator
+// (grounded follow-ups); fired by the Autonome runner. Replaces the dormant
+// `reminders` path. See supabase/migrations/0005_automations.sql.
+// ---------------------------------------------------------------------------
+export type AutomationStatus = 'active' | 'paused' | 'done' | 'cancelled' | 'failed';
+export type ScheduleKind = 'once' | 'cron';
+export type AutomationSource = 'convo' | 'email' | 'ops';
+
+export interface Automation {
+  id: string;
+  agentHandle: string;
+  chatId: string;
+  source: AutomationSource;
+  title: string | null;
+  instruction: string;        // NL brief the Autonome agent voices/acts on
+  needsOps: boolean;          // pull fresh data via Ops before voicing?
+  opsKind: string | null;     // optional TaskKind hint (kept free-text; cast at task-build time)
+  dealId: string | null;
+  deadlineId: string | null;
+  scheduleKind: ScheduleKind;
+  nextRunAt: string;          // ISO, UTC
+  cron: string | null;
+  timezone: string;           // IANA
+  respectQuietHours: boolean; // defer 9pm-8am (email reminders) vs fire exactly (user-set)
+  status: AutomationStatus;
+  lastRunAt: string | null;
+  runCount: number;
+  attempts: number;
+  lastError: string | null;
+  claimedAt: string | null;
+  dedupeKey: string | null;
+}
+
+export interface NewAutomation {
+  agentHandle: string;
+  chatId: string;
+  source?: AutomationSource;   // defaults 'convo'
+  title?: string | null;
+  instruction: string;
+  needsOps?: boolean;
+  opsKind?: string | null;
+  dealId?: string | null;
+  deadlineId?: string | null;
+  scheduleKind: ScheduleKind;
+  nextRunAt?: string;          // required for 'once'; for 'cron' the repo computes it from cron+tz
+  cron?: string | null;
+  timezone?: string;           // defaults 'America/Chicago'
+  respectQuietHours?: boolean; // defaults false
+  dedupeKey?: string | null;
+}
+
 export interface GmailToken {
   handle: string;
   refreshTokenEnc: Buffer;

@@ -12,6 +12,8 @@ import { draftEmail, DraftType } from '../../services/drafting.js';
 import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
 import { GmailReauthRequired } from '../../oauth/google.js';
 import { resolveDeal } from '../../pipeline/resolveDeal.js';
+import { createAutomation } from '../../db/repositories/automations.js';
+import { isValidCron } from '../../pipeline/cron.js';
 import { createDeal, searchDealsByAddress, normalizeAddress } from '../../db/repositories/deals.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
 import {
@@ -113,18 +115,41 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: 'List deals with no email activity for over N days (default 7).',
     inputSchema: { type: 'object', properties: { idle_days: { type: 'number' } } },
   },
+  schedule_followup: {
+    name: 'schedule_followup',
+    description: [
+      'Queue a proactive follow-up that Maria will send the agent LATER, unprompted, at a future time. Use this ONLY for a concrete, grounded future obligation you actually found (e.g. an inspection deadline three days out, a lender doc due friday). Never schedule speculatively.',
+      'For a one-time nudge set schedule_kind="once" and fire_at to an absolute ISO 8601 timestamp; for a recurring one set schedule_kind="cron" with a 5-field cron and timezone.',
+      'Write instruction as a clear note for the future message: what to flag, with the concrete date/fact. Set needs_ops=true with an ops_kind only if the follow-up needs fresh data re-pulled at that time. Pass a stable dedupe_key (e.g. the deal address + deadline kind) so the same follow-up is not queued twice across runs.',
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instruction: { type: 'string', description: 'What to flag at fire time, with the concrete fact/date.' },
+        schedule_kind: { type: 'string', enum: ['once', 'cron'] },
+        fire_at: { type: 'string', description: 'Absolute ISO 8601 timestamp for a one-time follow-up.' },
+        cron: { type: 'string', description: '5-field cron expression for a recurring follow-up.' },
+        timezone: { type: 'string', description: 'IANA timezone (default America/Chicago).' },
+        needs_ops: { type: 'boolean', description: 'true if the follow-up needs fresh data re-pulled at fire time.' },
+        ops_kind: { type: 'string', description: 'Hint for what data to pull when needs_ops is true.' },
+        title: { type: 'string', description: 'Short label for the follow-up.' },
+        dedupe_key: { type: 'string', description: 'Stable key to avoid scheduling the same follow-up twice.' },
+      },
+      required: ['instruction', 'schedule_kind'],
+    },
+  },
 };
 
 const KIND_TOOLS: Record<TaskKind, string[]> = {
-  dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property'],
-  contract_intel: ['search_deal_emails', 'extract_contract_facts', 'get_deal_facts'],
-  pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled'],
+  dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
+  contract_intel: ['search_deal_emails', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
+  pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails'],
   contact_enrich: ['contact_identify', 'contact_find_email'],
   email_draft: ['draft_email', 'search_deal_emails', 'get_deal_facts'],
   client_history: ['client_history', 'search_deal_emails'],
   vision_escalation: [],
-  general: [], // arbitrary reasoning driven by the Convo-authored meta-prompt; no tools
+  general: ['schedule_followup'], // open reasoning from the Convo meta-prompt, plus follow-up scheduling
 };
 
 export function toolsForKind(kind: TaskKind): LlmToolDef[] {
@@ -301,6 +326,34 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       case 'pipeline_stalled': {
         const deals = await stalledDeals(task.agentHandle, input.idle_days ? Number(input.idle_days) : 7);
         return { result: deals.length ? deals.map(d => d.addressLine1).join('\n') : 'nothing stalled' };
+      }
+      case 'schedule_followup': {
+        const instruction = String(input.instruction ?? '').trim();
+        if (!instruction) return { result: 'schedule_followup needs an instruction' };
+        const timezone = input.timezone ? String(input.timezone) : 'America/Chicago';
+        const common = {
+          agentHandle: task.agentHandle,
+          chatId: task.chatId,
+          source: 'ops' as const,
+          title: input.title ? String(input.title) : null,
+          instruction,
+          needsOps: input.needs_ops === true,
+          opsKind: input.ops_kind ? String(input.ops_kind) : null,
+          respectQuietHours: true, // system-initiated nudge, not a user-chosen time
+          timezone,
+          dedupeKey: input.dedupe_key ? String(input.dedupe_key) : null,
+        };
+        let created;
+        if (input.schedule_kind === 'cron') {
+          const cron = String(input.cron ?? '');
+          if (!cron || !isValidCron(cron, timezone)) return { result: 'invalid cron expression; not scheduled' };
+          created = await createAutomation({ ...common, scheduleKind: 'cron', cron });
+        } else {
+          const ts = Date.parse(String(input.fire_at ?? ''));
+          if (Number.isNaN(ts) || ts <= Date.now()) return { result: 'fire_at must be a future ISO timestamp; not scheduled' };
+          created = await createAutomation({ ...common, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString() });
+        }
+        return { result: created ? 'follow-up scheduled' : 'could not schedule the follow-up (storage error)' };
       }
       default:
         return { result: `unknown tool ${name}` };

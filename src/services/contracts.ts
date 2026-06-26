@@ -7,7 +7,7 @@ import { getDeal } from '../db/repositories/deals.js';
 import { updateDeal } from '../db/repositories/deals.js';
 import { saveContractFacts } from '../db/repositories/contractFacts.js';
 import { upsertDeadline } from '../db/repositories/deadlines.js';
-import { ensureReminder } from '../db/repositories/reminders.js';
+import { createAutomation } from '../db/repositories/automations.js';
 import type { DeadlineKind } from '../db/types.js';
 
 const MAX_PDF_BYTES = 30 * 1024 * 1024; // headroom under Anthropic's 32MB request cap
@@ -124,7 +124,7 @@ function parseFacts(text: string | null): ContractFacts | null {
   try { return JSON.parse(match[0]) as ContractFacts; } catch { return null; }
 }
 
-/** Promote dated facts to deadlines + 48h reminders so the sweeper can fire. */
+/** Promote dated facts to deadlines + 48h automations so the Autonome runner can fire. */
 async function promoteDeadlines(dealId: string, facts: ContractFacts): Promise<void> {
   const deal = await getDeal(dealId);
   if (!deal) return;
@@ -138,19 +138,29 @@ async function promoteDeadlines(dealId: string, facts: ContractFacts): Promise<v
 
   for (const d of dated) {
     if (!d.date) continue;
-    const dueIso = new Date(`${d.date}T17:00:00`).toISOString();
+    // Guard against a malformed LLM-extracted date: new Date(...).toISOString() throws
+    // RangeError on an invalid date, which would abort the whole loop and drop every
+    // later deadline. Skip just this one instead. (Note: this parses in the server's
+    // local tz, a pre-existing skew tracked separately.)
+    const dueMs = Date.parse(`${d.date}T17:00:00`);
+    if (Number.isNaN(dueMs)) { console.warn(`[contracts] skipping unparseable ${d.kind} date: ${d.date}`); continue; }
+    const dueIso = new Date(dueMs).toISOString();
     const deadline = await upsertDeadline(dealId, { kind: d.kind, dueAt: dueIso, label: d.label, source: 'contract' });
     const fireAt = new Date(Date.parse(dueIso) - 48 * 3600_000).toISOString();
-    if (Date.parse(fireAt) > Date.now()) {
-      await ensureReminder({
-        dealId,
-        deadlineId: deadline.id,
+    // chat_id is required to deliver; skip if this deal has no chat (the old
+    // sweeper likewise failed reminders with no chat_id).
+    if (Date.parse(fireAt) > Date.now() && deal.chatId) {
+      await createAutomation({
         agentHandle: deal.agentHandle,
         chatId: deal.chatId,
-        fireAt,
-        windowHours: 48,
+        source: 'ops',
+        instruction: `${d.label} on ${deal.addressLine1} is in 48h (${d.date})`,
+        scheduleKind: 'once',
+        nextRunAt: fireAt,
+        respectQuietHours: true,
+        dealId,
+        deadlineId: deadline.id,
         dedupeKey: `${deadline.id}|48h`,
-        message: `${d.label} on ${deal.addressLine1} is in 48h (${d.date})`,
       });
     }
   }

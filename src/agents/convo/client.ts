@@ -5,8 +5,11 @@ import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
+  SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL,
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
+import { createAutomation, listAutomations, cancelAutomation } from '../../db/repositories/automations.js';
+import { isValidCron } from '../../pipeline/cron.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
 import { getPreference, setPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
 import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
@@ -60,23 +63,92 @@ function emptyExtras() {
   };
 }
 
-// Fallback holding text for the rare case where the model delegated but wrote no text
-// of its own. Kind-aware + randomized so even this path isn't one canned phrase.
-const HOLDING_TEXTS: Partial<Record<TaskKind, string[]>> = {
-  dealmachine: ['pulling that property up now', 'checking the property records, one sec', 'looking into that address 👍'],
-  contract_intel: ['digging through your inbox for that contract', 'lemme find that contract, one sec', 'checking the paperwork now'],
-  pipeline_view: ['pulling your deals together now', 'checking across your deals, one sec', 'lining up your pipeline 👍'],
-  party_map: ['pulling the people on that deal now', "checking who's on it, one sec"],
-  contact_enrich: ['looking that contact up now', 'checking who that is, one sec'],
-  email_draft: ['drafting that for you now', 'writing that up, one sec'],
-  client_history: ['pulling their history now', 'checking your past deals with them, one sec'],
-  vision_escalation: ['taking a closer look at that photo', 'looking at that more carefully, one sec'],
-  general: ['on it, give me a sec', 'looking into that now', 'let me think this through, one moment 👍'],
-};
-
+// True last-resort fallback — fires only if the model delegated without writing any text.
+// The model is expected to generate its own contextual holding text every time (per Context.md).
+// This is a safety net, not a menu.
 function holdingTextFor(kind: TaskKind): string {
-  const options = HOLDING_TEXTS[kind] ?? HOLDING_TEXTS.general!;
-  return options[Math.floor(Math.random() * options.length)];
+  const fallback: Partial<Record<TaskKind, string>> = {
+    dealmachine: 'checking property records, one sec',
+    contract_intel: 'finding that contract, one sec',
+    pipeline_view: 'pulling your pipeline, one sec',
+    party_map: "checking who's on the deal, one sec",
+    contact_enrich: 'looking that up, one sec',
+    email_draft: 'drafting that now',
+    client_history: 'pulling their history, one sec',
+    vision_escalation: 'taking a closer look at that photo',
+  };
+  return fallback[kind] ?? 'on it, give me a sec';
+}
+
+// Default timezone for scheduling until per-agent tz is stored (mirrors the runner).
+const DEFAULT_TZ = 'America/Chicago';
+
+function formatWhen(iso: string, tz: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
+
+// Persist an automation the agent asked for. Returns null on success (Convo's own
+// confirmation text stands) or a short correction note to append on failure.
+async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<string | null> {
+  const instruction = String(input.instruction ?? '').trim();
+  if (!instruction) return null;
+  const timezone = (input.timezone as string) || DEFAULT_TZ;
+  const title = input.title ? String(input.title) : null;
+  const needsOps = input.needs_ops === true;
+  const opsKind = input.ops_kind ? String(input.ops_kind) : null;
+  const snag = "ran into a snag setting that reminder\n---\nmind trying again?";
+  try {
+    let created;
+    if (input.schedule_kind === 'cron') {
+      const cron = String(input.cron ?? '');
+      if (!cron || !isValidCron(cron, timezone)) {
+        return "hmm, couldn't lock in that repeat schedule\n---\nmind telling me the timing again?";
+      }
+      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'cron', cron, timezone, needsOps, opsKind, respectQuietHours: false });
+    } else {
+      const ts = Date.parse(String(input.fire_at ?? ''));
+      if (Number.isNaN(ts)) return "i didn't catch when you want that\n---\nwhat time should i remind you?";
+      if (ts <= Date.now()) return "that time's already passed\n---\nwant me to set it for later instead?";
+      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString(), timezone, needsOps, opsKind, respectQuietHours: false });
+    }
+    // null = the write failed (e.g. Supabase error); don't let Convo falsely confirm.
+    return created ? null : snag;
+  } catch (err) {
+    console.error('[convo] schedule_automation failed', err);
+    return snag;
+  }
+}
+
+// Render the agent's active automations as --- bubbles (data Convo can't author itself).
+async function renderAutomationsList(handle: string): Promise<string> {
+  const items = await listAutomations(handle);
+  if (!items.length) return "you don't have any reminders set up right now";
+  return items.slice(0, 10).map((a, i) => {
+    const label = a.title || a.instruction.slice(0, 60);
+    const when = a.scheduleKind === 'cron' ? `repeats (${a.cron})` : `on ${formatWhen(a.nextRunAt, a.timezone)}`;
+    return `${i + 1}. ${label} — ${when}`;
+  }).join('\n---\n');
+}
+
+// Cancel by fuzzy match on title/instruction. Returns null on a clean cancel
+// (Convo's confirmation stands) or a note to append when 0 / many / failed.
+async function handleCancelAutomation(match: string, handle: string): Promise<string | null> {
+  const m = match.trim().toLowerCase();
+  const items = await listAutomations(handle);
+  if (!items.length) return "you don't have any reminders set up to cancel";
+  const matches = m
+    ? items.filter(a => (a.title || '').toLowerCase().includes(m) || a.instruction.toLowerCase().includes(m))
+    : items;
+  if (matches.length === 0) return "couldn't find a reminder matching that\n---\nwant me to list what you've got?";
+  if (matches.length > 1) return "you've got a few that match\n---\nwant me to list them so you can pick?";
+  const ok = await cancelAutomation(matches[0].id, handle);
+  return ok ? null : "hmm, couldn't cancel that one, try again?";
 }
 
 function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
@@ -125,6 +197,15 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
     if (chatContext.service === 'SMS') prompt += ' Plain SMS, no reactions or effects, keep it simple.';
     else if (chatContext.service === 'RCS') prompt += ' RCS, reactions and typing work, no screen effects.';
   }
+
+  // Current time — so schedule_automation can turn "tomorrow 9am" / "in 30 min"
+  // into an absolute fire_at, and pick the right timezone for recurring crons.
+  const now = new Date();
+  const localTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: DEFAULT_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  }).format(now);
+  prompt += `\n\n## Current time\nRight now it's ${now.toISOString()} (UTC), which is ${localTime} in ${DEFAULT_TZ}.`;
+  prompt += `\nThe agent's timezone is ${DEFAULT_TZ}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${DEFAULT_TZ} unless they say otherwise.`;
 
   return prompt;
 }
@@ -193,7 +274,10 @@ export async function chat(
   for (const img of images) content.push({ type: 'image', url: img.url, mimeType: img.mimeType });
   if (textToSend) content.push({ type: 'text', text: textToSend });
 
-  const tools: LlmToolDef[] = [REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL];
+  const tools: LlmToolDef[] = [
+    REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
+    SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL,
+  ];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
 
   const messages: LlmMessage[] = [
@@ -218,6 +302,9 @@ export async function chat(
     let removeMember: string | null = null;
     let delegatedTask: OpsTask | null = null;
     let gmailConsentUrl: string | null = null;
+    // Extra bubbles appended after the model's text: an automations list, or a
+    // correction note when a schedule/cancel couldn't be carried out.
+    const appendParts: string[] = [];
 
     for (const call of res.toolCalls) {
       const input = call.input;
@@ -264,6 +351,14 @@ export async function chat(
         gmailConsentUrl = await createConsentLink(chatContext.senderHandle, chatId, {
           kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,
         });
+      } else if (call.name === 'schedule_automation' && handle) {
+        const note = await handleScheduleAutomation(input, handle, chatId);
+        if (note) appendParts.push(note);
+      } else if (call.name === 'list_automations' && handle) {
+        appendParts.push(await renderAutomationsList(handle));
+      } else if (call.name === 'cancel_automation' && handle) {
+        const note = await handleCancelAutomation(String(input.match ?? ''), handle);
+        if (note) appendParts.push(note);
       }
     }
 
@@ -271,6 +366,11 @@ export async function chat(
     let textResponse = textParts.length ? textParts.join('\n') : null;
     if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
+    // Fold in any automations list / schedule-cancel notes as extra bubbles.
+    if (appendParts.length) {
+      const block = appendParts.join('\n---\n');
+      textResponse = textResponse ? `${textResponse}\n---\n${block}` : block;
+    }
     // Guardrail: scrub internal tool names (e.g. DealMachine) before this text is recorded to
     // history or returned, so the transcript the model reads next turn stays clean too. The
     // meta-prompt to Ops is a separate field and is intentionally NOT scrubbed.

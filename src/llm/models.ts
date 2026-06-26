@@ -16,10 +16,17 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.CLASSIFY_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.CLASSIFY_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
   },
+  // Autonome: Maria's proactive outreach voice. Haiku-tier like Convo/Composer —
+  // it composes text only (Ops does any tool work before it voices).
+  autonome: {
+    anthropic: process.env.AUTONOME_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.AUTONOME_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
   convo: 1024,
   ops: 4096,
   classify: 20,
+  autonome: 400,
 };

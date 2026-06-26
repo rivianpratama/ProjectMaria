@@ -5,7 +5,7 @@
 //   discards spam/noise, and creates reminders whose cadence scales with severity.
 import { fetchInbox } from '../services/gmail.js';
 import { triageEmail, Severity, Triage } from './triage.js';
-import { ensureReminder } from '../db/repositories/reminders.js';
+import { createAutomation } from '../db/repositories/automations.js';
 import { getMemory, setPreference } from '../db/repositories/memory.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
@@ -84,7 +84,7 @@ export async function ingestForHandle(
 
   emails.sort((a, b) => a.internalDate - b.internalDate);
   let newest = watermark;
-  let reminders = 0;
+  let queued = 0;
 
   for (const email of emails) {
     if (email.internalDate <= watermark) continue;
@@ -96,20 +96,29 @@ export async function ingestForHandle(
     const deadlineMs = t.deadlineDate ? Date.parse(`${t.deadlineDate}T17:00:00`) : undefined;
     const fires = severitySchedule(t.severity, Number.isNaN(deadlineMs) ? undefined : deadlineMs);
     for (const fire of fires) {
-      await ensureReminder({
+      // Branch A automation: Autonome voices the triaged summary in Maria's tone
+      // (a big upgrade over the old fixed template). respect_quiet_hours keeps the
+      // old "no 3am pings" behavior for these system-generated nudges. We leave
+      // needs_ops off because the email isn't linked to a concrete deal here, so a
+      // fire-time Ops call would have nothing solid to anchor to; enrich later once
+      // a deal_id is resolvable.
+      await createAutomation({
         agentHandle: handle,
         chatId: targetChat,
-        fireAt: new Date(fire.fireAt).toISOString(),
-        message: reminderText(t, email),
+        source: 'email',
+        instruction: reminderText(t, email),
+        scheduleKind: 'once',
+        nextRunAt: new Date(fire.fireAt).toISOString(),
+        respectQuietHours: true,
         dedupeKey: `email:${email.id}:${fire.tag}`,
       });
-      reminders++;
+      queued++;
     }
   }
 
   if (newest > watermark) await setPreference(handle, 'email_watermark', newest);
   if (doBackfill || !alreadyIngested) await setPreference(handle, 'email_ingested', true);
-  if (emails.length) console.log(`[email] ${handle}: processed ${emails.length} email(s)${doBackfill ? ' (backfill)' : ''}, created ${reminders} reminder(s)`);
+  if (emails.length) console.log(`[email] ${handle}: processed ${emails.length} email(s)${doBackfill ? ' (backfill)' : ''}, queued ${queued} automation(s)`);
 }
 
 /** Poll every connected agent's inbox on an interval. */
