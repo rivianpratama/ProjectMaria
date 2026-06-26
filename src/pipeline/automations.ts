@@ -8,6 +8,7 @@ import {
   claimDueAutomations, rescheduleAutomation, completeAutomation, failAutomation, deferAutomation,
 } from '../db/repositories/automations.js';
 import { nextRunAt } from './cron.js';
+import { inQuietHours } from './zonedTime.js';
 import { runAutonomeJob } from '../agents/autonome/client.js';
 
 type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean }) => Promise<void>;
@@ -16,17 +17,9 @@ const INTERVAL_MS = Number(process.env.AUTONOME_INTERVAL_MS || 60_000);
 const BATCH = Number(process.env.AUTONOME_BATCH || 10);
 const MAX_ATTEMPTS = 4;
 
-// Quiet hours apply ONLY to rows with respect_quiet_hours=true (system-generated
-// email reminders). User-set reminders fire at the exact time they chose.
-function inQuietHours(timezone: string): boolean {
-  try {
-    const hour = Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone: timezone }).format(new Date()));
-    return hour >= 21 || hour < 8;
-  } catch {
-    return false;
-  }
-}
-
+// Quiet hours (9pm–8am, shared definition in zonedTime.ts) apply ONLY to rows with
+// respect_quiet_hours=true (system-generated email reminders). User-set reminders fire
+// at the exact time they chose.
 function backoffMs(attempts: number): number {
   return Math.min(15 * 60_000, 60_000 * 2 ** attempts); // 1m, 2m, 4m, 8m … capped at 15m
 }
@@ -58,17 +51,17 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
     } catch (err) {
       const msg = (err as Error)?.message ?? 'job failed';
       console.error(`[autonome] automation ${a.id} failed`, err);
-      if (a.attempts + 1 < MAX_ATTEMPTS) {
-        // Transient failure — back off and retry the SAME occurrence.
-        await failAutomation(a, msg, new Date(Date.now() + backoffMs(a.attempts)).toISOString());
-      } else if (a.scheduleKind === 'cron' && a.cron) {
-        // A recurring job out of retries: don't kill the series over one bad day.
-        // Skip this occurrence, reset the counter, and arm the next scheduled run.
-        await failAutomation(a, msg, nextRunAt(a.cron, a.timezone, new Date()), true);
-      } else {
-        // A one-time job out of retries: park it as failed.
-        await failAutomation(a, msg);
+      if (a.scheduleKind === 'cron' && a.cron) {
+        if (a.attempts + 1 < MAX_ATTEMPTS) {
+          // Transient failure — back off and retry this occurrence.
+          await failAutomation(a, msg, new Date(Date.now() + backoffMs(a.attempts)).toISOString());
+        } else {
+          // Out of retries: skip this occurrence, reset the counter, keep the series alive.
+          await failAutomation(a, msg, nextRunAt(a.cron, a.timezone, new Date()), true);
+        }
       }
+      // One-time rows were already retired ('done') by the atomic claim, so a failed
+      // send is NOT retried — they fire at most once. A rare miss beats the repeat loop.
     }
   }
 }

@@ -104,6 +104,21 @@ curl https://<YOUR_VM_IP>.nip.io/health
 3. **(Optional) Gmail:** create an OAuth client (APIs & Services → Credentials → Create credentials →
    OAuth client ID → Web application), put the client ID + secret in `.env`, and register
    `https://<host>/oauth/google/callback` as an authorized redirect URI.
+4. **(Optional) Instant email — Gmail push → the Judge:** to have new email trigger the Judge in
+   real time (instead of only the hourly backstop poll), wire up Gmail push via Cloud Pub/Sub:
+   1. **Enable APIs:** Gmail API + Cloud Pub/Sub API in the same Google Cloud project as the OAuth client.
+   2. **Create a topic:** `gcloud pubsub topics create maria-gmail` (or via the console).
+   3. **Grant Gmail publish rights:** give `gmail-api-push@system.gserviceaccount.com` the
+      **Pub/Sub Publisher** role on that topic (Gmail publishes notifications through it).
+   4. **Create a push subscription** delivering to your endpoint with a shared secret in the query:
+      `gcloud pubsub subscriptions create maria-gmail-sub --topic=maria-gmail \`
+      `--push-endpoint="https://<host>/webhook/gmail?token=<GMAIL_PUSH_VERIFY_TOKEN>"`
+   5. **Set config:** `GMAIL_PUBSUB_TOPIC=projects/<project-id>/topics/maria-gmail` in `deploy/app.env`
+      (committed), and `GMAIL_PUSH_VERIFY_TOKEN=<a long random string>` in `/opt/maria/.env` (secret).
+   6. Restart. On each Gmail connect (and daily, via the renewal sweep) the app calls `users.watch`,
+      so push starts automatically. No extra OAuth scope is needed (`gmail.readonly` covers `watch`).
+      If `GMAIL_PUBSUB_TOPIC` is unset, push stays off and the hourly `EMAIL_BACKSTOP` poll carries
+      discovery. Keep the backstop on in prod regardless — Pub/Sub can occasionally drop a notification.
 
 ---
 

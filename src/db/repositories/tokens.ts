@@ -77,6 +77,23 @@ export async function listConnectedHandles(): Promise<string[]> {
   return [...mem.gmailTokens.values()].filter(t => !t.revoked).map(t => t.handle);
 }
 
+/** Resolve a handle from the connected Google account's email (for Gmail push -> handle mapping). */
+export async function findHandleByGoogleEmail(email: string): Promise<string | null> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('gmail_oauth_tokens')
+        .select('handle').eq('google_email', email).eq('revoked', false).maybeSingle();
+      if (error) throw error;
+      return data?.handle ?? null;
+    } catch (error) {
+      logDbError('findHandleByGoogleEmail', error);
+    }
+  }
+  const match = [...mem.gmailTokens.values()].find(t => !t.revoked && t.googleEmail === email);
+  return match?.handle ?? null;
+}
+
 export async function revokeGmailToken(handle: string): Promise<void> {
   const supabase = getSupabase();
   if (supabase) {

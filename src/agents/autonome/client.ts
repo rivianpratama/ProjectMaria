@@ -14,6 +14,7 @@ import { loadContext } from '../loadContext.js';
 import { runTask } from '../ops/client.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
+import { buildPreferenceBlock } from '../../memory/preferences.js';
 import { redactInternalTools } from '../guardrails.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -117,11 +118,14 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
 
   const history = await getConversation(a.chatId);
   const brief = buildBrief(a, result);
+  // Honor the agent's style preferences in the proactive voice (override style only).
+  const prefBlock = await buildPreferenceBlock(a.agentHandle);
+  const system = prefBlock ? `${loadContext('autonome')}\n\n${prefBlock}` : loadContext('autonome');
 
   try {
     const res = await callLLM({
       role: 'autonome',
-      system: loadContext('autonome'),
+      system,
       maxTokens: 400,
       messages: [...formatHistory(history), { role: 'user', content: brief }],
       trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },

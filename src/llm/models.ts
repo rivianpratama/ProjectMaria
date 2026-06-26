@@ -22,6 +22,14 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.AUTONOME_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.AUTONOME_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
   },
+  // Judge: discerns inbound email importance/severity/fraud for a real-estate agent
+  // and, when it matters, voices the proactive surfacing in Maria's tone. Sonnet-tier —
+  // a deliberate, nuanced read (fraud, ambiguous leads) sits above Haiku but below the
+  // Opus research engine. Runs on every inbound email, so the tier is a cost/quality call.
+  judge: {
+    anthropic: process.env.JUDGE_MODEL || 'claude-sonnet-4-6',
+    openrouter: process.env.JUDGE_MODEL_OPENROUTER || 'anthropic/claude-sonnet-4.6',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
@@ -29,4 +37,5 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   ops: 4096,
   classify: 20,
   autonome: 400,
+  judge: 800, // structured verdict (tool call) + a short voiced surfacing message
 };

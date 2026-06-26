@@ -1,0 +1,209 @@
+// Instant email discernment. Replaces the old triage->auto-schedule pipeline: a new email
+// triggers the Judge (Sonnet) the moment it arrives (Gmail push -> src/webhook/gmailPush.ts),
+// and if it matters the Judge's voiced flag is sent straight to the agent. Reminders are no
+// longer auto-scheduled — the Judge OFFERS one, and Convo sets it only if the agent says yes.
+//
+// Triggers that call in here:
+//   - the Gmail push webhook (per-handle, on a real-time notification)
+//   - onConnected (backfill: just (re)initialize the watermark; we don't ping about old mail)
+//   - a slow backstop poll (catches any dropped push notifications)
+import { fetchInbox, listNewMessageIds, fetchMessagesByIds, type DealEmail } from '../services/gmail.js';
+import { judgeEmail, type JudgeVerdict } from '../agents/judge/client.js';
+import { renderPreferenceBlock } from '../memory/preferences.js';
+import { createAutomation } from '../db/repositories/automations.js';
+import { getMemory, setPreferences } from '../db/repositories/memory.js';
+import { listConnectedHandles } from '../db/repositories/tokens.js';
+import { GmailReauthRequired } from '../oauth/google.js';
+import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
+
+const POLL_MAX = Number(process.env.EMAIL_POLL_MAX || 25);
+const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60 * 60 * 1000); // hourly safety net
+const SURFACED_RING = 100; // remember the last N surfaced/judged ids to dedupe duplicate pushes
+const PENDING_CONTEXTS = 5; // recent flagged emails kept for Convo to field the follow-up
+
+type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean }) => Promise<void>;
+
+// Serialize runs per handle WITHIN this process so a Gmail push and the backstop poll (or two
+// pushes) can't both read the same watermark/dedupe-ring and double-surface the same email or
+// clobber each other's prefs write. (Deployment is a single VM, so an in-process lock suffices.)
+const runLocks = new Map<string, Promise<unknown>>();
+
+/** The flagged-email facts handed to Convo for a "yes, remind me" follow-up (facts, not chat). */
+interface PendingContext {
+  emailId: string; from: string; subject: string; summary: string;
+  severity: string; category: string; deadlineDate: string | null;
+  deadlineLabel: string | null; suggestReminder: boolean; surfacedAt: number;
+}
+
+function toContext(email: DealEmail, v: JudgeVerdict): PendingContext {
+  return {
+    emailId: email.id, from: email.from, subject: email.subject, summary: v.summary,
+    severity: v.severity, category: v.category, deadlineDate: v.deadlineDate,
+    deadlineLabel: v.deadlineLabel, suggestReminder: v.suggestReminder, surfacedAt: Date.now(),
+  };
+}
+
+/** A plain note Autonome voices when a non-urgent flag is held to morning (quiet-hours opt-in). */
+function heldInstruction(v: JudgeVerdict, email: DealEmail): string {
+  const what = v.deadlineLabel || v.summary;
+  const due = v.deadlineDate ? ` (due ${v.deadlineDate})` : '';
+  const offer = v.suggestReminder ? '\noffer to set a reminder if they want one.' : '';
+  return `An email came in overnight worth flagging: ${what}${due}\nfrom: "${email.subject}"${offer}`;
+}
+
+/**
+ * Judge new inbound email for one agent and surface anything important, instantly.
+ * Serialized per-handle. On `backfill` (a fresh connect) we only (re)initialize the watermark —
+ * we never replay pre-connect mail as "new", which also stops a reconnect flooding the agent.
+ */
+export function judgeNewEmailsForHandle(
+  handle: string,
+  sendFollowUp: SendFollowUp,
+  opts: { backfill?: boolean } = {},
+): Promise<void> {
+  const prev = runLocks.get(handle) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(() => runJudge(handle, sendFollowUp, opts));
+  runLocks.set(handle, next);
+  void next.finally(() => { if (runLocks.get(handle) === next) runLocks.delete(handle); });
+  return next;
+}
+
+async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { backfill?: boolean }): Promise<void> {
+  const memory = await getMemory(handle);
+  const prefs = memory?.prefs ?? {};
+  const targetChat = prefs.chat_id as string | undefined;
+  if (!targetChat) {
+    console.log(`[judge] no chat_id for ${handle}; skipping`);
+    return;
+  }
+
+  // A fresh connect (onConnected always passes backfill:true) draws the line at "now": we don't
+  // ping about mail that predates the connection, and a reconnect after a gap won't dump backlog.
+  if (opts.backfill) {
+    await setPreferences(handle, { email_watermark: Date.now(), email_ingested: true });
+    console.log(`[judge] ${handle}: drew the watermark line at connect (no backfill ping)`);
+    return;
+  }
+
+  const watermark = Number(prefs.email_watermark || 0);
+  const storedHistoryId = prefs.gmail_watch_history_id as string | undefined;
+  const surfaced: string[] = Array.isArray(prefs.surfaced_email_ids) ? (prefs.surfaced_email_ids as string[]) : [];
+  const seen = new Set(surfaced);
+  const tz = (prefs.agent_tz as string | undefined) || DEFAULT_TZ;
+  const respectQuiet = prefs.respect_quiet_hours === true;
+  const prefBlock = renderPreferenceBlock(prefs); // rendered once; passed to every judgeEmail
+
+  // Prefer the incremental history sync (push path); fall back to a watermark scan if the stored
+  // historyId is too old (Gmail 404s) or we never had one. On the history path the messages are
+  // authoritatively "new" per Gmail, so we DON'T re-apply the internalDate>watermark guard there
+  // (that guard is for the time-based fallback only) — the dedupe ring handles duplicates.
+  let emails: DealEmail[];
+  let fromHistory = false;
+  let newHistoryId: string | null = null;
+  try {
+    if (storedHistoryId) {
+      try {
+        const res = await listNewMessageIds(handle, storedHistoryId);
+        newHistoryId = res.newHistoryId;
+        emails = await fetchMessagesByIds(handle, res.messageIds);
+        fromHistory = true;
+      } catch (err) {
+        const status = (err as { code?: number; status?: number })?.code ?? (err as { status?: number })?.status;
+        console.warn(`[judge] ${handle}: history sync failed (status ${status ?? '?'}), falling back to watermark scan`, err);
+        if (status === 404) await setPreferences(handle, { gmail_watch_history_id: '' }); // stale cursor; let renewal refresh it
+        emails = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+      }
+    } else {
+      emails = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+    }
+  } catch (err) {
+    if (err instanceof GmailReauthRequired) { console.log(`[judge] ${handle} needs Gmail re-auth; skipping`); return; }
+    console.error(`[judge] fetch failed for ${handle}`, err);
+    return;
+  }
+
+  emails.sort((a, b) => a.internalDate - b.internalDate);
+  let newest = watermark;
+  let hadFailure = false;
+  let flagged = 0;
+  const newContexts: PendingContext[] = [];
+
+  for (const email of emails) {
+    // The watermark guard is for the time-based fallback only. On the push/history path Gmail
+    // already told us these are new, so we trust the dedupe ring instead (an email whose receive
+    // time predates the watermark can still legitimately be new — backdated/re-labeled mail).
+    if (!fromHistory && email.internalDate <= watermark) continue;
+    if (seen.has(email.id)) continue;
+
+    const { verdict, message } = await judgeEmail(email, handle, { preferenceBlock: prefBlock, timezone: tz });
+    if (!verdict.important || !message) {
+      // Nothing to deliver — safe to mark done so we don't re-judge it.
+      seen.add(email.id);
+      newest = Math.max(newest, email.internalDate);
+      continue;
+    }
+
+    // Quiet-hours is opt-in (default = interrupt instantly). When on, hold a non-urgent flag to
+    // the morning via an Autonome automation; CRITICAL / suspected fraud always interrupts.
+    const hold = respectQuiet && inQuietHours(tz) && verdict.severity !== 'critical' && !verdict.suspectedFraud;
+    try {
+      if (hold) {
+        await createAutomation({
+          agentHandle: handle, chatId: targetChat, source: 'email',
+          instruction: heldInstruction(verdict, email),
+          scheduleKind: 'once', nextRunAt: new Date().toISOString(),
+          timezone: tz, respectQuietHours: true, dedupeKey: `judge:${email.id}`,
+        });
+      } else {
+        await sendFollowUp(targetChat, message, { record: true });
+      }
+      // Delivered (or queued for morning): hand the facts to Convo and mark done.
+      newContexts.push(toContext(email, verdict));
+      seen.add(email.id);
+      newest = Math.max(newest, email.internalDate);
+      flagged++;
+    } catch (err) {
+      // Don't mark seen and don't advance past it — the next push/backstop retries this email,
+      // so a transport hiccup can't silently swallow a critical flag (at-least-once delivery).
+      console.error(`[judge] failed to surface email ${email.id} for ${handle}`, err);
+      hadFailure = true;
+    }
+  }
+
+  // Batch all pref writes into one upsert (fewer round-trips, smaller race window). Advance the
+  // watermark + history cursor ONLY if every important email was delivered; the dedupe ring and
+  // the flagged-context list always persist (they record what genuinely got through).
+  const updates: Record<string, unknown> = {};
+  if (seen.size !== surfaced.length) updates.surfaced_email_ids = [...seen].slice(-SURFACED_RING);
+  if (newContexts.length) {
+    const prior: PendingContext[] = Array.isArray(prefs.pending_email_contexts) ? (prefs.pending_email_contexts as PendingContext[]) : [];
+    updates.pending_email_contexts = [...prior, ...newContexts].slice(-PENDING_CONTEXTS);
+  }
+  if (!hadFailure) {
+    if (newest > watermark) updates.email_watermark = newest;
+    if (newHistoryId) updates.gmail_watch_history_id = newHistoryId;
+  }
+  if (Object.keys(updates).length) await setPreferences(handle, updates);
+  if (emails.length) console.log(`[judge] ${handle}: judged ${emails.length} email(s), surfaced ${flagged}${hadFailure ? ' (a send failed; cursor held for retry)' : ''}`);
+}
+
+/** Backstop sweep: re-runs the Judge for every connected agent to catch dropped push notifications. */
+export function startEmailBackstop(sendFollowUp: SendFollowUp): void {
+  if (process.env.EMAIL_BACKSTOP_ENABLED === 'false') {
+    console.log('[judge] backstop poll disabled (EMAIL_BACKSTOP_ENABLED=false)');
+    return;
+  }
+  console.log(`[judge] backstop poll starting — every ${Math.round(BACKSTOP_INTERVAL_MS / 60000)} min`);
+  const tick = async () => {
+    try {
+      const handles = await listConnectedHandles();
+      for (const handle of handles) {
+        await judgeNewEmailsForHandle(handle, sendFollowUp).catch(e => console.error(`[judge] backstop failed for ${handle}`, e));
+      }
+    } catch (err) {
+      console.error('[judge] backstop tick failed', err);
+    }
+  };
+  setTimeout(() => void tick(), 45_000);
+  setInterval(() => void tick(), BACKSTOP_INTERVAL_MS);
+}

@@ -1,6 +1,6 @@
 // Provider-neutral LLM shapes so agents never import SDK types directly.
 
-export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome';
+export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge';
 
 export interface LlmTextBlock { type: 'text'; text: string }
 export interface LlmImageBlock { type: 'image'; url: string; mimeType?: string }

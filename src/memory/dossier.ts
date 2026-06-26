@@ -6,6 +6,7 @@ import { callLLM } from '../llm/callLLM.js';
 import { getMemory, saveDossier } from '../db/repositories/memory.js';
 import { findDealsByAgent } from '../db/repositories/deals.js';
 import { sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
+import { renderPreferenceBlock } from './preferences.js';
 import type { StoredMessage } from '../db/types.js';
 
 const THROTTLE_MS = 2 * 60 * 1000; // refresh a dossier at most this often
@@ -15,7 +16,18 @@ const lastUpdate = new Map<string, number>();
 const RECENT_RESEARCH_TTL_MS = 45 * 60 * 1000;
 const RECENT_RESEARCH_MAX_CHARS = 600;
 
+// How long a Judge-flagged email stays in Convo's context so it can field the follow-up
+// ("yes, remind me") with the real facts (deadline/subject), not the chat thread. 12h so a
+// quiet-hours flag held overnight and voiced at ~8am still has context when they reply.
+const PENDING_EMAIL_TTL_MS = 12 * 60 * 60 * 1000;
+const PENDING_EMAIL_SHOW = 3; // render at most the few most-recent flagged emails
+
 interface RecentResearch { request?: string; kind?: string; summary?: string; at?: number }
+interface PendingEmailContext {
+  emailId?: string; from?: string; subject?: string; summary?: string; severity?: string;
+  category?: string; deadlineDate?: string | null; deadlineLabel?: string | null;
+  suggestReminder?: boolean; surfacedAt?: number;
+}
 
 // Defense-in-depth: a dossier must never dictate the assistant's scope. Drop any markdown
 // section whose heading is about scope/capabilities/out-of-scope so a legacy/poisoned dossier
@@ -78,6 +90,27 @@ export async function buildContextBlock(handle: string): Promise<string> {
     const summary = String(rr.summary).slice(0, RECENT_RESEARCH_MAX_CHARS);
     parts.push(`## Recent research (you just pulled this, reuse it for follow-ups)\nthey asked: "${rr.request ?? ''}"\n${summary}`);
   }
+
+  // Emails the Judge recently flagged to them, unprompted. This is the FACT channel for the
+  // follow-up (e.g. "yes, remind me 2 days before") — the deadline/subject come from here, not
+  // the chat thread. A batch can surface more than one, so we keep a short list; match the one
+  // the agent means. If they want a reminder, use schedule_automation with these facts.
+  const flagged = (Array.isArray(prefs.pending_email_contexts) ? (prefs.pending_email_contexts as PendingEmailContext[]) : [])
+    .filter(pe => pe?.summary && typeof pe.surfacedAt === 'number' && Date.now() - pe.surfacedAt <= PENDING_EMAIL_TTL_MS)
+    .slice(-PENDING_EMAIL_SHOW)
+    .reverse();
+  if (flagged.length) {
+    const items = flagged.map(pe => {
+      const due = pe.deadlineDate ? ` — deadline: ${pe.deadlineLabel ? `${pe.deadlineLabel} ` : ''}${pe.deadlineDate}` : '';
+      return `- from ${pe.from ?? '(unknown)'}, "${pe.subject ?? ''}": ${pe.summary}${due}`;
+    }).join('\n');
+    parts.push(`## Emails you just flagged to them (use these facts for the follow-up, not the chat)\n${items}\nif they want a reminder, set it with schedule_automation using the matching deadline/subject.`);
+  }
+
+  // User preferences (free-form learned directives). LAST in the block so it sits in the
+  // recency zone; the persona's hard rules stay anchored at the top and outrank these.
+  const prefBlock = renderPreferenceBlock(prefs);
+  if (prefBlock) parts.push(prefBlock);
 
   return parts.join('\n\n');
 }

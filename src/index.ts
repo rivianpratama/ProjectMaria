@@ -9,7 +9,9 @@ import { runOpsAndFollowUp } from './agents/orchestrator.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
 import { startAutonome } from './pipeline/automations.js';
-import { ingestForHandle, startEmailPoller } from './pipeline/emailIngest.js';
+import { judgeNewEmailsForHandle, startEmailBackstop } from './pipeline/emailJudge.js';
+import { startWatchForHandle, startWatchRenewal } from './pipeline/gmailWatch.js';
+import { createGmailPushRouter } from './webhook/gmailPush.js';
 import { ensureChatId } from './db/repositories/memory.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
@@ -84,6 +86,7 @@ app.get('/health', (_req, res) => {
       ops: personaFingerprint(loadContext('ops')),
       composer: personaFingerprint(loadContext('composer')),
       autonome: personaFingerprint(loadContext('autonome')),
+      judge: personaFingerprint(loadContext('judge')),
     },
   });
 });
@@ -605,9 +608,17 @@ app.use(createOAuthRouter({
   runDeferredTask,
   onConnected: (handle, chatId) => {
     void ensureChatId(handle, chatId);
-    void ingestForHandle(handle, chatId, { backfill: true });
+    // Initialize the watermark (no backfill ping) and start the real-time push watch so new
+    // mail instantly triggers the Judge. The watch's first historyId becomes the sync cursor.
+    void (async () => {
+      await judgeNewEmailsForHandle(handle, sendFollowUp, { backfill: true });
+      await startWatchForHandle(handle);
+    })().catch(err => console.error('[main] post-connect email setup failed', err));
   },
 }));
+
+// Gmail push receiver — Cloud Pub/Sub POSTs here on new mail, firing the Judge in real time.
+app.use(createGmailPushRouter({ sendFollowUp }));
 
 // In-app prompt diagnostics dashboard (guarded by DEBUG_TOKEN / localhost).
 app.use(createDiagnosticsRouter());
@@ -621,11 +632,14 @@ app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient as unknow
 
 // Start server
 app.listen(PORT, () => {
-  // Autonome runner (fires all due automations — user-asked, email-triaged, and
-  // Ops-scheduled — voicing each through Maria's proactive persona) + email poller
-  // (queues automations from new mail once Gmail is connected). Both reuse the paced sender.
+  // Autonome runner (fires all due automations — user-asked reminders, quiet-hours-held email
+  // flags, and Ops-scheduled follow-ups — voicing each through Maria's proactive persona).
+  // The Judge surfaces new mail in real time via Gmail push; startWatchRenewal keeps each
+  // push subscription alive (re-registers after restarts too), and startEmailBackstop is a
+  // slow safety-net poll that catches any dropped push notifications. All reuse the paced sender.
   startAutonome(sendFollowUp);
-  startEmailPoller();
+  startWatchRenewal();
+  startEmailBackstop(sendFollowUp);
 
   console.log(`
 ╔═══════════════════════════════════════════════════════╗
@@ -636,6 +650,7 @@ app.listen(PORT, () => {
 ║  Endpoints:                                           ║
 ║    POST /webhook                 - Maria (Convo→Ops)   ║
 ║    POST /webhook/deepseek        - legacy persona      ║
+║    POST /webhook/gmail           - Gmail push (Judge)  ║
 ║    GET  /oauth/google/callback   - Gmail OAuth         ║
 ║    GET  /debug                   - Prompt diagnostics  ║
 ║    GET  /health                  - Health check        ║

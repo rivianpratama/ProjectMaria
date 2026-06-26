@@ -114,22 +114,7 @@ export async function findDealEmails(handle: string, opts: FindEmailsOptions): P
     const batch = ids.slice(i, i + 5);
     const fetched = await Promise.all(batch.map(id => gmail.users.messages.get({ userId: 'me', id, format: 'full' })));
     for (const f of fetched) {
-      const msg = f.data;
-      const payload = msg.payload;
-      const attachments: AttachmentRef[] = [];
-      collectAttachments(msg.id!, payload, attachments);
-      results.push({
-        id: msg.id!,
-        threadId: msg.threadId ?? '',
-        from: header(payload, 'From'),
-        to: header(payload, 'To').split(',').map(s => s.trim()).filter(Boolean),
-        date: header(payload, 'Date'),
-        internalDate: Number(msg.internalDate ?? 0),
-        subject: header(payload, 'Subject'),
-        snippet: msg.snippet ?? '',
-        bodyText: decodeBody(payload).slice(0, 20000),
-        attachments,
-      });
+      if (f.data?.id) results.push(messageToDealEmail(f.data, 20000));
     }
   }
   return results;
@@ -159,21 +144,118 @@ export async function fetchInbox(
       const msg = f.data;
       const internalDate = Number(msg.internalDate ?? 0);
       if (opts.afterEpochMs && internalDate <= opts.afterEpochMs) continue;
-      const payload = msg.payload;
-      const attachments: AttachmentRef[] = [];
-      collectAttachments(msg.id!, payload, attachments);
-      results.push({
-        id: msg.id!,
-        threadId: msg.threadId ?? '',
-        from: header(payload, 'From'),
-        to: header(payload, 'To').split(',').map(s => s.trim()).filter(Boolean),
-        date: header(payload, 'Date'),
-        internalDate,
-        subject: header(payload, 'Subject'),
-        snippet: msg.snippet ?? '',
-        bodyText: decodeBody(payload).slice(0, 8000),
-        attachments,
-      });
+      if (msg.id) results.push(messageToDealEmail(msg, 8000));
+    }
+  }
+  return results;
+}
+
+/** Hydrate a raw Gmail message into a DealEmail. Shared by the push/history path. */
+function messageToDealEmail(msg: gmail_v1.Schema$Message, bodyLimit = 8000): DealEmail {
+  const payload = msg.payload;
+  const attachments: AttachmentRef[] = [];
+  collectAttachments(msg.id!, payload, attachments);
+  return {
+    id: msg.id!,
+    threadId: msg.threadId ?? '',
+    from: header(payload, 'From'),
+    to: header(payload, 'To').split(',').map(s => s.trim()).filter(Boolean),
+    date: header(payload, 'Date'),
+    internalDate: Number(msg.internalDate ?? 0),
+    subject: header(payload, 'Subject'),
+    snippet: msg.snippet ?? '',
+    bodyText: decodeBody(payload).slice(0, bodyLimit),
+    attachments,
+  };
+}
+
+export interface WatchResult {
+  emailAddress: string | null;
+  historyId: string | null;
+  expiration: string | null; // epoch ms as string (Gmail's format)
+}
+
+/**
+ * Subscribe the agent's INBOX to Gmail push notifications via Cloud Pub/Sub. Returns the
+ * authorized email address (for push -> handle mapping) and the current historyId/expiration
+ * so the caller can persist them. users.watch needs only the gmail.readonly scope we already
+ * hold. The watch lapses in <=7 days, so a renewal cron must re-call this.
+ */
+export async function watchMailbox(handle: string, topicName: string): Promise<WatchResult> {
+  const gmail = await getGmailClientForHandle(handle);
+  const profile = await gmail.users.getProfile({ userId: 'me' });
+  const watch = await gmail.users.watch({
+    userId: 'me',
+    requestBody: { topicName, labelIds: ['INBOX'], labelFilterBehavior: 'include' },
+  });
+  return {
+    emailAddress: profile.data.emailAddress ?? null,
+    historyId: watch.data.historyId ? String(watch.data.historyId) : (profile.data.historyId ? String(profile.data.historyId) : null),
+    expiration: watch.data.expiration ? String(watch.data.expiration) : null,
+  };
+}
+
+/** Stop push notifications for a handle (best-effort; used on disconnect/revoke). */
+export async function stopWatch(handle: string): Promise<void> {
+  const gmail = await getGmailClientForHandle(handle);
+  await gmail.users.stop({ userId: 'me' });
+}
+
+export interface HistoryResult {
+  messageIds: string[];   // INBOX messages added since startHistoryId, de-duplicated
+  newHistoryId: string | null;
+}
+
+/**
+ * List INBOX messages added since `startHistoryId` (the incremental push sync). Throws if the
+ * history id is too old (Gmail 404s) so the caller can fall back to a watermark sync.
+ */
+export async function listNewMessageIds(handle: string, startHistoryId: string): Promise<HistoryResult> {
+  const gmail = await getGmailClientForHandle(handle);
+  const ids = new Set<string>();
+  let pageToken: string | undefined;
+  let newHistoryId: string | null = null;
+
+  do {
+    const res = await gmail.users.history.list({
+      userId: 'me',
+      startHistoryId,
+      historyTypes: ['messageAdded'],
+      labelId: 'INBOX',
+      pageToken,
+      maxResults: 100,
+    });
+    if (res.data.historyId) newHistoryId = String(res.data.historyId);
+    for (const h of res.data.history ?? []) {
+      for (const added of h.messagesAdded ?? []) {
+        const m = added.message;
+        const labels = m?.labelIds ?? [];
+        // Match the watermark-scan path's `category:primary`: only genuinely-new PRIMARY inbox
+        // mail. Skip drafts/sent/trash/spam and Gmail's Promotions/Social/Forums tabs, so the
+        // push path and the fallback judge the same set (and we don't burn the Judge on promos).
+        const excluded = ['DRAFT', 'SENT', 'TRASH', 'SPAM', 'CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS'];
+        if (m?.id && labels.includes('INBOX') && !excluded.some(l => labels.includes(l))) {
+          ids.add(m.id);
+        }
+      }
+    }
+    pageToken = res.data.nextPageToken ?? undefined;
+  } while (pageToken);
+
+  return { messageIds: [...ids], newHistoryId };
+}
+
+/** Fetch full messages by id and hydrate them into DealEmails (bounded concurrency). */
+export async function fetchMessagesByIds(handle: string, ids: string[]): Promise<DealEmail[]> {
+  if (!ids.length) return [];
+  const gmail = await getGmailClientForHandle(handle);
+  const results: DealEmail[] = [];
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const fetched = await Promise.all(batch.map(id =>
+      gmail.users.messages.get({ userId: 'me', id, format: 'full' }).catch(() => null)));
+    for (const f of fetched) {
+      if (f?.data?.id) results.push(messageToDealEmail(f.data));
     }
   }
   return results;

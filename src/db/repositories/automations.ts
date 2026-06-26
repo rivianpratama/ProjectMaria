@@ -146,8 +146,16 @@ export async function claimDueAutomations(limit: number): Promise<Automation[]> 
     .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt))
     .slice(0, limit);
   const claimedAt = new Date(now).toISOString();
-  for (const a of due) mem.automations.set(a.id, { ...a, claimedAt });
-  return due.map(a => ({ ...a, claimedAt }));
+  // Mirror claim_due_automations: retire one-time rows atomically at claim so they
+  // fire at most once; recurring rows just take the lease and advance after the send.
+  const claim = (a: Automation): Automation => a.scheduleKind === 'once'
+    ? { ...a, claimedAt, status: 'done', lastRunAt: claimedAt, runCount: a.runCount + 1 }
+    : { ...a, claimedAt };
+  return due.map(a => {
+    const claimed = claim(a);
+    mem.automations.set(a.id, claimed);
+    return claimed;
+  });
 }
 
 /** Cron job fired successfully: advance to the next occurrence and release the lease. */
@@ -179,6 +187,10 @@ export async function rescheduleAutomation(a: Automation, next: string): Promise
 
 /** One-time job fired successfully: mark done and release the lease. */
 export async function completeAutomation(a: Automation): Promise<void> {
+  // With migration 0006 the claim already retired this row ('done'); skip the redundant
+  // write. Without 0006 (or in-memory before this code), the claim left it 'active' and
+  // this is what retires it. Either way, a one-time row ends up done exactly once.
+  if (a.status === 'done') return;
   const patch = {
     status: 'done' as const,
     last_run_at: new Date().toISOString(),

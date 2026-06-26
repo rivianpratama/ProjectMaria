@@ -5,13 +5,17 @@ import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
-  SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL,
+  SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { createAutomation, listAutomations, cancelAutomation } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
-import { getPreference, setPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
+import {
+  getPreference, setPreference, ensureChatId, clearDossier,
+  listDirectives, addDirective, updateDirective, removeDirective,
+} from '../../db/repositories/memory.js';
+import { validateDirective } from '../../memory/preferences.js';
 import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
@@ -93,11 +97,12 @@ function formatWhen(iso: string, tz: string): string {
   }
 }
 
-// Persist an automation the agent asked for. Returns null on success (Convo's own
-// confirmation text stands) or a short correction note to append on failure.
-async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<string | null> {
+// Persist an automation the agent asked for. Returns a `confirmation` (used as a
+// fallback only if the model wrote no text of its own) or an `error` note to append.
+type ScheduleResult = { confirmation?: string; error?: string };
+async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<ScheduleResult> {
   const instruction = String(input.instruction ?? '').trim();
-  if (!instruction) return null;
+  if (!instruction) return {};
   const timezone = (input.timezone as string) || DEFAULT_TZ;
   const title = input.title ? String(input.title) : null;
   const needsOps = input.needs_ops === true;
@@ -105,23 +110,26 @@ async function handleScheduleAutomation(input: Record<string, unknown>, handle: 
   const snag = "ran into a snag setting that reminder\n---\nmind trying again?";
   try {
     let created;
+    let confirmation: string;
     if (input.schedule_kind === 'cron') {
       const cron = String(input.cron ?? '');
       if (!cron || !isValidCron(cron, timezone)) {
-        return "hmm, couldn't lock in that repeat schedule\n---\nmind telling me the timing again?";
+        return { error: "hmm, couldn't lock in that repeat schedule\n---\nmind telling me the timing again?" };
       }
       created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'cron', cron, timezone, needsOps, opsKind, respectQuietHours: false });
+      confirmation = "all set 👍\n---\ni'll keep reminding you on that schedule";
     } else {
       const ts = Date.parse(String(input.fire_at ?? ''));
-      if (Number.isNaN(ts)) return "i didn't catch when you want that\n---\nwhat time should i remind you?";
-      if (ts <= Date.now()) return "that time's already passed\n---\nwant me to set it for later instead?";
+      if (Number.isNaN(ts)) return { error: "i didn't catch when you want that\n---\nwhat time should i remind you?" };
+      if (ts <= Date.now()) return { error: "that time's already passed\n---\nwant me to set it for later instead?" };
       created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString(), timezone, needsOps, opsKind, respectQuietHours: false });
+      confirmation = `all set 👍\n---\ni'll remind you ${formatWhen(new Date(ts).toISOString(), timezone).toLowerCase()}`;
     }
-    // null = the write failed (e.g. Supabase error); don't let Convo falsely confirm.
-    return created ? null : snag;
+    // null = the write failed (e.g. Supabase error); surface that, don't falsely confirm.
+    return created ? { confirmation } : { error: snag };
   } catch (err) {
     console.error('[convo] schedule_automation failed', err);
-    return snag;
+    return { error: snag };
   }
 }
 
@@ -149,6 +157,42 @@ async function handleCancelAutomation(match: string, handle: string): Promise<st
   if (matches.length > 1) return "you've got a few that match\n---\nwant me to list them so you can pick?";
   const ok = await cancelAutomation(matches[0].id, handle);
   return ok ? null : "hmm, couldn't cancel that one, try again?";
+}
+
+// Save/change/remove a free-form user preference ("directive"). Returns null on a clean
+// success (Convo's own confirmation stands) or a short note to append when it can't be done.
+// Validation is the write-time guard from the charter's data-vs-instructions boundary.
+async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<string | null> {
+  const op = String(input.op ?? '').toLowerCase();
+  const text = String(input.text ?? '').trim();
+  const match = String(input.match ?? '').trim().toLowerCase();
+
+  if (op === 'add') {
+    if (!text) return null;
+    const v = await validateDirective(text);
+    if (!v.ok) return `i can't make that one a preference, it ${v.reason}\n---\nbut i can tweak how i talk or what i flag, just say the word`;
+    await addDirective(handle, text); // dedupes a restated pref silently; Convo's own confirmation stands
+    return null;
+  }
+
+  const directives = await listDirectives(handle);
+  if (!directives.length) return "you haven't set any preferences with me yet";
+  const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
+  if (hits.length === 0) return "couldn't find a preference matching that\n---\nwant me to list what you've told me?";
+  if (hits.length > 1) return "a few of your preferences match that\n---\nwhich one did you mean?";
+
+  if (op === 'remove') {
+    const ok = await removeDirective(handle, hits[0].id);
+    return ok ? null : "hmm, couldn't drop that one, try again?";
+  }
+  if (op === 'update') {
+    if (!text) return null;
+    const v = await validateDirective(text);
+    if (!v.ok) return `i can't change it to that, it ${v.reason}`;
+    const ok = await updateDirective(handle, hits[0].id, text);
+    return ok ? null : "hmm, couldn't update that one, try again?";
+  }
+  return null;
 }
 
 function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
@@ -276,7 +320,7 @@ export async function chat(
 
   const tools: LlmToolDef[] = [
     REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
-    SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL,
+    SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
   ];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
 
@@ -305,6 +349,9 @@ export async function chat(
     // Extra bubbles appended after the model's text: an automations list, or a
     // correction note when a schedule/cancel couldn't be carried out.
     const appendParts: string[] = [];
+    // A guaranteed confirmation for a successful schedule, used ONLY as a fallback
+    // when the model called schedule_automation but wrote no text of its own.
+    let scheduleConfirmation: string | null = null;
 
     for (const call of res.toolCalls) {
       const input = call.input;
@@ -352,20 +399,25 @@ export async function chat(
           kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,
         });
       } else if (call.name === 'schedule_automation' && handle) {
-        const note = await handleScheduleAutomation(input, handle, chatId);
-        if (note) appendParts.push(note);
+        const r = await handleScheduleAutomation(input, handle, chatId);
+        if (r.error) appendParts.push(r.error);
+        else if (r.confirmation) scheduleConfirmation = r.confirmation;
       } else if (call.name === 'list_automations' && handle) {
         appendParts.push(await renderAutomationsList(handle));
       } else if (call.name === 'cancel_automation' && handle) {
         const note = await handleCancelAutomation(String(input.match ?? ''), handle);
         if (note) appendParts.push(note);
+      } else if (call.name === 'update_directives' && handle) {
+        const note = await handleUpdateDirectives(input, handle);
+        if (note) appendParts.push(note);
       }
     }
 
-    // Never leave the user hanging when we delegated or generated a consent link.
+    // Never leave the user hanging when we delegated, scheduled, or generated a consent link.
     let textResponse = textParts.length ? textParts.join('\n') : null;
     if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
+    if (!textResponse && scheduleConfirmation) textResponse = scheduleConfirmation;
     // Fold in any automations list / schedule-cancel notes as extra bubbles.
     if (appendParts.length) {
       const block = appendParts.join('\n---\n');

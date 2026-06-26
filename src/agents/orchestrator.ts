@@ -3,6 +3,7 @@ import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
+import { buildPreferenceBlock } from '../memory/preferences.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
@@ -81,9 +82,12 @@ async function composeFollowUp(result: OpsResult, chatId: string, handle: string
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
       { role: 'user', content: instruction },
     ];
+    // Honor the agent's style preferences when re-voicing (override style only, never fidelity).
+    const prefBlock = await buildPreferenceBlock(handle);
+    const system = prefBlock ? `${loadContext('composer')}\n\n${prefBlock}` : loadContext('composer');
     const res = await callLLM({
       role: 'convo',
-      system: loadContext('composer'),
+      system,
       maxTokens: 400,
       messages,
       trace: { chatId, handle, taskId: result.taskId, label: 'composer' },

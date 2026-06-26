@@ -12,6 +12,20 @@
 export const DEFAULT_TZ = 'America/Chicago';
 
 /**
+ * Quiet hours = 9pm–8am in the given IANA zone. The single definition shared by the Autonome
+ * runner (which defers respect_quiet_hours automations) and the email Judge (which decides
+ * whether to hold a non-urgent flag to morning) — so the two can never silently diverge.
+ */
+export function inQuietHours(timeZone: string = DEFAULT_TZ): boolean {
+  try {
+    const hour = Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone }).format(new Date()));
+    return hour >= 21 || hour < 8;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Offset (ms, positive = ahead of UTC) of `timeZone` at the given UTC instant.
  * Renders the instant in the zone, reinterprets that wall clock as if it were UTC,
  * and takes the difference — which is the zone's offset at that instant (DST-aware).
