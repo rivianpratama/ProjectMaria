@@ -233,7 +233,7 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
 
   if (chatContext?.repliedToText) {
     const snippet = chatContext.repliedToText.length > 200 ? `${chatContext.repliedToText.slice(0, 200)}…` : chatContext.repliedToText;
-    prompt += `\n\n## They're replying to your earlier message\nThey tapped reply on this message you sent: "${snippet}"\nAnswer in the context of that message, not just the latest line.`;
+    prompt += `\n\n## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.`;
   }
 
   if (chatContext?.service) {

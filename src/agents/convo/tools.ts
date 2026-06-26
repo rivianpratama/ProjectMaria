@@ -44,7 +44,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   description: [
     'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the agent\'s Gmail, cross-deal data, current market data, or investor analytics (ARV, cap rate, rental yield, wholesale math, CMAs),',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for investor/market/business reasoning and anything else with no specific tool).',
-    'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the comps on 412 Maple now", "lemme check your inbox for that contract", "running those cap-rate numbers, one sec", "looking into who owns it 👍". Do NOT reuse the same canned phrase every time.',
+    'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the comps on 412 Maple now", "lemme check your inbox for that contract", "running those cap-rate numbers, one sec", "looking into who owns it 🙌". Do NOT reuse the same canned phrase every time. An emoji here is optional and occasional, so most of these need none, and when one fits, vary it rather than always using 👍.',
     'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would.',
   ].join(' '),
   inputSchema: {
@@ -96,7 +96,7 @@ export const SCHEDULE_AUTOMATION_TOOL: LlmToolDef = {
     'Be versatile: any reminder counts, e.g. "remind me friday about the option period", "ping me in 30 min", "every monday give me my pipeline deadlines", "text me each morning with today\'s closings".',
     'Compute the time using the Current time block in your context. For a one-time reminder, set schedule_kind="once" and fire_at to an absolute ISO 8601 timestamp. For anything repeating, set schedule_kind="cron" with a standard 5-field cron expression and the timezone.',
     'Set needs_ops=true ONLY if delivering it requires fresh data at fire time (their pipeline, a property lookup, their inbox) and give an ops_kind hint; for a plain reminder of something they told you, leave needs_ops false.',
-    'Write instruction as a clear note to your future self: what to tell or do, and enough context to deliver it well. You MUST also write a short, warm confirming text now (e.g. "got it, i\'ll flag that friday at 9am 👍"). Gently steer them off antisocial hours if they pick one.',
+    'Write instruction as a clear note to your future self: what to tell or do, and enough context to deliver it well. You MUST also write a short, warm confirming text now (e.g. "got it, i\'ll flag that friday at 9am ✅"). An emoji here is optional and occasional, so vary it rather than always using 👍, and many confirms read fine with none. Gently steer them off antisocial hours if they pick one.',
   ].join(' '),
   inputSchema: {
     type: 'object',
