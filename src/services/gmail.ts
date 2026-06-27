@@ -21,6 +21,7 @@ export interface DealEmail {
   snippet: string;
   bodyText: string;
   attachments: AttachmentRef[];
+  labelIds: string[]; // Gmail labels (e.g. UNREAD) — used to skip already-read mail before judging
 }
 
 export interface FindEmailsOptions {
@@ -130,7 +131,10 @@ export async function fetchInbox(
   opts: { newerThanDays?: number; afterEpochMs?: number; maxResults?: number },
 ): Promise<DealEmail[]> {
   const gmail = await getGmailClientForHandle(handle);
-  const q = ['in:inbox', 'category:primary', opts.newerThanDays ? `newer_than:${opts.newerThanDays}d` : '']
+  // is:unread — the Judge should only spend a Sonnet call on mail the agent hasn't seen yet, so we
+  // never even fetch read mail on this fallback/backstop path (the pipeline applies the same gate
+  // per-email for the push/history path, which has no query to filter on).
+  const q = ['in:inbox', 'category:primary', 'is:unread', opts.newerThanDays ? `newer_than:${opts.newerThanDays}d` : '']
     .filter(Boolean).join(' ');
 
   const list = await gmail.users.messages.list({ userId: 'me', q, maxResults: opts.maxResults ?? 25 });
@@ -166,6 +170,7 @@ function messageToDealEmail(msg: gmail_v1.Schema$Message, bodyLimit = 8000): Dea
     snippet: msg.snippet ?? '',
     bodyText: decodeBody(payload).slice(0, bodyLimit),
     attachments,
+    labelIds: msg.labelIds ?? [],
   };
 }
 

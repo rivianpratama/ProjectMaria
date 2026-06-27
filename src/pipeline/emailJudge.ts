@@ -134,6 +134,16 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
     // time predates the watermark can still legitimately be new — backdated/re-labeled mail).
     if (!fromHistory && email.internalDate <= watermark) continue;
     if (seen.has(email.id)) continue;
+    // Only spend a Sonnet call on mail the agent hasn't already read. On the push/history path an
+    // email can be opened on another device in the seconds before we fetch it; the backstop's
+    // fetchInbox already filters is:unread, so this is a cheap, authoritative double-check against
+    // the current labels at fetch time. Mark it handled (like a "not important" verdict) so the next
+    // poll won't reconsider it — no Judge call spent.
+    if (!email.labelIds.includes('UNREAD')) {
+      seen.add(email.id);
+      newest = Math.max(newest, email.internalDate);
+      continue;
+    }
 
     const { verdict, message } = await judgeEmail(email, handle, { preferenceBlock: prefBlock, timezone: tz });
     if (!verdict.important || !message) {
