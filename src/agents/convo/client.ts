@@ -209,9 +209,9 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   if (gmailConnected) {
     prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks too. If they ask to disconnect, unlink, log out, or stop you reading their inbox: FIRST ask them to confirm in one short bubble (e.g. "you sure? i'll lose access to your inbox and stop flagging your emails") and do NOT disconnect yet. Only once they explicitly say yes, call disconnect_gmail with confirmed=true and warmly confirm it's done — reassure them it's reversible (they can reconnect anytime). Don't be pushy or talk them out of it. Never bring up disconnecting on your own.`;
   } else if (gmailDeclined) {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected and the user previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected and the user previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it. If they ask to disconnect/unlink their gmail, just tell them it isn't connected — nothing to disconnect.`;
   } else {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected. It's optional and only unlocks work on their OWN inbox (contracts, threads, party maps of their live deals). Property, owner, value, comps, and people lookups already work without it via DealMachine, so don't push Gmail as a setup step. Offer it (request_gmail_access) only when a request actually needs their inbox. If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected. It's optional and only unlocks work on their OWN inbox (contracts, threads, party maps of their live deals). Property, owner, value, comps, and people lookups already work without it via DealMachine, so don't push Gmail as a setup step. Offer it (request_gmail_access) only when a request actually needs their inbox. If they decline, call set_preference key="gmail_declined" value=true and don't ask again. If they ask to disconnect/unlink their gmail, just tell them it isn't connected — nothing to disconnect.`;
   }
 
   // Durable memory + recent/active-deal context (the user's profile injected each turn).
@@ -349,6 +349,9 @@ export async function chat(
     // A guaranteed confirmation for a successful schedule, used ONLY as a fallback
     // when the model called schedule_automation but wrote no text of its own.
     let scheduleConfirmation: string | null = null;
+    // Same idea for disconnect: a guaranteed line so the turn is never silent if the model
+    // called disconnect_gmail (or asked to confirm) but wrote no text of its own.
+    let disconnectConfirmation: string | null = null;
 
     for (const call of res.toolCalls) {
       const input = call.input;
@@ -411,10 +414,16 @@ export async function chat(
         });
       } else if (call.name === 'disconnect_gmail' && handle) {
         // Confirm-gated: only revoke when the model passes confirmed=true (set after the user
-        // explicitly says yes). An unconfirmed call is a safe no-op — Maria's text asks first.
+        // explicitly says yes). Either path sets a guaranteed confirmation line so the turn is
+        // never silent if the model wrote no text of its own.
         if (input.confirmed === true) {
           const { wasConnected } = await disconnectGmail(handle);
-          if (!wasConnected) appendParts.push("looks like your gmail isn't connected right now");
+          disconnectConfirmation = wasConnected
+            ? "all set, your gmail's unlinked — reconnect whenever you want"
+            : "looks like your gmail isn't connected right now";
+        } else {
+          // First ask: confirm before disconnecting (the model is told to ask, not act, here).
+          disconnectConfirmation = "you sure you want me to disconnect your gmail?";
         }
       } else if (call.name === 'schedule_automation' && handle) {
         const r = await handleScheduleAutomation(input, handle, chatId);
@@ -436,6 +445,7 @@ export async function chat(
     if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
     if (!textResponse && scheduleConfirmation) textResponse = scheduleConfirmation;
+    if (!textResponse && disconnectConfirmation) textResponse = disconnectConfirmation;
     // Fold in any automations list / schedule-cancel notes as extra bubbles.
     if (appendParts.length) {
       const block = appendParts.join('\n---\n');
