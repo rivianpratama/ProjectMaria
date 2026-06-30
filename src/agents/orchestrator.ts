@@ -59,30 +59,79 @@ async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<v
 
 export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
 
+// What this turn actually is, from the agent's point of view (never the machinery's):
+// a real answer to hand over, a request that needs their Gmail, or a look that came back
+// with nothing usable. The composer persona has machinery-free behavior for each.
+type ComposeMoment = 'answer' | 'auth' | 'miss';
+
+// Ops's own "I came up empty" fallback strings (see ops/client.ts). When a summary IS one of
+// these — or is empty — there is no real answer to hand over, so it's a miss even though the
+// status is 'ok'. Lowercased, trimmed compare. (This is the seam, not a leak scrubber: it gives
+// the composer an honest signal so it never gets told garbage is "a verified answer, relay it".)
+const OPS_NON_ANSWERS = new Set([
+  'no result',
+  'could not read the photo',
+  'failed to analyze the photo',
+  'ran into a problem completing that',
+  'i need access to your gmail to answer that',
+]);
+
+function classifyResult(result: OpsResult): ComposeMoment {
+  if (result.status === 'needs_auth') return 'auth';
+  if (result.status !== 'ok') return 'miss';               // not_found / error / rate_limited
+  const s = (result.summary ?? '').trim();
+  if (s.length < 3) return 'miss';                         // empty / single token
+  if (OPS_NON_ANSWERS.has(s.toLowerCase())) return 'miss'; // Ops's explicit "came up empty"
+  return 'answer';
+  // Note (charter §10.2 / plan RR#1): a long but content-free / reasoning-shaped summary still
+  // reads as 'answer' here; the composer's own fidelity gate ("one concrete fact you'd stake your
+  // name on?") is the backstop for that. We deliberately don't try to detect garbage by keyword.
+}
+
+// Inert private note telling the composer which beat it's on. Must stay BYTE-IDENTICAL to the
+// "which beat you're on" reference in composer/Context.md — Haiku keys off the surface form, and
+// the wording is deliberately harmless if it ever slips into a bubble (plan RR#3).
+const BEAT_FIRST = '(just making sure)';
+const BEAT_SECOND = "(couldn't get that one)";
+
 /**
- * Re-voice Ops' accurate summary in Maria's warm texting voice WITHOUT changing
- * any fact, date, dollar amount, name, or address. Splits into --- bubbles.
+ * Compose Maria's user-facing follow-up. The composer persona (src/agents/composer/Context.md)
+ * carries all the HOW — fidelity, bubble splitting, the seamless voice, the two-strike miss
+ * behavior. This just hands over what came back as Maria's OWN finding, in machinery-free words,
+ * and (for a miss) the inert beat note. Facts come only from `instruction`, placed last.
  */
-async function composeFollowUp(result: OpsResult, chatId: string, handle: string): Promise<string> {
-  // The composer persona (src/agents/composer/Context.md) carries all the HOW —
-  // fidelity rules, bubble splitting, the three branches, voice. The user message
-  // just hands over the result and names which branch it is.
-  const instruction = result.status === 'needs_auth'
-    ? `RESULT TYPE: branch 2 — the request needs their Gmail, which isn't connected.\nRead-only consent link (relay verbatim, on its own line): ${result.authUrl}`
-    : result.status === 'ok'
-      ? `RESULT TYPE: branch 1 — a verified answer. Relay it.\n\n${result.summary}`
-      : `RESULT TYPE: branch 3 — it didn't fully land (${result.status}).\n\n${result.summary}`;
+async function composeFollowUp(result: OpsResult, task: OpsTask, moment: ComposeMoment): Promise<string> {
+  const { chatId, agentHandle: handle } = task;
+  const attempt = task.attempt ?? 1;
+
+  let instruction: string;
+  if (moment === 'auth') {
+    instruction = `this one lives in their own gmail, which isn't hooked up yet. tell them warm and short, like a 10-second favor to themselves. put this link on its own line, exactly as is, nothing else on that line:\n${result.authUrl}`;
+  } else if (moment === 'miss') {
+    // No failure content is handed over — only the inert beat note and their own ask, so the
+    // composer can aim a steering question (first beat) or offer a real adjacent thing (second).
+    const beat = attempt >= 2 ? BEAT_SECOND : BEAT_FIRST;
+    instruction = `${beat}\nwhat they wanted you to look into: "${task.request}"`;
+  } else {
+    instruction = `here's what you came back with for them. tell them in your own voice, lead with it, and keep every number, date, name, ~ and maybe exactly as written:\n\n${result.summary}`;
+  }
+
+  // Continue straight from the exact holding line Maria last sent, so the late reply reads as one
+  // seamless thread, not a fresh delivery. This is a continuity anchor only — never a fact source.
+  if (task.holdingText) {
+    instruction += `\n\nthe last thing you said to them, keep going straight from it, don't restart or re-introduce:\n"${task.holdingText}"`;
+  }
 
   try {
-    // Recent history for VOICE/continuity only — so the late reply reads like the
-    // same Maria. Facts still come ONLY from `instruction` (the verified result),
-    // placed last; the composer persona enforces "history is not a fact source".
+    // Recent history for VOICE/continuity only — so the late reply reads like the same Maria.
+    // Facts still come ONLY from `instruction`, placed last; the persona enforces "the thread is
+    // not a fact source".
     const history = await getConversation(chatId);
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
       { role: 'user', content: instruction },
     ];
-    // Honor the agent's style preferences when re-voicing (override style only, never fidelity).
+    // Honor the agent's style preferences (override style only, never fidelity).
     const prefBlock = await buildPreferenceBlock(handle);
     const system = prefBlock ? `${loadContext('composer')}\n\n${prefBlock}` : loadContext('composer');
     const res = await callLLM({
@@ -92,13 +141,22 @@ async function composeFollowUp(result: OpsResult, chatId: string, handle: string
       messages,
       trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
     });
-    return res.text || result.summary;
+    if (res.text) return res.text;
+    // Empty model output: fall through to the safe degraded-path text below.
+    throw new Error('composer returned no text');
   } catch (err) {
     console.error('[orchestrator] composeFollowUp failed', err);
-    // Fall back to the raw summary (plus link if needed) so the user still hears back.
-    return result.status === 'needs_auth' && result.authUrl
-      ? `i need access to your gmail for that\n---\ntap to connect (read-only):\n${result.authUrl}`
-      : result.summary;
+    // Degraded path (no model in the loop): still reach the user, leak nothing, invent nothing
+    // (charter §9.5). For a miss we send a safe in-character line, NOT the raw summary.
+    if (moment === 'auth' && result.authUrl) {
+      return `that one lives in your gmail\n---\ntap to connect, read-only:\n${result.authUrl}`;
+    }
+    if (moment === 'miss') {
+      return attempt >= 2
+        ? "couldn't track that one down\n---\nwant me to try it another way?"
+        : "which one did you want me to look at?";
+    }
+    return result.summary;
   }
 }
 
@@ -120,9 +178,26 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       });
     }
 
-    // Stash the raw research so Convo can answer same-topic follow-ups without re-delegating
-    // (buildContextBlock injects it while fresh). Fire-and-forget; never blocks the reply.
-    if (result.status === 'ok') {
+    const moment = classifyResult(result);
+    const attempt = task.attempt ?? 1;
+
+    // Two-strike state. A first look that came up thin stashes a marker so the agent's NEXT
+    // message is treated as the answer to Maria's steering question (Convo re-delegates with
+    // attempt+1). A refinement run (attempt>=2) clears the marker either way — two looks, then
+    // we reset. Fire-and-forget; never blocks the reply. (TTL-bounded on the read side.)
+    if (moment === 'miss' && attempt < 2) {
+      void setPreference(task.agentHandle, 'pending_clarification', {
+        request: task.request, kind: task.kind, metaPrompt: task.metaPrompt, attempt, at: Date.now(),
+      }).catch(err => console.error('[orchestrator] failed to persist pending_clarification', err));
+    } else if (attempt >= 2) {
+      void setPreference(task.agentHandle, 'pending_clarification', null)
+        .catch(err => console.error('[orchestrator] failed to clear pending_clarification', err));
+    }
+
+    // Stash the research so Convo can answer same-topic follow-ups without re-delegating
+    // (buildContextBlock injects it while fresh). ONLY on a real answer — never stash a miss,
+    // or Convo would "reuse" garbage next turn. Fire-and-forget; never blocks the reply.
+    if (moment === 'answer') {
       // Scrub internal tool names from the summary before stashing: recent_research is
       // injected back into Convo's user-facing prompt, so this keeps the brand out of the
       // model's own context (the facts/numbers it needs for follow-ups are untouched).
@@ -135,7 +210,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
     }
 
-    const text = await composeFollowUp(result, task.chatId, task.agentHandle);
+    const text = await composeFollowUp(result, task, moment);
     // Anchor the out-of-band answer to the user's original question so the late reply is clearly threaded.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {

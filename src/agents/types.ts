@@ -22,6 +22,13 @@ export interface OpsTask {
   dealHint?: string;
   imageUrls?: string[];
   replyToMessageId?: string; // inbound message that triggered this task; the follow-up threads back to it
+  // Which attempt this is for the same underlying ask. 1 = first look; 2+ = a re-run after the
+  // agent answered a steering question. Drives the composer's two-strike miss behavior (first
+  // miss = invisible re-aim; second miss = soft "couldn't find it" + an adjacent offer).
+  attempt?: number;
+  // The exact holding line Convo just sent the agent ("pulling that up, one sec"). The composer
+  // continues straight from it so the follow-up reads as one seamless thread, not a fresh reply.
+  holdingText?: string;
   createdAt: number;
 }
 
@@ -34,4 +41,18 @@ export interface OpsResult {
   summary: string;          // accurate plain text; Convo re-voices this
   data?: Record<string, unknown>;
   authUrl?: string;         // set when status === 'needs_auth'
+}
+
+/**
+ * Persisted between turns (on the agent's prefs) when a look came back thin and Maria asked a
+ * steering question instead of admitting it. The agent's next message is treated as the answer
+ * to that question, so Convo re-delegates a refined task with attempt+1. TTL-bounded; cleared
+ * once the follow-up lands or the second look resolves it.
+ */
+export interface PendingClarification {
+  request: string;          // the original underlying ask that came back thin
+  kind: TaskKind;
+  metaPrompt?: string;
+  attempt: number;          // the attempt number that just missed (1 = the first look)
+  at: number;               // when this was stored (ms epoch), for the TTL
 }

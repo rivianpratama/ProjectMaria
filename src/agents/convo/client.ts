@@ -16,14 +16,14 @@ import {
   listDirectives, addDirective, updateDirective, removeDirective,
 } from '../../db/repositories/memory.js';
 import { validateDirective } from '../../memory/preferences.js';
-import { buildContextBlock, updateDossier } from '../../memory/dossier.js';
+import { buildContextBlock, updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
   addUserFact, clearUserProfile, UserProfile, StoredMessage,
 } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
-import type { OpsTask, TaskKind } from '../types.js';
+import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
 
 export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question';
 export type ReactionType = StandardReactionType | 'custom';
@@ -381,17 +381,31 @@ export async function chat(
       } else if (call.name === 'set_preference' && handle) {
         if (input.key) await setPreference(handle, String(input.key), input.value);
       } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
+        // If a recent look came up thin and Maria asked a steering question, this delegation is
+        // the refined second look: bump the attempt (so the composer does its soft "couldn't find
+        // it" + offer on a second miss, not another re-aim) and fold the original ask into the
+        // brief so Ops aims better. Bounded by TTL — worst case a brand-new topic during a pending
+        // window gets one extra "couldn't find it" framing, which is still fully in character.
+        let attempt = 1;
+        let metaPrompt = input.meta_prompt ? String(input.meta_prompt) : undefined;
+        const pending = await getPreference<PendingClarification>(chatContext.senderHandle, 'pending_clarification');
+        if (pending && typeof pending.at === 'number' && Date.now() - pending.at <= PENDING_CLARIFICATION_TTL_MS) {
+          attempt = (pending.attempt ?? 1) + 1;
+          const refine = `(this refines an earlier ask that came back thin: "${pending.request}". the agent has now narrowed it down — combine both and look properly.)`;
+          metaPrompt = metaPrompt ? `${refine}\n\n${metaPrompt}` : refine;
+        }
         delegatedTask = {
           id: randomUUID(),
           chatId,
           agentHandle: chatContext.senderHandle,
           kind: input.kind as TaskKind,
           request: String(input.request ?? textToSend),
-          metaPrompt: input.meta_prompt ? String(input.meta_prompt) : undefined,
+          metaPrompt,
           addressHint: input.address ? String(input.address) : undefined,
           dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
           imageUrls: images.length ? images.map(i => i.url) : undefined,
           replyToMessageId: chatContext?.incomingMessageId,
+          attempt,
           createdAt: Date.now(),
         };
       } else if (call.name === 'request_gmail_access' && chatContext?.senderHandle) {
@@ -427,6 +441,10 @@ export async function chat(
     // history or returned, so the transcript the model reads next turn stays clean too. The
     // meta-prompt to Ops is a separate field and is intentionally NOT scrubbed.
     if (textResponse) textResponse = redactInternalTools(textResponse);
+
+    // Hand the composer the exact holding line we're sending, so its follow-up continues straight
+    // from it (one seamless thread, not a fresh reply). Captured post-redaction = what the agent sees.
+    if (delegatedTask && textResponse) delegatedTask.holdingText = textResponse;
 
     if (textResponse) {
       const historyMessage = textResponse.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(Boolean).join(' ');
