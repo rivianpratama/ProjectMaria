@@ -18,6 +18,7 @@ import {
 } from '../../db/repositories/memory.js';
 import { validateDirective } from '../../memory/preferences.js';
 import { buildContextBlock, updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
+import { getActiveOps, isDuplicateDelegation, type ActiveOps } from '../../state/opsCoordination.js';
 import {
   getConversation, addMessage, clearConversation, getUserProfile, setUserName,
   addUserFact, clearUserProfile, UserProfile, StoredMessage,
@@ -196,7 +197,13 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
   return null;
 }
 
-function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
+function renderActiveOps(activeOps: ActiveOps[]): string {
+  if (!activeOps.length) return '';
+  const items = activeOps.map(o => `"${o.request}"`).join(', ');
+  return `\n\n## You're already pulling something for them right now\nYou're mid-research on: ${items}. They haven't heard back yet — it's coming.\nIf their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Just reassure them briefly you're still on it. Only delegate if they've clearly asked for something genuinely different.`;
+}
+
+function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string, activeOps: ActiveOps[] = []): string {
   let prompt = loadContext('convo');
 
   // Who they are + how to address them (name / "boss" / a saved preference) now lives in the shared
@@ -216,6 +223,11 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
 
   // Durable memory + recent/active-deal context (the user's profile injected each turn).
   if (contextBlock) prompt += `\n\n${contextBlock}`;
+
+  // Synchronous, in-memory "research is running right now" awareness (NOT from durable prefs —
+  // that path loses the read-after-write race against a fast follow-up). Stops the redundant
+  // re-delegation + repeated holding line when the user acks mid-research.
+  prompt += renderActiveOps(activeOps);
 
   if (chatContext?.isGroupChat) {
     const participants = chatContext.participantNames.join(', ');
@@ -326,10 +338,13 @@ export async function chat(
     { role: 'user', content: content.length ? content : (textToSend || '...') },
   ];
 
+  // Synchronous read of what Ops is working on for this chat RIGHT NOW (in-memory, race-free).
+  const activeOps = getActiveOps(chatId);
+
   try {
     const res = await callLLM({
       role: 'convo',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps),
       tools,
       messages,
       trace: { chatId, handle, label: 'convo' },
@@ -343,6 +358,10 @@ export async function chat(
     let removeMember: string | null = null;
     let delegatedTask: OpsTask | null = null;
     let gmailConsentUrl: string | null = null;
+    // True when the model called delegate_to_ops but it was a deterministic duplicate of work
+    // already running / just answered, so we skipped building the task. Used as a last-resort
+    // fallback so the turn is never silent if the model also wrote no text.
+    let suppressedDuplicate = false;
     // Extra bubbles appended after the model's text: an automations list, or a
     // correction note when a schedule/cancel couldn't be carried out.
     const appendParts: string[] = [];
@@ -389,17 +408,37 @@ export async function chat(
         let attempt = 1;
         let metaPrompt = input.meta_prompt ? String(input.meta_prompt) : undefined;
         const pending = await getPreference<PendingClarification>(chatContext.senderHandle, 'pending_clarification');
-        if (pending && typeof pending.at === 'number' && Date.now() - pending.at <= PENDING_CLARIFICATION_TTL_MS) {
-          attempt = (pending.attempt ?? 1) + 1;
-          const refine = `(this refines an earlier ask that came back thin: "${pending.request}". the user has now narrowed it down — combine both and look properly.)`;
+        const isRefinement = !!(pending && typeof pending.at === 'number' && Date.now() - pending.at <= PENDING_CLARIFICATION_TTL_MS);
+        if (isRefinement) {
+          attempt = (pending!.attempt ?? 1) + 1;
+          const refine = `(this refines an earlier ask that came back thin: "${pending!.request}". the user has now narrowed it down — combine both and look properly.)`;
           metaPrompt = metaPrompt ? `${refine}\n\n${metaPrompt}` : refine;
         }
+
+        // Deterministic dedup backstop (the user's "don't redo the same thing 3x"). The injected
+        // active-ops context is the primary fix (Convo shouldn't re-delegate at all); this guarantees
+        // we never actually run Ops twice for the same ask even if the model ignores it. NEVER applied
+        // to a two-strike refinement (that re-delegation is deliberate).
+        const opsKind = String(input.kind);
+        const opsRequest = String(input.request ?? textToSend);
+        if (!isRefinement) {
+          const dup = isDuplicateDelegation(chatId, opsKind, opsRequest);
+          // 'in_flight' = literally running now → never duplicate. 'recent' = just answered → reuse the
+          // cached result (only when recent_research actually exists to reuse).
+          const reuseCached = dup === 'recent' && !!(await getPreference(chatContext.senderHandle, 'recent_research'));
+          if (dup === 'in_flight' || reuseCached) {
+            suppressedDuplicate = true;
+            console.log(`[convo] suppressing duplicate delegation (${opsKind}) — ${dup === 'in_flight' ? 'already in flight' : 'just answered'}`);
+          }
+        }
+        if (suppressedDuplicate) continue;
+
         delegatedTask = {
           id: randomUUID(),
           chatId,
           agentHandle: chatContext.senderHandle,
           kind: input.kind as TaskKind,
-          request: String(input.request ?? textToSend),
+          request: opsRequest,
           metaPrompt,
           addressHint: input.address ? String(input.address) : undefined,
           dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
@@ -443,6 +482,9 @@ export async function chat(
     // Never leave the user hanging when we delegated, scheduled, or generated a consent link.
     let textResponse = textParts.length ? textParts.join('\n') : null;
     if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
+    // We suppressed a duplicate delegation; if the model wrote nothing else, reassure rather than
+    // go silent (and never emit a fresh holding line — nothing new is actually being pulled).
+    if (!textResponse && suppressedDuplicate) textResponse = "still on that, hang tight";
     if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
     if (!textResponse && scheduleConfirmation) textResponse = scheduleConfirmation;
     if (!textResponse && disconnectConfirmation) textResponse = disconnectConfirmation;
@@ -462,7 +504,10 @@ export async function chat(
 
     if (textResponse) {
       const historyMessage = textResponse.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(Boolean).join(' ');
-      await addMessage(chatId, 'assistant', historyMessage);
+      const holdingAt = await addMessage(chatId, 'assistant', historyMessage);
+      // Stamp the holding line's canonical timestamp on the task (single-clock). The composer uses
+      // it to find messages the user sends WHILE Ops runs, so the late reply can nod to them.
+      if (delegatedTask) delegatedTask.holdingAt = holdingAt;
     } else if (effect) {
       await addMessage(chatId, 'assistant', `[sent ${effect.name} effect]`);
     } else if (reaction) {

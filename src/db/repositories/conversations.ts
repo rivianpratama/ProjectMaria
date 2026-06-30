@@ -17,7 +17,7 @@ export async function getConversation(chatId: string): Promise<StoredMessage[]> 
       const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
       const { data, error } = await supabase
         .from('messages')
-        .select('role, content, handle')
+        .select('role, content, handle, created_at')
         .eq('chat_id', chatId)
         .gt('created_at', cutoff)
         .order('created_at', { ascending: false })
@@ -25,7 +25,14 @@ export async function getConversation(chatId: string): Promise<StoredMessage[]> 
       if (error) throw error;
       return (data ?? [])
         .reverse()
-        .map(r => ({ role: r.role, content: r.content, ...(r.handle ? { handle: r.handle } : {}) }));
+        .map(r => ({
+          role: r.role,
+          content: r.content,
+          ...(r.handle ? { handle: r.handle } : {}),
+          // DB-clock timestamp (Postgres now()). Lets callers find messages sent WHILE a
+          // background task ran. Compare ONLY against other DB-clock values, never Date.now().
+          ...(r.created_at ? { at: Date.parse(r.created_at) } : {}),
+        }));
     } catch (error) {
       logDbError('getConversation', error);
     }
@@ -33,12 +40,18 @@ export async function getConversation(chatId: string): Promise<StoredMessage[]> 
   return memGet(chatId);
 }
 
+/**
+ * Append a message and return the canonical stored timestamp (epoch ms): the DB's own
+ * created_at on Supabase, or Date.now() in memory. Callers that need to know "what did the
+ * user say AFTER this point" stamp it from this return value, so the later comparison stays
+ * on a single clock (never app-clock vs DB-clock). Existing callers can ignore the return.
+ */
 export async function addMessage(
   chatId: string,
   role: 'user' | 'assistant',
   content: string,
   handle?: string,
-): Promise<void> {
+): Promise<number> {
   const supabase = getSupabase();
   if (supabase) {
     try {
@@ -48,16 +61,18 @@ export async function addMessage(
         .from('chats')
         .upsert({ chat_id: chatId, last_active: now, expires_at: expires }, { onConflict: 'chat_id' });
       if (chatErr) throw chatErr;
-      const { error: msgErr } = await supabase
+      const { data, error: msgErr } = await supabase
         .from('messages')
-        .insert({ chat_id: chatId, role, content, handle: handle ?? null });
+        .insert({ chat_id: chatId, role, content, handle: handle ?? null })
+        .select('created_at')
+        .single();
       if (msgErr) throw msgErr;
-      return;
+      return data?.created_at ? Date.parse(data.created_at) : Date.now();
     } catch (error) {
       logDbError('addMessage', error);
     }
   }
-  memAdd(chatId, role, content, handle);
+  return memAdd(chatId, role, content, handle);
 }
 
 export async function clearConversation(chatId: string): Promise<void> {
@@ -84,13 +99,16 @@ export async function clearAllConversations(): Promise<void> {
 function memGet(chatId: string): StoredMessage[] {
   const cutoff = Date.now() - RETENTION_MS;
   const all = (mem.messages.get(chatId) ?? []).filter(m => m.at > cutoff);
-  return all.slice(-MAX_MESSAGES).map(m => m.content);
+  // Surface the in-memory store's own `at` (app-clock) so callers get a single-clock timestamp.
+  return all.slice(-MAX_MESSAGES).map(m => ({ ...m.content, at: m.at }));
 }
 
-function memAdd(chatId: string, role: 'user' | 'assistant', content: string, handle?: string): void {
+function memAdd(chatId: string, role: 'user' | 'assistant', content: string, handle?: string): number {
   const list = mem.messages.get(chatId) ?? [];
   const msg: StoredMessage = { role, content };
   if (handle) msg.handle = handle;
-  list.push({ content: msg, at: Date.now() });
+  const at = Date.now();
+  list.push({ content: msg, at });
   mem.messages.set(chatId, list.slice(-MAX_MESSAGES));
+  return at;
 }

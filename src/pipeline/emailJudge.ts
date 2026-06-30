@@ -13,6 +13,7 @@ import { renderUserContextBlock } from '../memory/userContext.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { getMemory, setPreferences } from '../db/repositories/memory.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
+import { getConversation } from '../state/conversation.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
@@ -22,7 +23,7 @@ const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60
 const SURFACED_RING = 100; // remember the last N surfaced/judged ids to dedupe duplicate pushes
 const PENDING_CONTEXTS = 5; // recent flagged emails kept for Convo to field the follow-up
 
-type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean }) => Promise<void>;
+type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean; priority?: 'critical' }) => Promise<void>;
 
 // Serialize runs per handle WITHIN this process so a Gmail push and the backstop poll (or two
 // pushes) can't both read the same watermark/dedupe-ring and double-surface the same email or
@@ -96,6 +97,10 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   // per batch from the memory already loaded above + one profile read, then passed to every email.
   const profile = await getUserProfile(handle);
   const userCtx = renderUserContextBlock(memory, profile);
+  // Recent chat, fetched once per batch — passed to the Judge as READ-ONLY context so an
+  // important flag surfaced mid-conversation reads as part of the live thread, not a cold barge.
+  // It never feeds the verdict (see judge/client.ts renderChatContext).
+  const recentHistory = await getConversation(targetChat).catch(() => []);
 
   // Prefer the incremental history sync (push path); fall back to a watermark scan if the stored
   // historyId is too old (Gmail 404s) or we never had one. On the history path the messages are
@@ -149,7 +154,7 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       continue;
     }
 
-    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz });
+    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz, recentHistory });
     if (!verdict.important || !message) {
       // Nothing to deliver — safe to mark done so we don't re-judge it.
       seen.add(email.id);
@@ -169,7 +174,10 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
           timezone: tz, respectQuietHours: true, dedupeKey: `judge:${email.id}`,
         });
       } else {
-        await sendFollowUp(targetChat, message, { record: true });
+        // A suspected-fraud / critical flag must not wait behind a chatty live reply in the send
+        // queue — mark it critical so it bypasses pacing and jumps the queue.
+        const priority = (verdict.suspectedFraud || verdict.severity === 'critical') ? 'critical' as const : undefined;
+        await sendFollowUp(targetChat, message, { record: true, priority });
       }
       // Delivered (or queued for morning): hand the facts to Convo and mark done.
       newContexts.push(toContext(email, verdict));

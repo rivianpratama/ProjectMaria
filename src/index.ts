@@ -13,6 +13,9 @@ import { judgeNewEmailsForHandle, startEmailBackstop } from './pipeline/emailJud
 import { startWatchForHandle, startWatchRenewal } from './pipeline/gmailWatch.js';
 import { createGmailPushRouter } from './webhook/gmailPush.js';
 import { ensureChatId } from './db/repositories/memory.js';
+import { markOpsStart } from './state/opsCoordination.js';
+import { withChatLock } from './state/sendQueue.js';
+import { isTypingFresh as isTypingFreshAt, shouldFlush } from './state/batchTiming.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
@@ -135,19 +138,27 @@ interface PendingChat {
   chatId: string;
   messages: PendingMessage[];
   timer: NodeJS.Timeout | null;
-  isTyping: boolean;
+  firstQueuedAt: number | null;   // when the oldest unprocessed message arrived — the CAP anchor
+  lastActivityAt: number;         // last message OR typing event — the SETTLE anchor
   isProcessing: boolean;
   agentClient: AgentClient;
 }
 
 const pendingChats = new Map<string, PendingChat>();
-const userTypingState = new Map<string, boolean>();
-const userTypingVersion = new Map<string, number>();
+// SINGLE source of truth for "is the user typing", with the time it was last set so a stale
+// 'started' (no matching 'stopped' — common on iMessage) self-expires. Lives outside PendingChat
+// so it also survives between batches (waitForUserQuiet reads it during sends).
+const typingState = new Map<string, { isTyping: boolean; at: number }>();
 
 // Reply pacing / latency. All env-overridable. Before every bubble we hold a LIVE typing
 // indicator for a simulated-typing beat (based on character count), refreshed so it never
 // lapses into dead air, and capped so a very long bubble never waits past ~10s.
-const REPLY_DEBOUNCE_MS = Number(process.env.REPLY_DEBOUNCE_MS || 0);          // burst-batch window before processing (0 = instant)
+// Adaptive burst batching. We wait a short SETTLE window after the last sign of activity (a
+// message OR a typing event) before processing, so a quick multi-bubble burst is answered once.
+// The MAX_WAIT cap is the hard ceiling: a burst is always flushed within it even if typing.stopped
+// never arrives — so the reply can never hang on a flaky typing indicator (the old failure mode).
+const BATCH_SETTLE_MS = Number(process.env.BATCH_SETTLE_MS || 1500);          // quiet needed after last activity before we process (the "1.5s check")
+const BATCH_MAX_WAIT_MS = Number(process.env.BATCH_MAX_WAIT_MS || 5000);      // hard cap from the first queued message; flush regardless of typing
 const PAUSE_WHILE_TYPING = process.env.PAUSE_WHILE_TYPING === 'true';          // pause our send while the user is mid-typing (default OFF)
 const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send (only when PAUSE_WHILE_TYPING)
 const TYPING_CPM = Number(process.env.TYPING_CPM || 190);                      // chars/min for 2nd+ bubbles; 190 ≈ 38 WPM, the avg two-thumb phone typing speed (Aalto 37k-user study)
@@ -156,84 +167,50 @@ const TYPING_REFRESH_MS = Number(process.env.TYPING_REFRESH_MS || 2000);       /
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-function setUserTyping(chatId: string, isTyping: boolean) {
-  userTypingState.set(chatId, isTyping);
-  userTypingVersion.set(chatId, (userTypingVersion.get(chatId) || 0) + 1);
+function setTyping(chatId: string, isTyping: boolean) {
+  typingState.set(chatId, { isTyping, at: Date.now() });
 }
 
-function clearTypingAfterMessage(chatId: string) {
-  const versionAtMessage = userTypingVersion.get(chatId) || 0;
-
-  setTimeout(() => {
-    if ((userTypingVersion.get(chatId) || 0) !== versionAtMessage || !userTypingState.get(chatId)) {
-      return;
-    }
-
-    setUserTyping(chatId, false);
-    const pending = pendingChats.get(chatId);
-    if (pending) {
-      pending.isTyping = false;
-      startDebounceTimer(chatId);
-    }
-  }, 250);
+// Thin wrapper over the pure batchTiming helper (typing only counts as fresh for one settle
+// window after the last event, so a stale 'started' with no 'stopped' self-expires).
+function isTypingFresh(chatId: string): boolean {
+  return isTypingFreshAt(typingState.get(chatId), Date.now(), BATCH_SETTLE_MS);
 }
 
 async function waitForUserQuiet(chatId: string) {
   if (!PAUSE_WHILE_TYPING) return;              // disabled by default: never hold our send for the user's typing
-  if (!userTypingState.get(chatId)) return;
+  if (!isTypingFresh(chatId)) return;
 
   console.log(`[main] Pausing agent send because user is currently typing...`);
   await stopTyping(chatId);
-
-  while (true) {
-    while (userTypingState.get(chatId)) {
-      await sleep(500);
-    }
-
-    const quietVersion = userTypingVersion.get(chatId) || 0;
+  // Wait out the typing, then require an extra quiet window; loop if they start again. Bounded by
+  // typing-staleness (isTypingFresh self-expires), so this can never spin forever.
+  do {
+    while (isTypingFresh(chatId)) await sleep(250);
     await sleep(USER_QUIET_WAIT_MS);
-
-    if (!userTypingState.get(chatId) && (userTypingVersion.get(chatId) || 0) === quietVersion) {
-      return;
-    }
-
-    console.log(`[main] User typed again during quiet window. Restarting ${USER_QUIET_WAIT_MS}ms wait...`);
-  }
+  } while (isTypingFresh(chatId));
 }
 
 async function processPendingChat(chatId: string) {
   const pending = pendingChats.get(chatId);
-  if (!pending) return;
-
-  if (pending.isProcessing) {
-    return;
-  }
-
-  if (pending.isTyping || userTypingState.get(chatId)) {
-    startDebounceTimer(chatId);
-    return;
-  }
-
-  if (pending.messages.length === 0) {
-    pendingChats.delete(chatId);
-    return;
-  }
+  if (!pending || pending.isProcessing) return;
+  if (pending.messages.length === 0) { pendingChats.delete(chatId); return; }
 
   pending.isProcessing = true;
-
   try {
-    await waitForUserQuiet(chatId);
-
     const messagesToProcess = pending.messages.splice(0);
-    if (messagesToProcess.length === 0) {
-      return;
-    }
+    pending.firstQueuedAt = null;   // burst drained; the next message starts a fresh cap window
+    if (messagesToProcess.length === 0) return;
 
-    // Combine all currently queued messages into one agent prompt.
+    // Combine all queued messages into one agent prompt.
     const combinedText = messagesToProcess.map(m => m.text).filter(Boolean).join('\n\n');
     const combinedImages = messagesToProcess.flatMap(m => m.images);
     const combinedAudio = messagesToProcess.flatMap(m => m.audio);
     const lastMsg = messagesToProcess[messagesToProcess.length - 1];
+    // Only ONE reply-target / effect can survive a combined burst — take the EARLIEST non-null so a
+    // thread-reply or iMessage effect the user attached to the FIRST burst message isn't silently lost.
+    const incomingReplyTo = messagesToProcess.find(m => m.incomingReplyTo)?.incomingReplyTo;
+    const incomingEffect = messagesToProcess.find(m => m.incomingEffect)?.incomingEffect;
 
     console.log(`[main] Processing ${messagesToProcess.length} queued message${messagesToProcess.length === 1 ? '' : 's'} as one prompt`);
     await processMessage(
@@ -244,42 +221,51 @@ async function processPendingChat(chatId: string) {
       lastMsg.messageId,
       combinedImages,
       combinedAudio,
-      lastMsg.incomingEffect,
-      lastMsg.incomingReplyTo,
+      incomingEffect,
+      incomingReplyTo,
       lastMsg.service
     );
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
   } finally {
     pending.isProcessing = false;
-    if (pending.messages.length > 0) {
-      startDebounceTimer(chatId);
-    } else {
-      pendingChats.delete(chatId);
-    }
+    // Messages that arrived while we were processing become the next batch.
+    if (pending.messages.length > 0) scheduleTick(chatId, BATCH_SETTLE_MS);
+    else pendingChats.delete(chatId);
   }
 }
 
-function startDebounceTimer(chatId: string) {
+// ONE self-rescheduling timer per chat. Typing NEVER cancels it — the cap branch is the
+// guaranteed flush, so a missing typing.stopped can't hang the reply.
+function scheduleTick(chatId: string, delayMs: number) {
   const pending = pendingChats.get(chatId);
   if (!pending) return;
+  if (pending.timer) clearTimeout(pending.timer);
+  pending.timer = setTimeout(() => onTick(chatId), Math.max(50, delayMs));
+}
 
-  if (pending.timer) {
-    clearTimeout(pending.timer);
-  }
+function onTick(chatId: string) {
+  const pending = pendingChats.get(chatId);
+  if (!pending) return;                                  // chat deleted → stop (no timer leak)
+  pending.timer = null;
+  if (pending.isProcessing) { scheduleTick(chatId, BATCH_SETTLE_MS); return; }
+  if (pending.messages.length === 0) { pendingChats.delete(chatId); return; }
 
-  pending.timer = setTimeout(() => {
-    pending.timer = null;
-    if (!pending.isTyping && !pending.isProcessing) {
-      processPendingChat(chatId);
-    }
-  }, REPLY_DEBOUNCE_MS);
+  const now = Date.now();
+  if (shouldFlush(pending, typingState.get(chatId), now, BATCH_SETTLE_MS, BATCH_MAX_WAIT_MS)) { void processPendingChat(chatId); return; }
+
+  // Not ready: re-arm, always bounded by the remaining cap so we never overshoot the hard ceiling.
+  const remCap = pending.firstQueuedAt != null ? BATCH_MAX_WAIT_MS - (now - pending.firstQueuedAt) : BATCH_SETTLE_MS;
+  const remSettle = BATCH_SETTLE_MS - (now - pending.lastActivityAt);
+  const delay = isTypingFresh(chatId) ? Math.min(remCap, 300) : Math.min(remCap, Math.max(remSettle, 50));
+  scheduleTick(chatId, delay);
 }
 
 interface SendBubbleOpts {
   effectForLast?: MessageEffect;  // an iMessage effect attaches only to the final text bubble
   replyToFirst?: ReplyTo;         // thread-reply attaches only to the first bubble
   record?: boolean;               // append the joined text to history (default true)
+  paced?: boolean;                // simulate typing between bubbles (default true). false = send now (critical alerts)
 }
 
 // Simulated typing time for a bubble, from its character count at a configurable
@@ -318,12 +304,15 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
   // model slip, not the composer-failure path that falls back to Ops' raw summary — can ever
   // leak them to the user. Inter-agent text (meta-prompts to Ops) never passes through here.
   const bubbles = rawBubbles.map(redactInternalTools);
+  const paced = opts.paced !== false;
   for (let i = 0; i < bubbles.length; i++) {
-    await waitForUserQuiet(chatId);
-    // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
-    // (the first included), refreshed so it never lapses into dead air, then send.
-    await holdTyping(chatId, typingDelayMs(bubbles[i]));
-    await waitForUserQuiet(chatId);
+    if (paced) {
+      await waitForUserQuiet(chatId);
+      // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
+      // (the first included), refreshed so it never lapses into dead air, then send.
+      await holdTyping(chatId, typingDelayMs(bubbles[i]));
+      await waitForUserQuiet(chatId);
+    }
     const isLast = i === bubbles.length - 1;
     const sent = await sendMessage(
       chatId,
@@ -339,13 +328,18 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
 }
 
 /**
- * Send an out-of-band message (Ops follow-up, proactive alert, post-OAuth reply)
- * using the same fast pacing as a normal reply. Splits on "---"/newlines into
- * separate bubbles. Records to history by default.
+ * Send an out-of-band message (Ops follow-up, proactive alert, post-OAuth reply). Splits on
+ * "---"/newlines into bubbles. Serialized per chat via withChatLock so it never interleaves with
+ * a live reply. A `priority: 'critical'` alert (suspected fraud) BYPASSES the queue and the typing
+ * pacing so it can't be stuck for tens of seconds behind a long chatty reply.
  */
-async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo } = {}): Promise<void> {
+async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
   const bubbles = splitIntoBubbles(text);
-  await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo });
+  if (opts.priority === 'critical') {
+    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, paced: false });
+    return;
+  }
+  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo }));
 }
 
 /** Re-run a request after Gmail connects (the OAuth callback fires this). */
@@ -356,8 +350,13 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
       isGroupChat: false, participantNames: [], chatName: null,
       senderHandle: task.agentHandle, senderProfile: profile,
     });
-    if (result.delegatedTask) void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
-    else if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
+    if (result.delegatedTask) {
+      // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1).
+      markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request });
+      void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
+    } else if (result.text) {
+      await sendFollowUp(task.chatId, result.text, { record: false });
+    }
   } catch (err) {
     console.error('[main] runDeferredTask failed', err);
   }
@@ -444,6 +443,11 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);
 
+  // Serialize this whole reply (reaction → text → image → consent) as ONE per-chat critical
+  // section, so a background follow-up (Ops/Judge/Autonome) can never wedge between its bubbles.
+  // Awaited here inside the isProcessing window (INV-2), so the assistant turn is written to
+  // history before the next turn's LLM call can read it — no read-before-write re-delegation.
+  await withChatLock(chatId, async () => {
   // Send reaction if agent wants to
   if (reaction) {
     await sendReaction(messageId, reaction);
@@ -545,10 +549,14 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     await sendBubbles(chatId, [gmailConsentUrl], { record: false });
     console.log(`[main] Sent Gmail consent link to ${from}`);
   }
+  }); // end withChatLock — the whole reply has gone out as one ordered, uninterleaved unit
 
   // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp.
   if (delegatedTask) {
     console.log(`[main] Delegating ${delegatedTask.kind} task to Ops`);
+    // Mark in-flight SYNCHRONOUSLY before firing (INV-1), so a follow-up message in the very next
+    // turn sees it and Convo neither re-delegates nor repeats the holding line.
+    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request });
     void runOpsAndFollowUp(delegatedTask, sendFollowUp);
   }
 
@@ -563,7 +571,8 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
           chatId,
           messages: [],
           timer: null,
-          isTyping: userTypingState.get(chatId) || false,
+          firstQueuedAt: null,
+          lastActivityAt: 0,
           isProcessing: false,
           agentClient
         });
@@ -574,29 +583,28 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
         from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service
       });
 
-      clearTypingAfterMessage(chatId);
-      startDebounceTimer(chatId);
+      const now = Date.now();
+      pending.lastActivityAt = now;
+      if (pending.firstQueuedAt == null) pending.firstQueuedAt = now;   // start the cap window
+      // They just sent — they're not mid-typing THIS message anymore (a stale 'started' is cleared).
+      setTyping(chatId, false);
+      scheduleTick(chatId, BATCH_SETTLE_MS);
     },
-    // onTypingStarted
+    // onTypingStarted — record it as activity and extend the settle, but NEVER cancel the timer
+    // (the cap branch must keep running so a missing 'stopped' can't hang the reply).
     async (chatId) => {
-      setUserTyping(chatId, true);
+      setTyping(chatId, true);
       const pending = pendingChats.get(chatId);
       if (pending) {
-        pending.isTyping = true;
-        if (pending.timer) {
-          clearTimeout(pending.timer);
-          pending.timer = null;
-        }
+        pending.lastActivityAt = Date.now();
+        if (!pending.timer && pending.messages.length > 0 && !pending.isProcessing) scheduleTick(chatId, BATCH_SETTLE_MS);
       }
     },
-    // onTypingStopped
+    // onTypingStopped — let the running tick flush after the settle window.
     async (chatId) => {
-      setUserTyping(chatId, false);
+      setTyping(chatId, false);
       const pending = pendingChats.get(chatId);
-      if (pending) {
-        pending.isTyping = false;
-        startDebounceTimer(chatId);
-      }
+      if (pending && !pending.timer && pending.messages.length > 0 && !pending.isProcessing) scheduleTick(chatId, BATCH_SETTLE_MS);
     }
   );
 };

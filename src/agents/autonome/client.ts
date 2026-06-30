@@ -23,6 +23,10 @@ import type { OpsTask, OpsResult, TaskKind } from '../types.js';
 
 // Recent window prepended for register/continuity only (never a fact source).
 const HISTORY_WINDOW = 10;
+// If their last message landed within this window, treat the chat as a LIVE exchange and weave
+// the reach-out into it rather than opening cold. Wide enough that app-vs-DB clock skew on the
+// message timestamp is irrelevant; a missing timestamp degrades to "not live" (never barge).
+const LIVE_EXCHANGE_MS = 90_000;
 
 function buildOpsTask(a: Automation): OpsTask {
   return {
@@ -117,7 +121,14 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
   }
 
   const history = await getConversation(a.chatId);
-  const brief = buildBrief(a, result);
+  // Are they actively chatting with Maria right now? If so, fold the reach-out into the live
+  // thread instead of opening cold. Single soft check; missing timestamp ⇒ not live.
+  const lastAt = history.length ? history[history.length - 1].at : undefined;
+  const liveExchange = lastAt != null && Date.now() - lastAt < LIVE_EXCHANGE_MS;
+  let brief = buildBrief(a, result);
+  if (liveExchange) {
+    brief += `\n\nNOTE: they're mid-conversation with you right now (see the recent turns above). weave this in as the same thread — continue naturally, don't open cold or barge over what's being discussed. if it doesn't fit the live moment, keep it to one light line.`;
+  }
   // Honor everything we durably know about the user in the proactive voice — who they are / how to
   // address them, plus their style preferences (override style only).
   const userCtx = await buildUserContextBlock(a.agentHandle);

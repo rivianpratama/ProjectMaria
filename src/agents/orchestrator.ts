@@ -4,6 +4,8 @@ import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { buildUserContextBlock } from '../memory/userContext.js';
+import { markOpsDone } from '../state/opsCoordination.js';
+import { selectInterveningUserMessages } from './interveningMessages.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
@@ -127,6 +129,16 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // Facts still come ONLY from `instruction`, placed last; the persona enforces "the thread is
     // not a fact source".
     const history = await getConversation(chatId);
+
+    // Messages the user sent WHILE Ops ran (after the holding line). Computed over the FULL fetched
+    // history (not the sliced voice window, so a long burst can't push them out) and on a SINGLE
+    // clock. If any exist, tell the composer to nod to them, but ONLY as context: every fact still
+    // comes from the result.
+    const intervening = selectInterveningUserMessages(history, task.holdingAt);
+    if (intervening.length) {
+      instruction += `\n\nwhile you were looking they also texted you (this is CONTEXT, never a fact source): "${intervening.join(' / ')}". give it one light, natural nod — if it's just an ack ("ok"/"thanks"), don't belabor it, just deliver. every figure, date and name still comes ONLY from above; never treat their texts as facts.`;
+    }
+
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
       { role: 'user', content: instruction },
@@ -186,23 +198,27 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // message is treated as the answer to Maria's steering question (Convo re-delegates with
     // attempt+1). A refinement run (attempt>=2) clears the marker either way — two looks, then
     // we reset. Fire-and-forget; never blocks the reply. (TTL-bounded on the read side.)
+    // AWAIT these handoff writes (not fire-and-forget) so the durable marker the NEXT turn reads
+    // is committed BEFORE we clear the in-flight flag in `finally`. Otherwise a fast "ok" could
+    // land in the window where in-flight is already cleared but recent_research/pending_clarification
+    // hasn't persisted yet — and Convo would re-delegate. Errors are swallowed (never-rejects).
     if (moment === 'miss' && attempt < 2) {
-      void setPreference(task.agentHandle, 'pending_clarification', {
+      await setPreference(task.agentHandle, 'pending_clarification', {
         request: task.request, kind: task.kind, metaPrompt: task.metaPrompt, attempt, at: Date.now(),
       }).catch(err => console.error('[orchestrator] failed to persist pending_clarification', err));
     } else if (attempt >= 2) {
-      void setPreference(task.agentHandle, 'pending_clarification', null)
+      await setPreference(task.agentHandle, 'pending_clarification', null)
         .catch(err => console.error('[orchestrator] failed to clear pending_clarification', err));
     }
 
     // Stash the research so Convo can answer same-topic follow-ups without re-delegating
     // (buildContextBlock injects it while fresh). ONLY on a real answer — never stash a miss,
-    // or Convo would "reuse" garbage next turn. Fire-and-forget; never blocks the reply.
+    // or Convo would "reuse" garbage next turn.
     if (moment === 'answer') {
       // Scrub internal tool names from the summary before stashing: recent_research is
       // injected back into Convo's user-facing prompt, so this keeps the brand out of the
       // model's own context (the facts/numbers it needs for follow-ups are untouched).
-      void setPreference(task.agentHandle, 'recent_research', {
+      await setPreference(task.agentHandle, 'recent_research', {
         request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
       }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
 
@@ -219,5 +235,10 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     try {
       await sendFollowUp(task.chatId, "ran into a snag pulling that up, mind trying again in a bit?");
     } catch { /* give up silently */ }
+  } finally {
+    // Clear this task's in-flight marker LAST, so it outlives the result handoff above. Per-taskId
+    // clear means a concurrent distinct task's marker survives. This is what lets Convo stop saying
+    // "still on it" once the answer is actually out.
+    markOpsDone(task.chatId, task.id);
   }
 }
