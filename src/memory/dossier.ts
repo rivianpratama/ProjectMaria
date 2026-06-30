@@ -9,7 +9,7 @@ import { findDealsByAgent } from '../db/repositories/deals.js';
 import { sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
 import { renderPreferenceBlock } from './preferences.js';
 import { renderUserContextBlock } from './userContext.js';
-import type { StoredMessage } from '../db/types.js';
+import type { StoredMessage, UserProfile } from '../db/types.js';
 
 // stripScopeSections now lives in userContext.ts (so the shared renderer can reuse it without a
 // circular import). Re-exported here to keep the historical import path stable.
@@ -41,6 +41,43 @@ interface PendingEmailContext {
   suggestReminder?: boolean; surfacedAt?: number;
 }
 
+/** Coarse "how long ago" from an epoch-seconds timestamp, for relationship warmth (not facts). */
+function formatAgo(epochSeconds: number | undefined): string | null {
+  if (!epochSeconds || !Number.isFinite(epochSeconds)) return null;
+  const sec = Math.floor(Date.now() / 1000) - epochSeconds;
+  if (sec < 60) return 'just now';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} minute${min === 1 ? '' : 's'} ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} hour${hr === 1 ? '' : 's'} ago`;
+  const day = Math.floor(hr / 24);
+  if (day === 1) return 'yesterday';
+  if (day < 7) return `${day} days ago`;
+  const wk = Math.floor(day / 7);
+  if (wk < 5) return `~${wk} week${wk === 1 ? '' : 's'} ago`;
+  const mo = Math.floor(day / 30);
+  if (mo < 12) return `~${mo} month${mo === 1 ? '' : 's'} ago`;
+  const yr = Math.floor(day / 365);
+  return `~${yr} year${yr === 1 ? '' : 's'} ago`;
+}
+
+/**
+ * Convo-only: how long you've known them (tenure) and roughly when you last saw them — so the
+ * front line can treat a long-time contact like a regular and welcome a brand-new one lightly.
+ * NOT injected into the other agents. "last seen" tracks the last time we saved something about
+ * them, so keep it soft context, never a hard fact.
+ */
+function renderTenure(profile: UserProfile | null): string {
+  if (!profile) return '';
+  const first = formatAgo(profile.firstSeen);
+  if (!first) return '';
+  // Only mention "last seen" when it's meaningfully more recent than first contact (> ~1 day).
+  const last = formatAgo(profile.lastSeen);
+  const showLast = last && profile.lastSeen - profile.firstSeen > 86400;
+  const line = showLast ? `First seen ${first}; last seen ${last}.` : `First seen ${first}.`;
+  return `## How long you've known them\n${line}\nThis is soft context for warmth only — a long-time contact is a regular, a brand-new one gets a lighter touch. Don't recite these dates back to them.`;
+}
+
 /** Assemble the memory + recent-context block injected into the Convo system prompt. */
 export async function buildContextBlock(handle: string): Promise<string> {
   const [memory, profile, deals, upcoming] = await Promise.all([
@@ -55,6 +92,10 @@ export async function buildContextBlock(handle: string): Promise<string> {
   // Identity + how-to-address + structured prefs + dossier facts come from the shared renderer (the
   // same block every user-facing agent gets). Directives are appended LAST, below, for recency.
   const parts: string[] = [renderUserContextBlock(memory, profile, { includeDirectives: false })];
+
+  // Convo-only: how long you've known them (tenure/recency), for relationship warmth.
+  const tenure = renderTenure(profile);
+  if (tenure) parts.push(tenure);
 
   // Active-deals snapshot so Maria has cross-deal awareness without always delegating.
   if (deals.length) {
