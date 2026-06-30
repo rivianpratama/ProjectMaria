@@ -119,3 +119,21 @@ export async function assertGmailAccess(handle: string): Promise<gmail_v1.Gmail>
     throw err;
   }
 }
+
+/**
+ * Best-effort: revoke the grant at Google so the user truly stops sharing (not just locally).
+ * Revoking the refresh token invalidates the whole grant (and derived access tokens) at Google's
+ * /revoke endpoint. NEVER throws — a Google hiccup must not block the local disconnect, and callers
+ * flip the local token afterwards. Must run while the token is still live (before revokeGmailToken).
+ */
+export async function revokeGoogleGrant(handle: string): Promise<void> {
+  try {
+    const token = await getGmailToken(handle);
+    if (!token) return;
+    const client = makeOAuthClient();
+    client.setCredentials({ refresh_token: decryptToken(token.refreshTokenEnc) });
+    await client.revokeCredentials();
+  } catch (err) {
+    console.warn(`[oauth] best-effort Google revoke failed for ${handle} (continuing)`, err);
+  }
+}

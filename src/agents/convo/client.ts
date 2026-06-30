@@ -4,12 +4,13 @@ import { transcribeAudio } from '../../llm/transcribe.js';
 import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
-  REQUEST_GMAIL_ACCESS_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
+  REQUEST_GMAIL_ACCESS_TOOL, DISCONNECT_GMAIL_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
   SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
 } from './tools.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { createAutomation, listAutomations, cancelAutomation } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
+import { disconnectGmail } from '../../pipeline/gmailWatch.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
 import {
   getPreference, setPreference, ensureChatId, clearDossier,
@@ -206,7 +207,7 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   }
 
   if (gmailConnected) {
-    prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks too.`;
+    prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks too. If they ask to disconnect, unlink, log out, or stop you reading their inbox: FIRST ask them to confirm in one short bubble (e.g. "you sure? i'll lose access to your inbox and stop flagging your emails") and do NOT disconnect yet. Only once they explicitly say yes, call disconnect_gmail with confirmed=true and warmly confirm it's done — reassure them it's reversible (they can reconnect anytime). Don't be pushy or talk them out of it. Never bring up disconnecting on your own.`;
   } else if (gmailDeclined) {
     prompt += `\n\n## Gmail status\nGmail is NOT connected and the user previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
   } else {
@@ -318,6 +319,7 @@ export async function chat(
     SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
   ];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
+  if (gmailConnected) tools.push(DISCONNECT_GMAIL_TOOL);
 
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false),
@@ -407,6 +409,13 @@ export async function chat(
         gmailConsentUrl = await createConsentLink(chatContext.senderHandle, chatId, {
           kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,
         });
+      } else if (call.name === 'disconnect_gmail' && handle) {
+        // Confirm-gated: only revoke when the model passes confirmed=true (set after the user
+        // explicitly says yes). An unconfirmed call is a safe no-op — Maria's text asks first.
+        if (input.confirmed === true) {
+          const { wasConnected } = await disconnectGmail(handle);
+          if (!wasConnected) appendParts.push("looks like your gmail isn't connected right now");
+        }
       } else if (call.name === 'schedule_automation' && handle) {
         const r = await handleScheduleAutomation(input, handle, chatId);
         if (r.error) appendParts.push(r.error);

@@ -3,10 +3,10 @@
 // whenever new mail arrives, which fires the Judge in real time. A watch lapses in <=7 days,
 // so we renew daily. Requires GMAIL_PUBSUB_TOPIC (the fully-qualified topic name) to be set;
 // without it, push is simply off and the backstop poll carries discovery.
-import { watchMailbox } from '../services/gmail.js';
-import { getMemory, setPreference } from '../db/repositories/memory.js';
-import { listConnectedHandles } from '../db/repositories/tokens.js';
-import { GmailReauthRequired } from '../oauth/google.js';
+import { watchMailbox, stopWatch } from '../services/gmail.js';
+import { getMemory, setPreference, setPreferences } from '../db/repositories/memory.js';
+import { listConnectedHandles, getGmailToken, revokeGmailToken } from '../db/repositories/tokens.js';
+import { GmailReauthRequired, revokeGoogleGrant } from '../oauth/google.js';
 
 const RENEWAL_INTERVAL_MS = Number(process.env.GMAIL_WATCH_RENEWAL_MS || 24 * 60 * 60 * 1000);
 
@@ -35,6 +35,45 @@ export async function startWatchForHandle(handle: string): Promise<void> {
     if (err instanceof GmailReauthRequired) { console.log(`[watch] ${handle} needs re-auth; skipping watch`); return; }
     console.error(`[watch] failed to register watch for ${handle}`, err);
   }
+}
+
+export interface DisconnectResult { wasConnected: boolean }
+
+/**
+ * Teardown counterpart to the connect flow: stop the Gmail push watch, revoke the grant at Google
+ * (best-effort), flip the local token to revoked, and clear cached email state so a logout leaves
+ * nothing behind. `chat_id` is preserved so background jobs can still reach the user (same invariant
+ * clearDossier holds). Order matters: stop/revoke at Google while the token is still live, THEN flip
+ * the local token (getGmailToken returns null once revoked), THEN clear prefs. Effectively never
+ * throws — steps 1-2 are best-effort and revokeGmailToken swallows its own DB errors — so the local
+ * disconnect always completes even if Google is unreachable.
+ */
+export async function disconnectGmail(handle: string): Promise<DisconnectResult> {
+  const token = await getGmailToken(handle);
+  if (!token) return { wasConnected: false }; // idempotent no-op
+
+  // 1. Stop Gmail push while credentials are still valid (best-effort).
+  try {
+    await stopWatch(handle);
+  } catch (err) {
+    if (!(err instanceof GmailReauthRequired)) console.warn(`[watch] stopWatch failed on disconnect for ${handle}`, err);
+  }
+  // 2. Revoke the grant at Google (best-effort; never throws).
+  await revokeGoogleGrant(handle);
+  // 3. Flip the local token to revoked (authoritative — gates getGmailToken/listConnectedHandles).
+  await revokeGmailToken(handle);
+  // 4. Clear cached email state. chat_id is intentionally left intact.
+  await setPreferences(handle, {
+    gmail_address: null,
+    gmail_watch_history_id: null,
+    gmail_watch_expiration: null,
+    email_watermark: null,
+    email_ingested: null,
+    surfaced_email_ids: null,
+    pending_email_contexts: null,
+  });
+  console.log(`[watch] disconnected Gmail for ${handle}`);
+  return { wasConnected: true };
 }
 
 /** Daily renewal sweep (also re-establishes every watch after a restart). */

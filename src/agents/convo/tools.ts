@@ -67,6 +67,22 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   },
 };
 
+export const DISCONNECT_GMAIL_TOOL: LlmToolDef = {
+  name: 'disconnect_gmail',
+  description: [
+    "Disconnect / unlink the user's Gmail and stop reading their inbox. Revokes access and clears their cached email state. It's fully reversible — they can reconnect anytime.",
+    'This is CONFIRM-FIRST. On their FIRST request to disconnect/unlink/log out/stop you reading their inbox, do NOT call this tool — reply with one short bubble asking them to confirm (e.g. "you sure? i\'ll lose access to your inbox and stop flagging your emails").',
+    'Call this tool with confirmed=true ONLY in the turn they explicitly confirm, and also write a short warm "done, unlinked it" text. Never set confirmed=true on a first request. Do NOT use it at all if Gmail isn\'t connected.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      confirmed: { type: 'boolean', description: 'Must be true to disconnect. Set true ONLY after the user has explicitly confirmed in their latest message that they want to disconnect.' },
+    },
+    required: ['confirmed'],
+  },
+};
+
 export const SET_PREFERENCE_TOOL: LlmToolDef = {
   name: 'set_preference',
   description: "Record a durable preference or onboarding fact about the user. Use for things like declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, communication style, or how they want to be addressed (key 'address_as', e.g. value 'Chief' or 'Mr. Smith' — whatever they ask to be called). Persisted and remembered across conversations. You usually also write a normal text reply.",
