@@ -198,27 +198,22 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
 function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected: boolean, gmailDeclined: boolean, contextBlock: string): string {
   let prompt = loadContext('convo');
 
-  if (chatContext?.senderHandle) {
-    const profile = chatContext.senderProfile;
-    if (profile?.name || (profile?.facts && profile.facts.length > 0)) {
-      prompt += `\n\n## About the agent you're helping (already known, don't re-save)`;
-      prompt += `\nHandle: ${chatContext.senderHandle}`;
-      if (profile.name) prompt += `\nName: ${profile.name} (already saved)`;
-      if (profile.facts?.length) prompt += `\nKnown facts:\n- ${profile.facts.join('\n- ')}`;
-    } else {
-      prompt += `\n\n## About the agent you're helping\nHandle: ${chatContext.senderHandle}\nYou don't know their name yet, so collect it during onboarding and save it with remember_user.`;
-    }
+  // Who they are + how to address them (name / "boss" / a saved preference) now lives in the shared
+  // user-context block appended below via buildContextBlock. Here we only add the onboarding nudge
+  // for when we still don't know their name.
+  if (chatContext?.senderHandle && !chatContext.senderProfile?.name) {
+    prompt += `\n\n## Getting their name\nYou don't know their name yet. Call them "boss" for now, let their name surface naturally, and save it with remember_user the moment it does.`;
   }
 
   if (gmailConnected) {
     prompt += `\n\n## Gmail status\nGmail is CONNECTED, you can delegate email/contract tasks too.`;
   } else if (gmailDeclined) {
-    prompt += `\n\n## Gmail status\nGmail is NOT connected and the agent previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
+    prompt += `\n\n## Gmail status\nGmail is NOT connected and the user previously DECLINED. Do NOT bring it up on your own. Property/owner/people questions still work via DealMachine. Only if a request genuinely needs THEIR inbox, gently note it's required and offer the link once more, otherwise stay quiet about it.`;
   } else {
     prompt += `\n\n## Gmail status\nGmail is NOT connected. It's optional and only unlocks work on their OWN inbox (contracts, threads, party maps of their live deals). Property, owner, value, comps, and people lookups already work without it via DealMachine, so don't push Gmail as a setup step. Offer it (request_gmail_access) only when a request actually needs their inbox. If they decline, call set_preference key="gmail_declined" value=true and don't ask again.`;
   }
 
-  // Durable memory + recent/active-deal context (the agent's profile injected each turn).
+  // Durable memory + recent/active-deal context (the user's profile injected each turn).
   if (contextBlock) prompt += `\n\n${contextBlock}`;
 
   if (chatContext?.isGroupChat) {
@@ -228,7 +223,7 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   }
 
   if (chatContext?.incomingEffect) {
-    prompt += `\n\n## Incoming effect\nThe agent sent a ${chatContext.incomingEffect.type} effect "${chatContext.incomingEffect.name}". Acknowledge if relevant.`;
+    prompt += `\n\n## Incoming effect\nThe user sent a ${chatContext.incomingEffect.type} effect "${chatContext.incomingEffect.name}". Acknowledge if relevant.`;
   }
 
   if (chatContext?.repliedToText) {
@@ -249,7 +244,7 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
     timeZone: DEFAULT_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
   }).format(now);
   prompt += `\n\n## Current time\nRight now it's ${now.toISOString()} (UTC), which is ${localTime} in ${DEFAULT_TZ}.`;
-  prompt += `\nThe agent's timezone is ${DEFAULT_TZ}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${DEFAULT_TZ} unless they say otherwise.`;
+  prompt += `\nThe user's timezone is ${DEFAULT_TZ}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${DEFAULT_TZ} unless they say otherwise.`;
 
   return prompt;
 }
@@ -391,7 +386,7 @@ export async function chat(
         const pending = await getPreference<PendingClarification>(chatContext.senderHandle, 'pending_clarification');
         if (pending && typeof pending.at === 'number' && Date.now() - pending.at <= PENDING_CLARIFICATION_TTL_MS) {
           attempt = (pending.attempt ?? 1) + 1;
-          const refine = `(this refines an earlier ask that came back thin: "${pending.request}". the agent has now narrowed it down — combine both and look properly.)`;
+          const refine = `(this refines an earlier ask that came back thin: "${pending.request}". the user has now narrowed it down — combine both and look properly.)`;
           metaPrompt = metaPrompt ? `${refine}\n\n${metaPrompt}` : refine;
         }
         delegatedTask = {

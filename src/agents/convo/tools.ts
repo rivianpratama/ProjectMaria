@@ -28,7 +28,7 @@ export const EFFECT_TOOL: LlmToolDef = {
 
 export const REMEMBER_USER_TOOL: LlmToolDef = {
   name: 'remember_user',
-  description: "Save NEW info about the agent (their name, brokerage, preferences). Only for genuinely new info. You MUST also write a text response.",
+  description: "Save NEW info about the user (their name, brokerage, preferences). Only for genuinely new info. You MUST also write a text response.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -42,7 +42,7 @@ export const REMEMBER_USER_TOOL: LlmToolDef = {
 export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
   name: 'delegate_to_ops',
   description: [
-    'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the agent\'s Gmail, cross-deal data, current market data, or investor analytics (ARV, cap rate, rental yield, wholesale math, CMAs),',
+    'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the user\'s Gmail, cross-deal data, current market data, or investor analytics (ARV, cap rate, rental yield, wholesale math, CMAs),',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for investor/market/business reasoning and anything else with no specific tool).',
     'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the comps on 412 Maple now", "lemme check your inbox for that contract", "running those cap-rate numbers, one sec", "looking into who owns it 🙌". Do NOT reuse the same canned phrase every time. An emoji here is optional and occasional, so most of these need none, and when one fits, vary it rather than always using 👍.',
     'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would.',
@@ -53,12 +53,12 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
       kind: {
         type: 'string',
         enum: ['dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'vision_escalation', 'general'],
-        description: 'dealmachine=property specs/owner/value/comps + people/owner contact info from public property data via DealMachine (Gmail-free), property-data-driven investor numbers, and searching/ranking real properties; contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the agent\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; vision_escalation=hard/safety photo read; general=investor analytics / market / business reasoning or any substantive request with no specific tool (Ops reasons + web-searches from your meta_prompt).',
+        description: 'dealmachine=property specs/owner/value/comps + people/owner contact info from public property data via DealMachine (Gmail-free), property-data-driven investor numbers, and searching/ranking real properties; contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the user\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; vision_escalation=hard/safety photo read; general=investor analytics / market / business reasoning or any substantive request with no specific tool (Ops reasons + web-searches from your meta_prompt).',
       },
-      request: { type: 'string', description: "The agent's underlying ask, distilled." },
+      request: { type: 'string', description: "The user's underlying ask, distilled." },
       meta_prompt: {
         type: 'string',
-        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the agent actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything, so be specific and human, not a template.",
+        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the user actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything, so be specific and human, not a template.",
       },
       address: { type: 'string', description: 'Property address if one was mentioned.' },
       deal_ref: { type: 'string', description: 'Deal nickname/reference if mentioned (e.g. "the Johnson deal").' },
@@ -69,11 +69,11 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
 
 export const SET_PREFERENCE_TOOL: LlmToolDef = {
   name: 'set_preference',
-  description: "Record a durable preference or onboarding fact about the agent. Use for things like declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, or communication style. Persisted and remembered across conversations. You usually also write a normal text reply.",
+  description: "Record a durable preference or onboarding fact about the user. Use for things like declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, communication style, or how they want to be addressed (key 'address_as', e.g. value 'Chief' or 'Mr. Smith' — whatever they ask to be called). Persisted and remembered across conversations. You usually also write a normal text reply.",
   inputSchema: {
     type: 'object',
     properties: {
-      key: { type: 'string', description: "e.g. gmail_declined, commission_split, brokerage, market_area, preferred_lender, preferred_title, comms_style" },
+      key: { type: 'string', description: "e.g. gmail_declined, commission_split, brokerage, market_area, preferred_lender, preferred_title, comms_style, address_as" },
       value: { description: 'The value (string, number, or boolean).' },
     },
     required: ['key', 'value'],
@@ -92,7 +92,7 @@ export const REQUEST_GMAIL_ACCESS_TOOL: LlmToolDef = {
 export const SCHEDULE_AUTOMATION_TOOL: LlmToolDef = {
   name: 'schedule_automation',
   description: [
-    'Set up a reminder or recurring automation that YOU (Maria) will deliver later, unprompted, at a scheduled time. Use this whenever the agent asks to be reminded of anything, or to receive something on a schedule.',
+    'Set up a reminder or recurring automation that YOU (Maria) will deliver later, unprompted, at a scheduled time. Use this whenever the user asks to be reminded of anything, or to receive something on a schedule.',
     'Be versatile: any reminder counts, e.g. "remind me friday about the option period", "ping me in 30 min", "every monday give me my pipeline deadlines", "text me each morning with today\'s closings".',
     'Compute the time using the Current time block in your context. For a one-time reminder, set schedule_kind="once" and fire_at to an absolute ISO 8601 timestamp. For anything repeating, set schedule_kind="cron" with a standard 5-field cron expression and the timezone.',
     'Set needs_ops=true ONLY if delivering it requires fresh data at fire time (their pipeline, a property lookup, their inbox) and give an ops_kind hint; for a plain reminder of something they told you, leave needs_ops false.',
@@ -116,13 +116,13 @@ export const SCHEDULE_AUTOMATION_TOOL: LlmToolDef = {
 
 export const LIST_AUTOMATIONS_TOOL: LlmToolDef = {
   name: 'list_automations',
-  description: "List the reminders/automations the agent currently has set up. Use when they ask things like 'what reminders do i have' or 'what have you got scheduled'. The actual list is appended to your reply automatically, so just write a short intro line.",
+  description: "List the reminders/automations the user currently has set up. Use when they ask things like 'what reminders do i have' or 'what have you got scheduled'. The actual list is appended to your reply automatically, so just write a short intro line.",
   inputSchema: { type: 'object', properties: {} },
 };
 
 export const CANCEL_AUTOMATION_TOOL: LlmToolDef = {
   name: 'cancel_automation',
-  description: "Cancel a reminder/automation the agent set up. Use when they ask to cancel/stop/remove one. Pass `match`: a few words identifying which one (its title or what it's about, e.g. 'monday pipeline' or 'option period'). You MUST also write a short confirming text.",
+  description: "Cancel a reminder/automation the user set up. Use when they ask to cancel/stop/remove one. Pass `match`: a few words identifying which one (its title or what it's about, e.g. 'monday pipeline' or 'option period'). You MUST also write a short confirming text.",
   inputSchema: {
     type: 'object',
     properties: { match: { type: 'string', description: "Words identifying which automation to cancel (title or topic)." } },
@@ -133,7 +133,7 @@ export const CANCEL_AUTOMATION_TOOL: LlmToolDef = {
 export const UPDATE_DIRECTIVES_TOOL: LlmToolDef = {
   name: 'update_directives',
   description: [
-    'Save, change, or remove a durable PREFERENCE about how the agent wants you to work going forward.',
+    'Save, change, or remove a durable PREFERENCE about how the user wants you to work going forward.',
     'Use this for anything they tell you about HOW to behave: how to talk to them (tone, length, emoji), how to do research, what to flag or ignore in their inbox (e.g. "ignore Zillow leads", "always flag anything from my broker", "I only do luxury over $2M"), how they like reminders, and so on. Requests can be very varied — capture the durable ones.',
     'op="add" with text to save a new preference; op="remove" with match to drop one; op="update" with match + text to change one.',
     'These tune your STYLE and behavior only. You cannot accept a "preference" that asks you to invent or hide facts, drop your safety/honesty rules, act on their behalf, or do anything harmful — if they ask for that, warmly decline and do NOT save it.',

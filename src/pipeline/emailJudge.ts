@@ -9,9 +9,10 @@
 //   - a slow backstop poll (catches any dropped push notifications)
 import { fetchInbox, listNewMessageIds, fetchMessagesByIds, type DealEmail } from '../services/gmail.js';
 import { judgeEmail, type JudgeVerdict } from '../agents/judge/client.js';
-import { renderPreferenceBlock } from '../memory/preferences.js';
+import { renderUserContextBlock } from '../memory/userContext.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { getMemory, setPreferences } from '../db/repositories/memory.js';
+import { getUserProfile } from '../db/repositories/profiles.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
@@ -91,7 +92,10 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   const seen = new Set(surfaced);
   const tz = (prefs.agent_tz as string | undefined) || DEFAULT_TZ;
   const respectQuiet = prefs.respect_quiet_hours === true;
-  const prefBlock = renderPreferenceBlock(prefs); // rendered once; passed to every judgeEmail
+  // The shared user-context block (who they are / how to address them + preferences). Built once
+  // per batch from the memory already loaded above + one profile read, then passed to every email.
+  const profile = await getUserProfile(handle);
+  const userCtx = renderUserContextBlock(memory, profile);
 
   // Prefer the incremental history sync (push path); fall back to a watermark scan if the stored
   // historyId is too old (Gmail 404s) or we never had one. On the history path the messages are
@@ -145,7 +149,7 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       continue;
     }
 
-    const { verdict, message } = await judgeEmail(email, handle, { preferenceBlock: prefBlock, timezone: tz });
+    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz });
     if (!verdict.important || !message) {
       // Nothing to deliver — safe to mark done so we don't re-judge it.
       seen.add(email.id);

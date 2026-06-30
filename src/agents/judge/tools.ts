@@ -7,13 +7,13 @@ export const FLAG_EMAIL_TOOL: LlmToolDef = {
   name: 'flag_email',
   description: [
     'Record your verdict on the email you just read. Call this EVERY time, for every email, important or not.',
-    'When important=true, you must ALSO write the surfacing message as your text reply (it goes to the agent unprompted).',
+    'When important=true, you must ALSO write the surfacing message as your text reply (it goes to the user unprompted).',
     'When important=false, write NO text at all — stay silent. Be strict: most newsletters, digests, lead blasts, drip/marketing, and social notifications are NOT important.',
   ].join(' '),
   inputSchema: {
     type: 'object',
     properties: {
-      important: { type: 'boolean', description: 'true only if the agent would genuinely want to know / act on this now.' },
+      important: { type: 'boolean', description: 'true only if the user would genuinely want to know / act on this now.' },
       severity: {
         type: 'string',
         enum: ['low', 'medium', 'high', 'critical'],
@@ -27,7 +27,7 @@ export const FLAG_EMAIL_TOOL: LlmToolDef = {
       suspected_fraud: { type: 'boolean', description: 'true if it shows wire-fraud / business-email-compromise / phishing signals (changed bank details, domain near-spoof, urgency + off-hours, credential request, etc.).' },
       deadline_date: { type: 'string', description: 'ISO date YYYY-MM-DD if a concrete time-bound deadline is stated or clearly implied, else null. NEVER invent one.' },
       deadline_label: { type: 'string', description: 'Short label for the deadline/action if any (e.g. "inspection deadline", "wire funds", "sign closing disclosure"), else null.' },
-      summary: { type: 'string', description: 'One short line of what the agent needs to know — facts only, drawn from the email, no invention.' },
+      summary: { type: 'string', description: 'One short line of what the user needs to know — facts only, drawn from the email, no invention.' },
       suggest_reminder: { type: 'boolean', description: 'true if a reminder would genuinely help (there is a future deadline/obligation). If true, your message should offer to set one.' },
     },
     required: ['important', 'severity', 'category', 'suspected_fraud', 'summary', 'suggest_reminder'],

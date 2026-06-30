@@ -14,7 +14,7 @@ import { loadContext } from '../loadContext.js';
 import { runTask } from '../ops/client.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
-import { buildPreferenceBlock } from '../../memory/preferences.js';
+import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -46,7 +46,7 @@ function buildOpsTask(a: Automation): OpsTask {
 function buildBrief(a: Automation, result: OpsResult | null): string {
   if (!result) {
     return [
-      'RESULT TYPE: branch A — a static reminder the agent set up earlier.',
+      'RESULT TYPE: branch A — a static reminder the user set up earlier.',
       'STORED INSTRUCTION (this is the truth; orient from it and deliver it, add no facts):',
       a.instruction,
     ].join('\n');
@@ -118,9 +118,10 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
 
   const history = await getConversation(a.chatId);
   const brief = buildBrief(a, result);
-  // Honor the agent's style preferences in the proactive voice (override style only).
-  const prefBlock = await buildPreferenceBlock(a.agentHandle);
-  const system = prefBlock ? `${loadContext('autonome')}\n\n${prefBlock}` : loadContext('autonome');
+  // Honor everything we durably know about the user in the proactive voice — who they are / how to
+  // address them, plus their style preferences (override style only).
+  const userCtx = await buildUserContextBlock(a.agentHandle);
+  const system = userCtx ? `${loadContext('autonome')}\n\n${userCtx}` : loadContext('autonome');
 
   try {
     const res = await callLLM({

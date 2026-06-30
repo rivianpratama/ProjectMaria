@@ -3,7 +3,7 @@ import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
-import { buildPreferenceBlock } from '../memory/preferences.js';
+import { buildUserContextBlock } from '../memory/userContext.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
@@ -131,9 +131,10 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
       { role: 'user', content: instruction },
     ];
-    // Honor the agent's style preferences (override style only, never fidelity).
-    const prefBlock = await buildPreferenceBlock(handle);
-    const system = prefBlock ? `${loadContext('composer')}\n\n${prefBlock}` : loadContext('composer');
+    // Honor everything we durably know about the user — who they are / how to address them, plus
+    // their style preferences (override style only, never fidelity).
+    const userCtx = await buildUserContextBlock(handle);
+    const system = userCtx ? `${loadContext('composer')}\n\n${userCtx}` : loadContext('composer');
     const res = await callLLM({
       role: 'convo',
       system,

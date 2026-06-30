@@ -59,7 +59,7 @@ Return the draft as: first line "Subject: <subject>", then a blank line, then th
       role: 'ops',
       maxTokens: 1024,
       system,
-      messages: [{ role: 'user', content: `Instructions from the agent: ${args.instructions}${contextBlock ? `\n\nDeal context:${contextBlock}` : ''}` }],
+      messages: [{ role: 'user', content: `Instructions from the user: ${args.instructions}${contextBlock ? `\n\nDeal context:${contextBlock}` : ''}` }],
     });
     const text = res.text ?? '';
     const subjMatch = text.match(/^Subject:\s*(.+)$/im);

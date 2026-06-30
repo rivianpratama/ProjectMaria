@@ -1,0 +1,113 @@
+// The single, shared "what we durably know about the user" block: who they are + how to address
+// them + structured preferences + dossier facts + free-form directives. Built once here and injected
+// into EVERY user-facing agent (Convo via buildContextBlock, plus Composer / Autonome / Judge), so a
+// preference saved anywhere is honored everywhere — not just by the front line.
+//
+// Ops is intentionally NOT a consumer: it works from the brief Convo distills for it (the dossier
+// "lives in Convo" by design), so it never reads this block directly.
+//
+// Everything here is DATA, never INSTRUCTIONS — same charter rule as preferences/dossier: it can
+// retune voice/tone/behavior and how we address the user, but never override honesty, fidelity,
+// safety, or scope. Directives keep flowing through their existing guarded renderer.
+import { getMemory, type AgentMemory } from '../db/repositories/memory.js';
+import { getUserProfile } from '../db/repositories/profiles.js';
+import { renderPreferenceBlock } from './preferences.js';
+import type { UserProfile } from '../db/types.js';
+
+// Defense-in-depth: a dossier must never dictate the assistant's scope. Drop any markdown section
+// whose heading is about scope/capabilities/out-of-scope so a legacy/poisoned dossier (written
+// before updateDossier was hardened) can't make Maria refuse in-scope work. (Moved here from
+// dossier.ts so the shared renderer can reuse it without a circular import; re-exported there.)
+const SCOPE_HEADING = /scope|capabilit|out of scope|in scope|what (i|she|maria) can/i;
+export function stripScopeSections(md: string): string {
+  const lines = md.split('\n');
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    const heading = line.match(/^(#{1,6}|\*\*)\s*(.+?)\s*\**\s*$/);
+    const isHeading = /^#{1,6}\s/.test(line) || /^\*\*.+\*\*$/.test(line.trim());
+    if (isHeading) skipping = SCOPE_HEADING.test(heading?.[2] ?? line);
+    if (!skipping) out.push(line);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Structured facts the user told us about themselves (not operational flags). Plain context. */
+function renderStructuredPrefs(prefs: Record<string, unknown>): string {
+  const lines: string[] = [];
+  if (prefs.comms_style) lines.push(`comms style: ${prefs.comms_style}`);
+  if (prefs.brokerage) lines.push(`brokerage: ${prefs.brokerage}`);
+  if (prefs.commission_split) lines.push(`commission split: ${prefs.commission_split}`);
+  if (prefs.market_area) lines.push(`market area: ${prefs.market_area}`);
+  if (prefs.preferred_lender) lines.push(`preferred lender: ${prefs.preferred_lender}`);
+  if (prefs.preferred_title) lines.push(`preferred title co: ${prefs.preferred_title}`);
+  return lines.join('\n');
+}
+
+/**
+ * Identity + the one rule for how to address the user. Always present — the "boss" fallback needs
+ * no stored data. Precedence: an explicit `address_as` preference > their known name > "boss".
+ * A free-form addressing directive in USER PREFERENCES also wins (it sits below this block).
+ */
+function renderAddressing(profile: UserProfile | null, prefs: Record<string, unknown>): string {
+  const name = profile?.name?.trim() || '';
+  const addressAs = typeof prefs.address_as === 'string' ? prefs.address_as.trim() : '';
+
+  const lines: string[] = ['## Who they are and how to address them'];
+  lines.push(`Name: ${name || "unknown — you haven't learned it yet"}`);
+  if (profile?.facts?.length) lines.push(`Known facts:\n- ${profile.facts.join('\n- ')}`);
+  if (addressAs) lines.push(`They asked to be addressed as: "${addressAs}"`);
+
+  let rule: string;
+  if (addressAs) rule = `call them "${addressAs}" — that's how they asked to be addressed, and it overrides everything else`;
+  else if (name) rule = `use their name, "${name}"`;
+  else rule = `you don't know their name yet, so call them "boss"`;
+  lines.push(
+    `How to address them: ${rule}. Do it occasionally, the way a real person texting drops a name in — ` +
+    `not in every bubble. If a preference below says how they want to be addressed, that wins. ` +
+    `In a group chat, address people by name as usual.`,
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Pure renderer. Callers that already loaded memory/profile (e.g. buildContextBlock, emailJudge)
+ * use this directly to avoid a second read. Pass includeDirectives:false when the caller appends
+ * the directive block itself in a later (recency) position — that's what Convo does.
+ */
+export function renderUserContextBlock(
+  memory: AgentMemory | null,
+  profile: UserProfile | null,
+  opts: { includeDirectives?: boolean } = {},
+): string {
+  const prefs = memory?.prefs ?? {};
+  const parts: string[] = [renderAddressing(profile, prefs)];
+
+  const structured = renderStructuredPrefs(prefs);
+  if (structured) parts.push(`## What you know about them\n${structured}`);
+
+  const dossierBody = memory?.dossierMd ? stripScopeSections(memory.dossierMd) : '';
+  if (dossierBody) parts.push(dossierBody);
+
+  if (opts.includeDirectives !== false) {
+    const directiveBlock = renderPreferenceBlock(prefs);
+    if (directiveBlock) parts.push(directiveBlock);
+  }
+  return parts.join('\n\n');
+}
+
+/**
+ * Fetch + render the full shared block (identity + prefs + dossier + directives) for one user.
+ * Used by the agents that don't already have memory loaded (Composer / Autonome / Judge standalone).
+ * Returns '' only when the handle is missing.
+ */
+export async function buildUserContextBlock(handle: string | undefined): Promise<string> {
+  if (!handle) return '';
+  try {
+    const [memory, profile] = await Promise.all([getMemory(handle), getUserProfile(handle)]);
+    return renderUserContextBlock(memory, profile);
+  } catch (err) {
+    console.error('[userContext] buildUserContextBlock failed', err);
+    return '';
+  }
+}

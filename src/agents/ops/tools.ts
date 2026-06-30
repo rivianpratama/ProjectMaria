@@ -47,7 +47,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   },
   search_deal_emails: {
     name: 'search_deal_emails',
-    description: "Search the agent's Gmail for deal correspondence. Provide an address and/or keywords (contract, addendum, counter, inspection, lender, title, appraisal). Returns matching emails with ids and attachment ids.",
+    description: "Search the user's Gmail for deal correspondence. Provide an address and/or keywords (contract, addendum, counter, inspection, lender, title, appraisal). Returns matching emails with ids and attachment ids.",
     inputSchema: { type: 'object', properties: { address: { type: 'string' }, query: { type: 'string' }, client: { type: 'string' } } },
   },
   extract_contract_facts: {
@@ -72,7 +72,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   },
   draft_email: {
     name: 'draft_email',
-    description: 'Draft a professional email/letter (never sends). Provide draft_type, the agent instructions, and optionally an address for deal context.',
+    description: 'Draft a professional email/letter (never sends). Provide draft_type, the user instructions, and optionally an address for deal context.',
     inputSchema: { type: 'object', properties: { draft_type: { type: 'string' }, address: { type: 'string' }, instructions: { type: 'string' }, tone: { type: 'string' } }, required: ['draft_type', 'instructions'] },
   },
   contact_identify: {
@@ -87,7 +87,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   },
   pipeline_deadline_sweep: {
     name: 'pipeline_deadline_sweep',
-    description: 'List upcoming open deadlines across all the agent\'s deals within N hours (default 72).',
+    description: 'List upcoming open deadlines across all the user\'s deals within N hours (default 72).',
     inputSchema: { type: 'object', properties: { within_hours: { type: 'number' } } },
   },
   pipeline_closing_week: {
@@ -118,7 +118,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   schedule_followup: {
     name: 'schedule_followup',
     description: [
-      'Queue a proactive follow-up that Maria will send the agent LATER, unprompted, at a future time. Use this ONLY for a concrete, grounded future obligation you actually found (e.g. an inspection deadline three days out, a lender doc due friday). Never schedule speculatively.',
+      'Queue a proactive follow-up that Maria will send the user LATER, unprompted, at a future time. Use this ONLY for a concrete, grounded future obligation you actually found (e.g. an inspection deadline three days out, a lender doc due friday). Never schedule speculatively.',
       'For a one-time nudge set schedule_kind="once" and fire_at to an absolute ISO 8601 timestamp; for a recurring one set schedule_kind="cron" with a 5-field cron and timezone.',
       'Write instruction as a clear note for the future message: what to flag, with the concrete date/fact. Set needs_ops=true with an ops_kind only if the follow-up needs fresh data re-pulled at that time. Pass a stable dedupe_key (e.g. the deal address + deadline kind) so the same follow-up is not queued twice across runs.',
     ].join(' '),

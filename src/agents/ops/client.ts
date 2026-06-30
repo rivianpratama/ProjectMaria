@@ -14,7 +14,7 @@ function buildTaskPrompt(task: OpsTask): string {
   const meta = task.metaPrompt
     ? `\nBrief from the front-line assistant (your primary instruction):\n${task.metaPrompt}\n`
     : '';
-  return `Agent handle: ${task.agentHandle}\nTask kind: ${task.kind}\n${hints}${meta}\nThe agent asked: "${task.request}"\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
+  return `User handle: ${task.agentHandle}\nTask kind: ${task.kind}\n${hints}${meta}\nThe user asked: "${task.request}"\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
 }
 
 /** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic. */
