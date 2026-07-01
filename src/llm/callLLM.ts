@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
-import { buildOpenRouterParams } from './openrouterRequest.js';
+import { buildOpenRouterParams, hasDocument } from './openrouterRequest.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
@@ -148,7 +148,12 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   const start = Date.now();
   const primary: LlmProvider = req.providerOverride ?? PROVIDERS[req.role];
   const fallback: LlmProvider = primary === 'openrouter' ? 'anthropic' : 'openrouter';
-  const fallbackUsable = fallback === 'anthropic' || !!openrouter;
+  // Cross-provider fallback would re-parse any PDF with the OTHER provider's engine (Anthropic
+  // native vision vs OpenRouter's file-parser/OCR). Contract extraction persists the parsed facts
+  // (deadlines/parties), so a silent engine swap on a transient blip could write subtly-wrong deal
+  // data as status:'ok'. For document requests we therefore do NOT fall back — a clean failure
+  // (the caller degrades gracefully) beats durably-wrong data. Non-document requests are unaffected.
+  const fallbackUsable = !hasDocument(req) && (fallback === 'anthropic' || !!openrouter);
 
   let result: LlmResult;
   try {

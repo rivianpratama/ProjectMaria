@@ -44,7 +44,8 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
 // deployments are unchanged. Set a role to `openrouter` to run it on an OpenRouter model
 // (its <ROLE>_MODEL_OPENROUTER slug); Anthropic then becomes that role's fallback.
-// NOTE: web search (Ops) and PDF reading are Anthropic-only and silently degrade off it.
+// NOTE: web search + PDF work on both providers (OpenRouter shaping in ./openrouterRequest), but
+// on OpenRouter they need a TOOLS-CAPABLE model (supported_parameters includes "tools").
 // A non-empty value that is neither provider is a typo — warn and default to anthropic
 // rather than silently swallowing it.
 function parseProvider(envName: string): LlmProvider {
