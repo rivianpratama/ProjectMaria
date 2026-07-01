@@ -138,8 +138,7 @@ interface PendingChat {
   chatId: string;
   messages: PendingMessage[];
   timer: NodeJS.Timeout | null;
-  firstQueuedAt: number | null;   // when the oldest unprocessed message arrived — the CAP anchor
-  lastActivityAt: number;         // last message OR typing event — the SETTLE anchor
+  lastActivityAt: number;         // time of the last message — the rolling-settle anchor
   isProcessing: boolean;
   agentClient: AgentClient;
 }
@@ -153,12 +152,10 @@ const typingState = new Map<string, { isTyping: boolean; at: number }>();
 // Reply pacing / latency. All env-overridable. Before every bubble we hold a LIVE typing
 // indicator for a simulated-typing beat (based on character count), refreshed so it never
 // lapses into dead air, and capped so a very long bubble never waits past ~10s.
-// Adaptive burst batching. We wait a short SETTLE window after the last sign of activity (a
-// message OR a typing event) before processing, so a quick multi-bubble burst is answered once.
-// The MAX_WAIT cap is the hard ceiling: a burst is always flushed within it even if typing.stopped
-// never arrives — so the reply can never hang on a flaky typing indicator (the old failure mode).
-const BATCH_SETTLE_MS = Number(process.env.BATCH_SETTLE_MS || 1500);          // quiet needed after last activity before we process (the "1.5s check")
-const BATCH_MAX_WAIT_MS = Number(process.env.BATCH_MAX_WAIT_MS || 5000);      // hard cap from the first queued message; flush regardless of typing
+// Burst batching: a plain ROLLING window (message-driven; the user typing indicator is unreliable
+// so we don't use it). We wait BATCH_SETTLE_MS of quiet after the LAST message, and every new
+// message RESETS that window — so a whole burst is compiled and answered once, 5s after they stop.
+const BATCH_SETTLE_MS = Number(process.env.BATCH_SETTLE_MS || 5000);          // quiet after the last message before we process; resets on each new message
 const PAUSE_WHILE_TYPING = process.env.PAUSE_WHILE_TYPING === 'true';          // pause our send while the user is mid-typing (default OFF)
 const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send (only when PAUSE_WHILE_TYPING)
 const TYPING_CPM = Number(process.env.TYPING_CPM || 190);                      // chars/min for 2nd+ bubbles; 190 ≈ 38 WPM, the avg two-thumb phone typing speed (Aalto 37k-user study)
@@ -199,7 +196,6 @@ async function processPendingChat(chatId: string) {
   pending.isProcessing = true;
   try {
     const messagesToProcess = pending.messages.splice(0);
-    pending.firstQueuedAt = null;   // burst drained; the next message starts a fresh cap window
     if (messagesToProcess.length === 0) return;
 
     // Combine all queued messages into one agent prompt.
@@ -235,8 +231,8 @@ async function processPendingChat(chatId: string) {
   }
 }
 
-// ONE self-rescheduling timer per chat. Typing NEVER cancels it — the cap branch is the
-// guaranteed flush, so a missing typing.stopped can't hang the reply.
+// ONE self-rescheduling timer per chat. Purely message-driven — it does not consult the (flaky)
+// user typing indicator, so a reply is flushed reliably `BATCH_SETTLE_MS` after the last message.
 function scheduleTick(chatId: string, delayMs: number) {
   const pending = pendingChats.get(chatId);
   if (!pending) return;
@@ -252,13 +248,11 @@ function onTick(chatId: string) {
   if (pending.messages.length === 0) { pendingChats.delete(chatId); return; }
 
   const now = Date.now();
-  if (shouldFlush(pending, typingState.get(chatId), now, BATCH_SETTLE_MS, BATCH_MAX_WAIT_MS)) { void processPendingChat(chatId); return; }
+  if (shouldFlush(pending, now, BATCH_SETTLE_MS)) { void processPendingChat(chatId); return; }
 
-  // Not ready: re-arm, always bounded by the remaining cap so we never overshoot the hard ceiling.
-  const remCap = pending.firstQueuedAt != null ? BATCH_MAX_WAIT_MS - (now - pending.firstQueuedAt) : BATCH_SETTLE_MS;
+  // Not ready: re-arm for the time remaining in the (rolling) settle window.
   const remSettle = BATCH_SETTLE_MS - (now - pending.lastActivityAt);
-  const delay = isTypingFresh(chatId) ? Math.min(remCap, 300) : Math.min(remCap, Math.max(remSettle, 50));
-  scheduleTick(chatId, delay);
+  scheduleTick(chatId, Math.max(remSettle, 50));
 }
 
 interface SendBubbleOpts {
@@ -275,9 +269,10 @@ function typingDelayMs(text: string): number {
   return Math.min((chars / TYPING_CPM) * 60000, TYPING_DELAY_MAX_MS);
 }
 
-// Hold the typing indicator visible for `totalMs`, re-pinging it every TYPING_REFRESH_MS
-// so it never auto-expires into dead air. The bubble is sent right after this returns,
-// while the indicator is still up, so the gap between the dots and the message stays small.
+// Hold the typing indicator visible for `totalMs`, re-pinging it every TYPING_REFRESH_MS so it
+// never auto-expires into dead air, INCLUDING one final ping right before we return — so the dots
+// are guaranteed fresh at the exact moment the bubble is sent (no "dots vanish a couple seconds
+// before the message" gap).
 async function holdTyping(chatId: string, totalMs: number): Promise<void> {
   let waited = 0;
   await startTyping(chatId);
@@ -285,7 +280,7 @@ async function holdTyping(chatId: string, totalMs: number): Promise<void> {
     const chunk = Math.min(TYPING_REFRESH_MS, totalMs - waited);
     await sleep(chunk);
     waited += chunk;
-    if (waited < totalMs) await startTyping(chatId);
+    await startTyping(chatId);   // always re-ping, including on the final iteration before send
   }
 }
 
@@ -323,6 +318,10 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
     // Remember this bubble by its Linq id so a later inbound reply_to can be resolved
     // back to what Maria said. Fire-and-forget; never blocks the send.
     if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, bubbles[i]);
+    // Sending a message clears the recipient's typing dots. If MORE bubbles are coming, re-assert
+    // them immediately so there's no dark gap — the user sees "bubble → dots again" = more coming.
+    // After the last bubble we intentionally don't, so the dots clear (= done).
+    if (paced && !isLast) await startTyping(chatId);
   }
   if (opts.record !== false) await addMessage(chatId, 'assistant', bubbles.join(' '));
 }
@@ -571,7 +570,6 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
           chatId,
           messages: [],
           timer: null,
-          firstQueuedAt: null,
           lastActivityAt: 0,
           isProcessing: false,
           agentClient
@@ -583,29 +581,16 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
         from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service
       });
 
-      const now = Date.now();
-      pending.lastActivityAt = now;
-      if (pending.firstQueuedAt == null) pending.firstQueuedAt = now;   // start the cap window
-      // They just sent — they're not mid-typing THIS message anymore (a stale 'started' is cleared).
+      // Reset the rolling window to a fresh BATCH_SETTLE_MS from THIS message (no accumulation).
+      pending.lastActivityAt = Date.now();
+      // They just sent — they're not mid-typing THIS message anymore (feeds only waitForUserQuiet).
       setTyping(chatId, false);
       scheduleTick(chatId, BATCH_SETTLE_MS);
     },
-    // onTypingStarted — record it as activity and extend the settle, but NEVER cancel the timer
-    // (the cap branch must keep running so a missing 'stopped' can't hang the reply).
-    async (chatId) => {
-      setTyping(chatId, true);
-      const pending = pendingChats.get(chatId);
-      if (pending) {
-        pending.lastActivityAt = Date.now();
-        if (!pending.timer && pending.messages.length > 0 && !pending.isProcessing) scheduleTick(chatId, BATCH_SETTLE_MS);
-      }
-    },
-    // onTypingStopped — let the running tick flush after the settle window.
-    async (chatId) => {
-      setTyping(chatId, false);
-      const pending = pendingChats.get(chatId);
-      if (pending && !pending.timer && pending.messages.length > 0 && !pending.isProcessing) scheduleTick(chatId, BATCH_SETTLE_MS);
-    }
+    // Typing events feed ONLY the opt-in waitForUserQuiet send-pause. Batching deliberately ignores
+    // them (the indicator is unreliable), so these never touch the batch timer.
+    async (chatId) => { setTyping(chatId, true); },
+    async (chatId) => { setTyping(chatId, false); }
   );
 };
 
