@@ -1,9 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
+import { buildOpenRouterParams } from './openrouterRequest.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
-import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef, LlmProvider } from './types.js';
+import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
 
 const anthropic = new Anthropic();
 const openrouter = process.env.OPENROUTER_API_KEY
@@ -103,43 +104,14 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
 }
 
 // --- OpenRouter (OpenAI-compatible) --------------------------------------
-function toOpenRouterContent(content: string | LlmContentBlock[]): OpenAI.Chat.Completions.ChatCompletionContentPart[] | string {
-  if (typeof content === 'string') return content;
-  const parts: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [];
-  for (const b of content) {
-    if (b.type === 'text') parts.push({ type: 'text', text: b.text });
-    else if (b.type === 'image') parts.push({ type: 'image_url', image_url: { url: b.url } });
-    // document/PDF blocks are dropped on the OpenRouter fallback (Anthropic-only feature)
-    else parts.push({ type: 'text', text: '[a PDF attachment could not be processed on the fallback provider]' });
-  }
-  return parts;
-}
-
-function toOpenRouterTools(tools: LlmToolDef[]): OpenAI.Chat.Completions.ChatCompletionTool[] {
-  return tools.map(t => ({
-    type: 'function',
-    function: { name: t.name, description: t.description, parameters: t.inputSchema },
-  }));
-}
-
+// Request shaping (content/tool mapping, web_search server tool, PDF file-parser plugin) lives in
+// the pure, unit-tested ./openrouterRequest module. Here we only make the call + parse the reply.
 async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   if (!openrouter) throw new Error('OPENROUTER_API_KEY not configured (fallback unavailable)');
-  const model = req.modelOverride || MODELS[req.role].openrouter;
-  if (req.enableWebSearch) console.warn(`[llm] web_search dropped on OpenRouter (Anthropic-only) for role=${req.role}`);
+  const params = buildOpenRouterParams(req);
+  const model = params.model;
 
-  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
-  if (req.system) messages.push({ role: 'system', content: req.system });
-  for (const m of req.messages) {
-    messages.push({ role: m.role, content: toOpenRouterContent(m.content) } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
-  }
-
-  const resp = await openrouter.chat.completions.create({
-    model,
-    max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
-    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-    messages,
-    ...(req.tools?.length ? { tools: toOpenRouterTools(req.tools) } : {}),
-  });
+  const resp = await openrouter.chat.completions.create(params);
 
   const choice = resp.choices[0];
   const toolCalls: LlmResult['toolCalls'] = [];

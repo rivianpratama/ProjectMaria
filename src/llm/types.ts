@@ -33,7 +33,7 @@ export interface LlmRequest {
   tools?: LlmToolDef[];
   maxTokens?: number;
   temperature?: number;
-  enableWebSearch?: boolean; // Anthropic-only; dropped when the call runs on OpenRouter
+  enableWebSearch?: boolean; // Anthropic native web_search OR OpenRouter's openrouter:web_search server tool
   webSearchMaxUses?: number; // cap searches per request when enableWebSearch (Anthropic web_search max_uses)
   modelOverride?: string;
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default

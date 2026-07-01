@@ -45,16 +45,24 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 // deployments are unchanged. Set a role to `openrouter` to run it on an OpenRouter model
 // (its <ROLE>_MODEL_OPENROUTER slug); Anthropic then becomes that role's fallback.
 // NOTE: web search (Ops) and PDF reading are Anthropic-only and silently degrade off it.
-function parseProvider(raw: string | undefined): LlmProvider {
-  return (raw || '').trim().toLowerCase() === 'openrouter' ? 'openrouter' : 'anthropic';
+// A non-empty value that is neither provider is a typo — warn and default to anthropic
+// rather than silently swallowing it.
+function parseProvider(envName: string): LlmProvider {
+  const raw = process.env[envName];
+  const v = (raw || '').trim().toLowerCase();
+  if (v === 'openrouter') return 'openrouter';
+  if (v !== '' && v !== 'anthropic') {
+    console.warn(`[llm] ${envName}="${raw}" is not 'anthropic' or 'openrouter' — defaulting to anthropic`);
+  }
+  return 'anthropic';
 }
 
 export const PROVIDERS: Record<LlmRole, LlmProvider> = {
-  convo: parseProvider(process.env.CONVO_PROVIDER),
-  ops: parseProvider(process.env.OPS_PROVIDER),
-  classify: parseProvider(process.env.CLASSIFY_PROVIDER),
-  autonome: parseProvider(process.env.AUTONOME_PROVIDER),
-  judge: parseProvider(process.env.JUDGE_PROVIDER),
+  convo: parseProvider('CONVO_PROVIDER'),
+  ops: parseProvider('OPS_PROVIDER'),
+  classify: parseProvider('CLASSIFY_PROVIDER'),
+  autonome: parseProvider('AUTONOME_PROVIDER'),
+  judge: parseProvider('JUDGE_PROVIDER'),
 };
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to
