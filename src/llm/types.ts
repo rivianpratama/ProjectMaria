@@ -1,6 +1,7 @@
 // Provider-neutral LLM shapes so agents never import SDK types directly.
 
 export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge';
+export type LlmProvider = 'anthropic' | 'openrouter';
 
 export interface LlmTextBlock { type: 'text'; text: string }
 export interface LlmImageBlock { type: 'image'; url: string; mimeType?: string }
@@ -32,9 +33,10 @@ export interface LlmRequest {
   tools?: LlmToolDef[];
   maxTokens?: number;
   temperature?: number;
-  enableWebSearch?: boolean; // Anthropic-only; dropped on OpenRouter fallback
+  enableWebSearch?: boolean; // Anthropic-only; dropped when the call runs on OpenRouter
   webSearchMaxUses?: number; // cap searches per request when enableWebSearch (Anthropic web_search max_uses)
   modelOverride?: string;
+  providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
   trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
 }
 
@@ -57,7 +59,7 @@ export interface LlmResult {
   text: string | null;
   toolCalls: LlmToolCall[];
   stopReason: string | null;
-  provider: 'anthropic' | 'openrouter';
+  provider: LlmProvider;
   model: string;
   usage?: LlmUsage;          // optional: not every provider path reports usage
 }

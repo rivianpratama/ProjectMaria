@@ -1,7 +1,8 @@
-import type { LlmRole } from './types.js';
+import type { LlmRole, LlmProvider } from './types.js';
 
-// Role -> provider model id. Anthropic primary, OpenRouter fallback/swap.
-// EVERY slot is overridable from .env so models can be tuned without code changes.
+// Role -> the model slug on each provider. EVERY slot is overridable from .env so models
+// can be tuned without code changes. Which provider runs FIRST for a role is set by
+// PROVIDERS (below); the other provider is the automatic transient-error fallback.
 // Confirm live slugs before shipping.
 export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> = {
   convo: {
@@ -39,3 +40,28 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   autonome: 400,
   judge: 800, // structured verdict (tool call) + a short voiced surfacing message
 };
+
+// Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
+// deployments are unchanged. Set a role to `openrouter` to run it on an OpenRouter model
+// (its <ROLE>_MODEL_OPENROUTER slug); Anthropic then becomes that role's fallback.
+// NOTE: web search (Ops) and PDF reading are Anthropic-only and silently degrade off it.
+function parseProvider(raw: string | undefined): LlmProvider {
+  return (raw || '').trim().toLowerCase() === 'openrouter' ? 'openrouter' : 'anthropic';
+}
+
+export const PROVIDERS: Record<LlmRole, LlmProvider> = {
+  convo: parseProvider(process.env.CONVO_PROVIDER),
+  ops: parseProvider(process.env.OPS_PROVIDER),
+  classify: parseProvider(process.env.CLASSIFY_PROVIDER),
+  autonome: parseProvider(process.env.AUTONOME_PROVIDER),
+  judge: parseProvider(process.env.JUDGE_PROVIDER),
+};
+
+// Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to
+// Anthropic at call time, which can mask a config typo. Warn once at boot.
+if (!process.env.OPENROUTER_API_KEY) {
+  const orphaned = (Object.keys(PROVIDERS) as LlmRole[]).filter(r => PROVIDERS[r] === 'openrouter');
+  if (orphaned.length) {
+    console.warn(`[llm] ${orphaned.join(', ')} set to provider=openrouter but OPENROUTER_API_KEY is unset — these will fall back to Anthropic`);
+  }
+}

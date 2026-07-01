@@ -1,9 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { MODELS, MAX_TOKENS } from './models.js';
+import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
-import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef } from './types.js';
+import type { LlmRequest, LlmResult, LlmContentBlock, LlmMessage, LlmToolDef, LlmProvider } from './types.js';
 
 const anthropic = new Anthropic();
 const openrouter = process.env.OPENROUTER_API_KEY
@@ -125,7 +125,7 @@ function toOpenRouterTools(tools: LlmToolDef[]): OpenAI.Chat.Completions.ChatCom
 async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   if (!openrouter) throw new Error('OPENROUTER_API_KEY not configured (fallback unavailable)');
   const model = req.modelOverride || MODELS[req.role].openrouter;
-  if (req.enableWebSearch) console.warn('[llm] web_search dropped on OpenRouter fallback (Anthropic-only)');
+  if (req.enableWebSearch) console.warn(`[llm] web_search dropped on OpenRouter (Anthropic-only) for role=${req.role}`);
 
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
   if (req.system) messages.push({ role: 'system', content: req.system });
@@ -163,19 +163,28 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   };
 }
 
+function runOn(provider: LlmProvider, req: LlmRequest): Promise<LlmResult> {
+  return provider === 'openrouter' ? callOpenRouter(req) : callAnthropic(req);
+}
+
 /**
- * Single entry point used by both agents. Anthropic primary; on a transient
- * failure, falls back to OpenRouter when configured.
+ * Single entry point used by every agent. Each role has a PRIMARY provider (its <ROLE>_PROVIDER,
+ * default Anthropic); on a transient failure it falls back to the OTHER provider when that one is
+ * usable. Anthropic is always usable (required to boot); OpenRouter only when its key is set.
  */
 export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   const start = Date.now();
+  const primary: LlmProvider = req.providerOverride ?? PROVIDERS[req.role];
+  const fallback: LlmProvider = primary === 'openrouter' ? 'anthropic' : 'openrouter';
+  const fallbackUsable = fallback === 'anthropic' || !!openrouter;
+
   let result: LlmResult;
   try {
-    result = await callAnthropic(req);
+    result = await runOn(primary, req);
   } catch (err) {
-    if (openrouter && shouldFallback(err)) {
-      console.warn(`[llm] Anthropic call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to OpenRouter`);
-      result = await callOpenRouter(req);
+    if (fallbackUsable && shouldFallback(err)) {
+      console.warn(`[llm] ${primary} call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to ${fallback}`);
+      result = await runOn(fallback, req);
     } else {
       record({
         type: 'llm', role: req.role, label: req.trace?.label,
