@@ -16,6 +16,8 @@ import { ensureChatId } from './db/repositories/memory.js';
 import { markOpsStart } from './state/opsCoordination.js';
 import { withChatLock } from './state/sendQueue.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
+import { mergeBurst } from './state/burstMerge.js';
+import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
@@ -207,28 +209,25 @@ async function processPendingChat(chatId: string) {
     const messagesToProcess = pending.messages.splice(0);
     if (messagesToProcess.length === 0) return;
 
-    // Combine all queued messages into one agent prompt.
-    const combinedText = messagesToProcess.map(m => m.text).filter(Boolean).join('\n\n');
-    const combinedImages = messagesToProcess.flatMap(m => m.images);
-    const combinedAudio = messagesToProcess.flatMap(m => m.audio);
-    const lastMsg = messagesToProcess[messagesToProcess.length - 1];
-    // Only ONE reply-target / effect can survive a combined burst — take the EARLIEST non-null so a
-    // thread-reply or iMessage effect the user attached to the FIRST burst message isn't silently lost.
-    const incomingReplyTo = messagesToProcess.find(m => m.incomingReplyTo)?.incomingReplyTo;
-    const incomingEffect = messagesToProcess.find(m => m.incomingEffect)?.incomingEffect;
+    // Combine the queued burst into ONE agent turn. mergeBurst keeps the per-message ids + numbered
+    // manifest (older code discarded everything but the last id) so each outgoing bubble can thread
+    // back to the specific incoming message it answers.
+    const merged = mergeBurst(messagesToProcess);
 
     console.log(`[main] Processing ${messagesToProcess.length} queued message${messagesToProcess.length === 1 ? '' : 's'} as one prompt`);
     await processMessage(
       pending.agentClient,
       chatId,
-      lastMsg.from,
-      combinedText,
-      lastMsg.messageId,
-      combinedImages,
-      combinedAudio,
-      incomingEffect,
-      incomingReplyTo,
-      lastMsg.service
+      merged.from,
+      merged.combinedText,
+      merged.lastMessageId,
+      merged.images,
+      merged.audio,
+      merged.incomingEffect,
+      merged.incomingReplyTo,
+      merged.service,
+      merged.incomingMessageIds,
+      merged.manifest,
     );
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
@@ -267,7 +266,8 @@ function onTick(chatId: string) {
 
 interface SendBubbleOpts {
   effectForLast?: MessageEffect;  // an iMessage effect attaches only to the final text bubble
-  replyToFirst?: ReplyTo;         // thread-reply attaches only to the first bubble
+  replyToFirst?: ReplyTo;         // thread-reply attaches only to the first bubble (fallback when no targets)
+  targets?: (ReplyTo | undefined)[]; // per-bubble native-reply targets, aligned by bubble index (overrides replyToFirst)
   record?: boolean;               // append the joined text to history (default true)
   paced?: boolean;                // simulate typing between bubbles (default true). false = send now (critical alerts)
 }
@@ -305,35 +305,50 @@ async function holdTyping(chatId: string, totalMs: number): Promise<void> {
 async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbleOpts = {}): Promise<void> {
   if (rawBubbles.length === 0) return;
   // Hard guardrail: this is the single send path for EVERY user-facing bubble (live reply,
-  // Ops follow-up, sweeper, post-OAuth). Scrub internal tool names here so nothing — not a
-  // model slip, not the composer-failure path that falls back to Ops' raw summary — can ever
-  // leak them to the user. Inter-agent text (meta-prompts to Ops) never passes through here.
-  const bubbles = rawBubbles.map(redactInternalTools);
+  // Ops follow-up, sweeper, post-OAuth). Per bubble we (1) strip any `[[re:N]]` reply-routing tag
+  // — a backstop so a model slip from ANY agent can never leak it, even when targets aren't supplied
+  // — and (2) scrub internal tool names, so nothing (a model slip, or the composer-failure path that
+  // falls back to Ops' raw summary) can ever reach the user. A bubble that is empty after stripping
+  // (e.g. it was only a tag) is dropped so we never POST blank text to Linq. Inter-agent text
+  // (meta-prompts to Ops) never passes through here. `targets` (aligned to rawBubbles by index) gives
+  // each surviving bubble its own native reply target; without it we fall back to replyToFirst.
+  const prepared: { text: string; replyTo?: ReplyTo }[] = [];
+  for (let i = 0; i < rawBubbles.length; i++) {
+    const stripped = stripReplyTag(rawBubbles[i]);
+    if (stripped !== rawBubbles[i]) console.warn('[guardrail] stripped a reply-routing tag from a user-facing bubble');
+    const text = redactInternalTools(stripped);
+    if (!text) continue;
+    const replyTo = opts.targets?.[i] ?? (i === 0 ? opts.replyToFirst : undefined);
+    prepared.push({ text, replyTo });
+  }
+  if (prepared.length === 0) return;
+
   const paced = opts.paced !== false;
-  for (let i = 0; i < bubbles.length; i++) {
+  for (let i = 0; i < prepared.length; i++) {
+    const { text, replyTo } = prepared[i];
     if (paced) {
       await waitForUserQuiet(chatId);
       // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
       // (the first included), refreshed so it never lapses into dead air, then send.
-      await holdTyping(chatId, typingDelayMs(bubbles[i]));
+      await holdTyping(chatId, typingDelayMs(text));
       await waitForUserQuiet(chatId);
     }
-    const isLast = i === bubbles.length - 1;
+    const isLast = i === prepared.length - 1;
     const sent = await sendMessage(
       chatId,
-      bubbles[i],
+      text,
       isLast ? opts.effectForLast : undefined,
-      i === 0 ? opts.replyToFirst : undefined,
+      replyTo,
     );
     // Remember this bubble by its Linq id so a later inbound reply_to can be resolved
     // back to what Maria said. Fire-and-forget; never blocks the send.
-    if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, bubbles[i]);
+    if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, text);
     // Sending a message clears the recipient's typing dots. If MORE bubbles are coming, re-assert
     // them immediately so there's no dark gap — the user sees "bubble → dots again" = more coming.
     // After the last bubble we intentionally don't, so the dots clear (= done).
     if (paced && !isLast) await startTyping(chatId);
   }
-  if (opts.record !== false) await addMessage(chatId, 'assistant', bubbles.join(' '));
+  if (opts.record !== false) await addMessage(chatId, 'assistant', prepared.map(p => p.text).join(' '));
 }
 
 /**
@@ -342,13 +357,17 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
  * a live reply. A `priority: 'critical'` alert (suspected fraud) BYPASSES the queue and the typing
  * pacing so it can't be stuck for tens of seconds behind a long chatty reply.
  */
-async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
+async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; replyToAll?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
   const bubbles = splitIntoBubbles(text);
+  // replyToAll threads EVERY bubble to the same message (the Composer's late reply answers one
+  // original question, so each of its bubbles quotes that question). replyToFirst stays the
+  // single-first-bubble fallback for other callers (post-OAuth, autonome, judge).
+  const targets = opts.replyToAll ? bubbles.map(() => opts.replyToAll) : undefined;
   if (opts.priority === 'critical') {
-    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, paced: false });
+    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, targets, paced: false });
     return;
   }
-  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo }));
+  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, targets }));
 }
 
 /** Re-run a request after Gmail connects (the OAuth callback fires this). */
@@ -372,7 +391,7 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
 }
 
 // The core processing logic extracted from the webhook handler
-async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService) {
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = []) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -448,6 +467,9 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     service,
     incomingMessageId: messageId,
     repliedToText,
+    // On a burst (2+ text-bearing messages), hand the model the numbered manifest so it can tag
+    // each bubble [[re:N]] with the message it answers. Omitted for a single message (no tagging).
+    burstManifest: manifest.length > 1 ? manifest : undefined,
   });
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);
@@ -498,22 +520,31 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[main] Agent saved user info without text response (no auto-ack)`);
   }
 
-  if (finalText || generatedImage || groupChatIcon) {
-    // Split into separate chat bubbles (on --- / newlines / sentence punctuation).
-    const messages = finalText ? splitIntoBubbles(finalText) : [];
+  // Per-bubble native reply threading. In a burst the model tags each bubble [[re:N]]; resolve those
+  // to the specific incoming message ids so each answer quotes the text it belongs to. On a single
+  // message, thread only when they tapped reply on an earlier bubble (that's the clarifying context).
+  const isBurst = incomingMessageIds.length > 1;
+  const tappedReplyTo = incomingReplyTo ? { message_id: messageId } : undefined;
 
-    // If the incoming message was a reply, continue the thread by replying to that message
-    const replyTo = incomingReplyTo ? { message_id: messageId } : undefined;
+  if (finalText || generatedImage || groupChatIcon) {
+    // Split into bubbles, strip the routing tags, and compute each bubble's native-reply target.
+    const { bubbles, targets } = finalText
+      ? resolveOutboundBubbles(splitIntoBubbles(finalText), incomingMessageIds, { isBurst, tappedReplyTo })
+      : { bubbles: [] as string[], targets: [] as (ReplyTo | undefined)[] };
+
+    // If we're delegating, thread the LATE Ops follow-up to the message that actually asked (the
+    // first holding bubble's resolved target), not the last burst message (which may be a "thanks").
+    if (delegatedTask && targets[0]?.message_id) delegatedTask.replyToMessageId = targets[0].message_id;
 
     // Send text messages first (before generating image). The Convo client already
     // recorded the assistant turn, so don't double-record here (record: false).
-    if (messages.length > 0) {
-      await sendBubbles(chatId, messages, {
+    if (bubbles.length > 0) {
+      await sendBubbles(chatId, bubbles, {
         effectForLast: !generatedImage ? (effect ?? undefined) : undefined,
-        replyToFirst: replyTo,
+        targets,
         record: false,
       });
-      console.log(`[timing] sendMessage (${messages.length} text msg${messages.length !== 1 ? 's' : ''}): ${Date.now() - start}ms`);
+      console.log(`[timing] sendMessage (${bubbles.length} text msg${bubbles.length !== 1 ? 's' : ''}): ${Date.now() - start}ms`);
     }
 
     // Now generate and send image if requested
@@ -547,7 +578,8 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       }
     }
 
-    const extras = [effect && 'effect', replyTo && 'thread', generatedImage && 'image', groupChatIcon && 'icon', removeMember && 'removeMember'].filter(Boolean).join(', ');
+    const threaded = tappedReplyTo || targets.some(Boolean);
+    const extras = [effect && 'effect', threaded && 'thread', generatedImage && 'image', groupChatIcon && 'icon', removeMember && 'removeMember'].filter(Boolean).join(', ');
     console.log(`[timing] total: ${Date.now() - start}ms (${extras || 'text only'})`);
   } else if (reaction) {
     console.log(`[main] Reaction-only response (saved to history for context)`);

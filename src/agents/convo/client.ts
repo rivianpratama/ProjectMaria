@@ -24,6 +24,7 @@ import {
   addUserFact, clearUserProfile, UserProfile, StoredMessage,
 } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
+import { stripReplyTag } from '../../state/replyThreading.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
 
@@ -43,6 +44,9 @@ export interface ChatContext {
   service?: MessageService;
   incomingMessageId?: string;  // the inbound message id, so a delegated follow-up can thread back to it
   repliedToText?: string;      // if the user tapped reply on an earlier Maria bubble, the text of that bubble
+  // On a burst (2+ text messages this turn), the numbered messages so the model can tag each bubble
+  // [[re:N]] with the one it answers. Undefined for a single message (no per-bubble tagging).
+  burstManifest?: { text: string; handle: string }[];
 }
 
 export interface ImageInput { url: string; mimeType: string }
@@ -242,6 +246,17 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
   if (chatContext?.repliedToText) {
     const snippet = chatContext.repliedToText.length > 200 ? `${chatContext.repliedToText.slice(0, 200)}…` : chatContext.repliedToText;
     prompt += `\n\n## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.`;
+  }
+
+  // Burst: hand the model the numbered incoming messages and require a [[re:N]] tag on EVERY bubble so
+  // each answer natively quotes the exact text it belongs to (see "Which incoming message each bubble
+  // answers" in Context.md). Injected only on a real burst; a single message never gets a tag.
+  if (chatContext?.burstManifest && chatContext.burstManifest.length > 1) {
+    const isGroup = chatContext.isGroupChat;
+    const lines = chatContext.burstManifest
+      .map((m, i) => `[msg ${i + 1}] ${isGroup && m.handle ? `${m.handle}: ` : ''}${m.text}`)
+      .join('\n');
+    prompt += `\n\n## They sent several texts this turn — tag EVERY bubble (CRITICAL)\nHere are their ${chatContext.burstManifest.length} messages, numbered:\n${lines}\n\nStart EVERY bubble with a \`[[re:N]]\` tag, where N is the number of the message that bubble answers. The app turns that tag into a native quote of that message, so they always see which text you're replying to. The tag is stripped before sending — it is NEVER shown to them, and never counts toward your word limit. One tag per bubble. If a bubble is a general reaction, tag it to the message it most naturally follows. Never write the reference in words ("you asked about X") — the quote does that. Still lead each bubble with the thing itself.`;
   }
 
   if (chatContext?.service) {
@@ -498,12 +513,17 @@ export async function chat(
     // meta-prompt to Ops is a separate field and is intentionally NOT scrubbed.
     if (textResponse) textResponse = redactInternalTools(textResponse);
 
-    // Hand the composer the exact holding line we're sending, so its follow-up continues straight
-    // from it (one seamless thread, not a fresh reply). Captured post-redaction = what the agent sees.
-    if (delegatedTask && textResponse) delegatedTask.holdingText = textResponse;
+    // The [[re:N]] routing tags must SURVIVE in the returned text (index.ts maps them to inbound
+    // message ids to thread each bubble), but must never pollute what we STORE — history, the holding
+    // line the composer continues from, and the dossier — so strip them for those uses only.
+    const cleanForRecord = textResponse ? stripReplyTag(textResponse) : textResponse;
 
-    if (textResponse) {
-      const historyMessage = textResponse.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(Boolean).join(' ');
+    // Hand the composer the exact holding line we're sending, so its follow-up continues straight
+    // from it (one seamless thread, not a fresh reply). Tag-free = what the user actually sees.
+    if (delegatedTask && cleanForRecord) delegatedTask.holdingText = cleanForRecord;
+
+    if (cleanForRecord) {
+      const historyMessage = cleanForRecord.split(/(?:---|[\r\n]+)/).map(m => m.trim()).filter(Boolean).join(' ');
       const holdingAt = await addMessage(chatId, 'assistant', historyMessage);
       // Stamp the holding line's canonical timestamp on the task (single-clock). The composer uses
       // it to find messages the user sends WHILE Ops runs, so the late reply can nod to them.
@@ -521,7 +541,7 @@ export async function chat(
     if (handle) {
       const recent: StoredMessage[] = [...history];
       if (textToSend) recent.push({ role: 'user', content: textToSend, handle });
-      if (textResponse) recent.push({ role: 'assistant', content: textResponse });
+      if (cleanForRecord) recent.push({ role: 'assistant', content: cleanForRecord });
       void updateDossier(handle, recent);
     }
 
