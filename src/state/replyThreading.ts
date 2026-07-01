@@ -39,23 +39,28 @@ export function parseReplyTag(segment: string): { index: number | null; text: st
 }
 
 export interface ResolveOpts {
-  // True when the user sent 2+ messages this turn: every bubble threads to the message it answers.
+  // True when the user sent 2+ text messages this turn (per-bubble [[re:N]] tags drive the quoting).
   isBurst: boolean;
-  // When the user tapped reply on a past/non-latest bubble: the target their reply threads back to.
-  tappedReplyTo?: ReplyTo;
+  // Single-message turns: quote this on the FIRST bubble to anchor context, then flow. Set when the
+  // user tapped reply on an earlier bubble, OR when the reply is "gapped" — Maria already sent other
+  // bubbles between the user's message and this reply (e.g. a late/leftover message answered only
+  // after a prior burst reply went out), so a bare reply would look detached from the message it answers.
+  anchorFirstTo?: ReplyTo;
 }
 
 /**
  * Turn the raw split segments of a reply into the bubbles we actually send plus their per-bubble
- * native-reply targets, applying the WHEN-rule and all the fallbacks in ONE place.
+ * native-reply targets. Quoting is SPARSE and natural: a person quotes the one message they're
+ * picking up, then just keeps typing — they don't quote every bubble.
  *
  * - Tags are stripped; a segment that is ONLY a tag (e.g. the model put `[[re:1]]` on its own line)
  *   carries its index onto the NEXT content bubble and is itself dropped — so an accidental newline
  *   between the tag and its text still threads correctly instead of silently misfiring.
- * - Burst: a bubble tagged with a valid N threads to that message; an untagged/out-of-range bubble
- *   falls back to the tapped-reply target if present, else the LAST incoming message (so no burst
- *   bubble is ever left unthreaded — the user's "every bubble" rule).
- * - Single message: tags are ignored; thread only when the user tapped reply, else clean (undefined).
+ * - Burst: ONLY the bubbles the model actually tagged carry a native quote (to the tagged message).
+ *   Untagged bubbles — and tags that don't resolve to a real message — send clean, unthreaded. The
+ *   model is instructed to tag only where a quote genuinely clarifies which message it's answering.
+ * - Single message: tags are ignored; when `anchorFirstTo` is set (tapped reply, or a gapped reply),
+ *   only the FIRST bubble anchors to that message, the rest flow naturally. Otherwise all clean.
  * - An index that maps to no real incoming id never produces a bogus/empty message_id.
  */
 export function resolveOutboundBubbles(
@@ -66,14 +71,13 @@ export function resolveOutboundBubbles(
   const bubbles: string[] = [];
   const targets: (ReplyTo | undefined)[] = [];
   let pendingIndex: number | null = null; // from a tag-only segment, applied to the next content bubble
+  let firstAnchored = false;              // single-message: anchor only the FIRST bubble, then flow
 
   const idFor = (index: number | null): ReplyTo | undefined => {
     if (index == null) return undefined;
     const id = incomingMessageIds[index - 1]; // 1-based
     return id ? { message_id: id } : undefined;
   };
-  const lastId = incomingMessageIds.length ? incomingMessageIds[incomingMessageIds.length - 1] : undefined;
-  const lastTarget: ReplyTo | undefined = lastId ? { message_id: lastId } : undefined;
 
   for (const seg of segments) {
     const { index, text } = parseReplyTag(seg);
@@ -84,9 +88,15 @@ export function resolveOutboundBubbles(
     const effIndex = index ?? pendingIndex;
     pendingIndex = null;
 
-    const target = opts.isBurst
-      ? (idFor(effIndex) ?? opts.tappedReplyTo ?? lastTarget) // burst: always thread to something recent
-      : opts.tappedReplyTo;                                    // single: thread only when they tapped reply
+    let target: ReplyTo | undefined;
+    if (opts.isBurst) {
+      // Only quote the bubbles the model deliberately tagged; untagged ones keep typing, unthreaded.
+      target = idFor(effIndex);
+    } else if (opts.anchorFirstTo && !firstAnchored) {
+      // Single message: quote it once on the first bubble to anchor context, then flow naturally.
+      target = opts.anchorFirstTo;
+      firstAnchored = true;
+    }
 
     bubbles.push(text);
     targets.push(target);

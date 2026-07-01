@@ -41,6 +41,17 @@ test('takes the EARLIEST non-null reply-target / effect across the burst', () =>
   assert.deepEqual(r.incomingEffect, { type: 'bubble', name: 'slam' }); // only m2 had one
 });
 
+test('earliestReceivedAt is the min arrival time (or 0 when none are stamped)', () => {
+  const withTimes = mergeBurst([
+    msg({ text: 'a', messageId: 'm1', receivedAt: 5000 }),
+    msg({ text: 'b', messageId: 'm2', receivedAt: 4000 }),
+    msg({ text: 'c', messageId: 'm3', receivedAt: 7000 }),
+  ]);
+  assert.equal(withTimes.earliestReceivedAt, 4000);
+  const noTimes = mergeBurst([msg({ text: 'a', messageId: 'm1' })]);
+  assert.equal(noTimes.earliestReceivedAt, 0);
+});
+
 test('a text-less (media-only) message is excluded from the manifest/ids but its media survives', () => {
   const r = mergeBurst([
     msg({ text: 'real ask', messageId: 'm1' }),

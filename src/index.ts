@@ -109,6 +109,7 @@ interface PendingMessage {
   incomingEffect?: MessageEffect;
   incomingReplyTo?: ReplyTo;
   service?: MessageService;
+  receivedAt: number;   // epoch ms this message was enqueued — used for reply-gap detection
 }
 
 // Reaction shape used by the Linq sendReaction call.
@@ -146,6 +147,10 @@ interface PendingChat {
 }
 
 const pendingChats = new Map<string, PendingChat>();
+// When Maria last sent a bubble to each chat (epoch ms). A reply is "gapped" — and so needs a native
+// quote to stay connected to the message it answers — when that message arrived BEFORE this time
+// (i.e. Maria has since sent other bubbles, e.g. a burst reply, that now sit between them in the UI).
+const lastAssistantSentAt = new Map<string, number>();
 // SINGLE source of truth for "is the user typing", with the time it was last set so a stale
 // 'started' (no matching 'stopped' — common on iMessage) self-expires. Lives outside PendingChat
 // so it also survives between batches (waitForUserQuiet reads it during sends).
@@ -228,6 +233,7 @@ async function processPendingChat(chatId: string) {
       merged.service,
       merged.incomingMessageIds,
       merged.manifest,
+      merged.earliestReceivedAt,
     );
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
@@ -348,6 +354,9 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
     // After the last bubble we intentionally don't, so the dots clear (= done).
     if (paced && !isLast) await startTyping(chatId);
   }
+  // Mark when Maria last spoke here, so a later message answered after these bubbles is treated as
+  // "gapped" and gets a quote to stay connected to it.
+  lastAssistantSentAt.set(chatId, Date.now());
   if (opts.record !== false) await addMessage(chatId, 'assistant', prepared.map(p => p.text).join(' '));
 }
 
@@ -357,17 +366,15 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
  * a live reply. A `priority: 'critical'` alert (suspected fraud) BYPASSES the queue and the typing
  * pacing so it can't be stuck for tens of seconds behind a long chatty reply.
  */
-async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; replyToAll?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
+async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
   const bubbles = splitIntoBubbles(text);
-  // replyToAll threads EVERY bubble to the same message (the Composer's late reply answers one
-  // original question, so each of its bubbles quotes that question). replyToFirst stays the
-  // single-first-bubble fallback for other callers (post-OAuth, autonome, judge).
-  const targets = opts.replyToAll ? bubbles.map(() => opts.replyToAll) : undefined;
+  // replyToFirst quotes only the FIRST bubble (the Composer's late reply anchors to the original
+  // question on its first line, then flows naturally — a person doesn't re-quote every bubble).
   if (opts.priority === 'critical') {
-    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, targets, paced: false });
+    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, paced: false });
     return;
   }
-  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, targets }));
+  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo }));
 }
 
 /** Re-run a request after Gmail connects (the OAuth callback fires this). */
@@ -391,7 +398,7 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
 }
 
 // The core processing logic extracted from the webhook handler
-async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = []) {
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -522,19 +529,27 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // Per-bubble native reply threading. In a burst the model tags each bubble [[re:N]]; resolve those
   // to the specific incoming message ids so each answer quotes the text it belongs to. On a single
-  // message, thread only when they tapped reply on an earlier bubble (that's the clarifying context).
+  // message we anchor the FIRST bubble to it (then flow) only when it needs it: they tapped reply, OR
+  // the reply is "gapped" — Maria already sent bubbles after this message arrived (e.g. a burst reply
+  // to earlier messages), so those now sit between it and this reply and a bare reply would look detached.
   const isBurst = incomingMessageIds.length > 1;
-  const tappedReplyTo = incomingReplyTo ? { message_id: messageId } : undefined;
+  const gapped = earliestReceivedAt > 0 && (lastAssistantSentAt.get(chatId) ?? 0) > earliestReceivedAt;
+  const anchorFirstTo = (incomingReplyTo || gapped) ? { message_id: messageId } : undefined;
 
   if (finalText || generatedImage || groupChatIcon) {
     // Split into bubbles, strip the routing tags, and compute each bubble's native-reply target.
     const { bubbles, targets } = finalText
-      ? resolveOutboundBubbles(splitIntoBubbles(finalText), incomingMessageIds, { isBurst, tappedReplyTo })
+      ? resolveOutboundBubbles(splitIntoBubbles(finalText), incomingMessageIds, { isBurst, anchorFirstTo })
       : { bubbles: [] as string[], targets: [] as (ReplyTo | undefined)[] };
 
-    // If we're delegating, thread the LATE Ops follow-up to the message that actually asked (the
-    // first holding bubble's resolved target), not the last burst message (which may be a "thanks").
-    if (delegatedTask && targets[0]?.message_id) delegatedTask.replyToMessageId = targets[0].message_id;
+    // If we're delegating, thread the LATE Ops follow-up to the message that actually asked, not the
+    // last burst message (which may be a "thanks"). Prefer the message a holding bubble quoted; else,
+    // in a burst, default to the FIRST message (the substantive ask usually leads).
+    if (delegatedTask) {
+      const quoted = targets.find(t => t?.message_id)?.message_id;
+      if (quoted) delegatedTask.replyToMessageId = quoted;
+      else if (isBurst && incomingMessageIds.length) delegatedTask.replyToMessageId = incomingMessageIds[0];
+    }
 
     // Send text messages first (before generating image). The Convo client already
     // recorded the assistant turn, so don't double-record here (record: false).
@@ -578,7 +593,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       }
     }
 
-    const threaded = tappedReplyTo || targets.some(Boolean);
+    const threaded = anchorFirstTo || targets.some(Boolean);
     const extras = [effect && 'effect', threaded && 'thread', generatedImage && 'image', groupChatIcon && 'icon', removeMember && 'removeMember'].filter(Boolean).join(', ');
     console.log(`[timing] total: ${Date.now() - start}ms (${extras || 'text only'})`);
   } else if (reaction) {
@@ -620,7 +635,7 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
 
       const pending = pendingChats.get(chatId)!;
       pending.messages.push({
-        from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service
+        from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service, receivedAt: Date.now()
       });
 
       // Reset the rolling window from THIS message; its length grows with the burst size (5s, 6s, …).

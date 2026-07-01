@@ -59,7 +59,7 @@ async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<v
   }
 }
 
-export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo; replyToAll?: ReplyTo }) => Promise<void>;
+export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
 
 // What this turn actually is, from the agent's point of view (never the machinery's):
 // a real answer to hand over, a request that needs their Gmail, or a look that came back
@@ -228,10 +228,10 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     }
 
     const text = await composeFollowUp(result, task, moment);
-    // Anchor the out-of-band answer to the user's original question. The Composer answers ONE question,
-    // so EVERY bubble threads to it (replyToAll) — each bubble natively quotes the message that asked,
-    // never a trailing "thanks". replyToMessageId was set to the message the holding line replied to.
-    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyToAll: { message_id: task.replyToMessageId } } : undefined);
+    // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively quotes
+    // the message that asked (replyToMessageId was set to that, never a trailing "thanks"), then the
+    // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
+    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {

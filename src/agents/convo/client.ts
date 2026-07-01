@@ -248,15 +248,15 @@ function buildSystemPrompt(chatContext: ChatContext | undefined, gmailConnected:
     prompt += `\n\n## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.`;
   }
 
-  // Burst: hand the model the numbered incoming messages and require a [[re:N]] tag on EVERY bubble so
-  // each answer natively quotes the exact text it belongs to (see "Which incoming message each bubble
-  // answers" in Context.md). Injected only on a real burst; a single message never gets a tag.
+  // Burst: hand the model the numbered incoming messages so it can quote the SPECIFIC one it's picking
+  // up with a [[re:N]] tag — sparingly, only where a quote clarifies which message it's answering (see
+  // "Which incoming message each bubble answers" in Context.md). Injected only on a real burst.
   if (chatContext?.burstManifest && chatContext.burstManifest.length > 1) {
     const isGroup = chatContext.isGroupChat;
     const lines = chatContext.burstManifest
       .map((m, i) => `[msg ${i + 1}] ${isGroup && m.handle ? `${m.handle}: ` : ''}${m.text}`)
       .join('\n');
-    prompt += `\n\n## They sent several texts this turn — tag EVERY bubble (CRITICAL)\nHere are their ${chatContext.burstManifest.length} messages, numbered:\n${lines}\n\nStart EVERY bubble with a \`[[re:N]]\` tag, where N is the number of the message that bubble answers. The app turns that tag into a native quote of that message, so they always see which text you're replying to. The tag is stripped before sending — it is NEVER shown to them, and never counts toward your word limit. One tag per bubble. If a bubble is a general reaction, tag it to the message it most naturally follows. Never write the reference in words ("you asked about X") — the quote does that. Still lead each bubble with the thing itself.`;
+    prompt += `\n\n## They sent several texts this turn — quote the ones that need it\nHere are their ${chatContext.burstManifest.length} messages, numbered:\n${lines}\n\nTo natively quote one of these, start a bubble with a \`[[re:N]]\` tag, where N is that message's number. The app turns the tag into a quote of that message sitting above your bubble. The tag is stripped before sending — never shown to them, never counts toward your word limit. Quote SPARINGLY, like a person does: tag the bubble that picks up a specific message (especially when you switch between their questions, or when a bubble alone would be ambiguous about which one it answers), then leave the follow-up bubbles about it untagged. Don't tag every bubble — that's unnatural. If nothing's ambiguous, you can quote nothing at all. Never write the reference in words ("you asked about X") — the quote does that. Always lead the bubble with the thing itself.`;
   }
 
   if (chatContext?.service) {

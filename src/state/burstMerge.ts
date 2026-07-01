@@ -19,6 +19,7 @@ export interface BurstInputMessage {
   incomingEffect?: MessageEffect;
   incomingReplyTo?: ReplyTo;
   service?: MessageService;
+  receivedAt?: number; // epoch ms this message was enqueued (for gap detection on the reply)
 }
 
 export interface MergedBurst {
@@ -35,11 +36,15 @@ export interface MergedBurst {
   images: ExtractedMedia[];
   audio: ExtractedMedia[];
   service?: MessageService;
+  // Earliest arrival time in the batch — used to tell whether the reply is "gapped" (Maria sent other
+  // bubbles after these messages arrived, so the reply needs a quote to stay connected to them).
+  earliestReceivedAt: number;
 }
 
 export function mergeBurst(messages: BurstInputMessage[]): MergedBurst {
   const withText = messages.filter(m => m.text && m.text.trim());
   const last = messages[messages.length - 1];
+  const receivedTimes = messages.map(m => m.receivedAt).filter((t): t is number => typeof t === 'number');
   return {
     combinedText: messages.map(m => m.text).filter(Boolean).join('\n\n'),
     manifest: withText.map(m => ({ text: m.text.trim(), handle: m.from })),
@@ -53,5 +58,6 @@ export function mergeBurst(messages: BurstInputMessage[]): MergedBurst {
     images: messages.flatMap(m => m.images),
     audio: messages.flatMap(m => m.audio),
     service: last?.service,
+    earliestReceivedAt: receivedTimes.length ? Math.min(...receivedTimes) : 0,
   };
 }

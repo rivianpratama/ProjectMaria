@@ -43,10 +43,15 @@ test('resolveOutboundBubbles: single message, no tap → clean, unthreaded (tags
   assert.deepEqual(r.targets, [undefined, undefined]);
 });
 
-test('resolveOutboundBubbles: single message + tapped reply → threads to the tapped target', () => {
-  const tapped = { message_id: 'inbound-1' };
-  const r = resolveOutboundBubbles(['on the option period, yeah', "you've got til friday"], ['inbound-1'], { isBurst: false, tappedReplyTo: tapped });
-  assert.deepEqual(r.targets, [tapped, tapped]);
+test('resolveOutboundBubbles: single message, anchorFirstTo (tapped or gapped) → anchors ONLY the first bubble', () => {
+  const anchor = { message_id: 'inbound-1' };
+  const r = resolveOutboundBubbles(['on the option period, yeah', "you've got til friday"], ['inbound-1'], { isBurst: false, anchorFirstTo: anchor });
+  assert.deepEqual(r.targets, [anchor, undefined]); // quote once to anchor, then flow
+});
+
+test('resolveOutboundBubbles: single message, no anchor → clean (nothing to connect)', () => {
+  const r = resolveOutboundBubbles(['3% on $400k is $12k', 'want your split on that?'], ['inbound-1'], { isBurst: false });
+  assert.deepEqual(r.targets, [undefined, undefined]);
 });
 
 test('resolveOutboundBubbles: burst, every bubble tagged → each threads to its own message', () => {
@@ -55,20 +60,20 @@ test('resolveOutboundBubbles: burst, every bubble tagged → each threads to its
   assert.deepEqual(r.targets, [{ message_id: 'm1' }, { message_id: 'm2' }]);
 });
 
-test('resolveOutboundBubbles: burst, an untagged bubble falls back to the last incoming message', () => {
+test('resolveOutboundBubbles: burst, an untagged bubble sends clean (only tagged bubbles quote)', () => {
   const r = resolveOutboundBubbles(['[[re:1]] on it', 'pulling that now'], ['m1', 'm2'], { isBurst: true });
-  assert.deepEqual(r.targets, [{ message_id: 'm1' }, { message_id: 'm2' }]); // 2nd untagged → last id (m2)
+  assert.deepEqual(r.targets, [{ message_id: 'm1' }, undefined]); // 2nd untagged → no quote, just flows
 });
 
-test('resolveOutboundBubbles: burst, out-of-range / [0] index falls back (never a bogus id)', () => {
+test('resolveOutboundBubbles: burst, out-of-range / [0] index → no quote (never a bogus id)', () => {
   const r = resolveOutboundBubbles(['[[re:5]] a', '[[re:0]] b'], ['m1', 'm2'], { isBurst: true });
-  assert.deepEqual(r.targets, [{ message_id: 'm2' }, { message_id: 'm2' }]); // both unresolved → last id
+  assert.deepEqual(r.targets, [undefined, undefined]); // unresolvable indices never produce a bogus id
 });
 
-test('resolveOutboundBubbles: burst, tapped-reply target wins over last for untagged bubbles', () => {
-  const tapped = { message_id: 'tapped' };
-  const r = resolveOutboundBubbles(['[[re:1]] tagged', 'untagged'], ['m1', 'm2'], { isBurst: true, tappedReplyTo: tapped });
-  assert.deepEqual(r.targets, [{ message_id: 'm1' }, tapped]); // tagged → m1; untagged → tapped (not last)
+test('resolveOutboundBubbles: burst, tags drive quoting; anchorFirstTo is not used as a fallback', () => {
+  const anchor = { message_id: 'anchor' };
+  const r = resolveOutboundBubbles(['[[re:1]] tagged', 'untagged'], ['m1', 'm2'], { isBurst: true, anchorFirstTo: anchor });
+  assert.deepEqual(r.targets, [{ message_id: 'm1' }, undefined]); // tagged → m1; untagged → clean
 });
 
 test('resolveOutboundBubbles: own-line tag carries onto the next content bubble (no silent misfire)', () => {
