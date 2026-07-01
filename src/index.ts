@@ -15,7 +15,7 @@ import { createGmailPushRouter } from './webhook/gmailPush.js';
 import { ensureChatId } from './db/repositories/memory.js';
 import { markOpsStart } from './state/opsCoordination.js';
 import { withChatLock } from './state/sendQueue.js';
-import { isTypingFresh as isTypingFreshAt, shouldFlush } from './state/batchTiming.js';
+import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
@@ -152,11 +152,20 @@ const typingState = new Map<string, { isTyping: boolean; at: number }>();
 // Reply pacing / latency. All env-overridable. Before every bubble we hold a LIVE typing
 // indicator for a simulated-typing beat (based on character count), refreshed so it never
 // lapses into dead air, and capped so a very long bubble never waits past ~10s.
-// Burst batching: a plain ROLLING window (message-driven; the user typing indicator is unreliable
-// so we don't use it). We wait BATCH_SETTLE_MS of quiet after the LAST message, and every new
-// message RESETS that window — so a whole burst is compiled and answered once, 5s after they stop.
-const BATCH_SETTLE_MS = Number(process.env.BATCH_SETTLE_MS || 5000);          // quiet after the last message before we process; resets on each new message
+// Burst batching: a ROLLING window (message-driven; the user typing indicator is unreliable so we
+// don't use it). We wait for quiet after the LAST message, and every new message RESETS that window
+// — so a whole burst is compiled and answered once. The window GROWS with the burst: the base is
+// BATCH_SETTLE_MS and each additional message adds BATCH_SETTLE_INCREMENT_MS (someone firing off a
+// lot is clearly mid-thought), capped at BATCH_MAX_SETTLE_MS. E.g. 5s, 6s, 7s, … up to 20s.
+const BATCH_SETTLE_MS = Number(process.env.BATCH_SETTLE_MS || 5000);                    // base quiet window (1st message)
+const BATCH_SETTLE_INCREMENT_MS = Number(process.env.BATCH_SETTLE_INCREMENT_MS || 1000); // added per extra message in the burst
+const BATCH_MAX_SETTLE_MS = Number(process.env.BATCH_MAX_SETTLE_MS || 20000);            // ceiling on the (grown) window
 const PAUSE_WHILE_TYPING = process.env.PAUSE_WHILE_TYPING === 'true';          // pause our send while the user is mid-typing (default OFF)
+
+// The rolling window for the current burst, grown by how many messages are already queued.
+function burstSettleMs(pending: PendingChat): number {
+  return effectiveSettleMs(pending.messages.length, BATCH_SETTLE_MS, BATCH_SETTLE_INCREMENT_MS, BATCH_MAX_SETTLE_MS);
+}
 const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send (only when PAUSE_WHILE_TYPING)
 const TYPING_CPM = Number(process.env.TYPING_CPM || 190);                      // chars/min for 2nd+ bubbles; 190 ≈ 38 WPM, the avg two-thumb phone typing speed (Aalto 37k-user study)
 const TYPING_DELAY_MAX_MS = Number(process.env.TYPING_DELAY_MAX_MS || 10000);  // hard cap: after this, stop simulating and just send the bubble
@@ -248,10 +257,11 @@ function onTick(chatId: string) {
   if (pending.messages.length === 0) { pendingChats.delete(chatId); return; }
 
   const now = Date.now();
-  if (shouldFlush(pending, now, BATCH_SETTLE_MS)) { void processPendingChat(chatId); return; }
+  const settle = burstSettleMs(pending);   // grows with how many messages are queued this burst
+  if (shouldFlush(pending, now, settle)) { void processPendingChat(chatId); return; }
 
-  // Not ready: re-arm for the time remaining in the (rolling) settle window.
-  const remSettle = BATCH_SETTLE_MS - (now - pending.lastActivityAt);
+  // Not ready: re-arm for the time remaining in the (rolling, grown) settle window.
+  const remSettle = settle - (now - pending.lastActivityAt);
   scheduleTick(chatId, Math.max(remSettle, 50));
 }
 
@@ -581,11 +591,11 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
         from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service
       });
 
-      // Reset the rolling window to a fresh BATCH_SETTLE_MS from THIS message (no accumulation).
+      // Reset the rolling window from THIS message; its length grows with the burst size (5s, 6s, …).
       pending.lastActivityAt = Date.now();
       // They just sent — they're not mid-typing THIS message anymore (feeds only waitForUserQuiet).
       setTyping(chatId, false);
-      scheduleTick(chatId, BATCH_SETTLE_MS);
+      scheduleTick(chatId, burstSettleMs(pending));
     },
     // Typing events feed ONLY the opt-in waitForUserQuiet send-pause. Batching deliberately ignores
     // them (the indicator is unreliable), so these never touch the batch timer.

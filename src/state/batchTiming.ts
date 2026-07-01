@@ -22,3 +22,15 @@ export function isTypingFresh(t: TypingEntry | undefined, now: number, freshMs: 
 export function shouldFlush(state: BatchState, now: number, settleMs: number): boolean {
   return now - state.lastActivityAt >= settleMs;
 }
+
+/**
+ * The settle window GROWS with the size of the burst: the more messages someone has fired off, the
+ * longer we wait for the next one (they're clearly mid-thought). The Nth queued message uses
+ * `baseMs + (N-1)*incrementMs`, capped at `maxMs`. E.g. base 5s, +1s each, max 20s →
+ * msg1=5s, msg2=6s, msg3=7s, …, msg16+=20s. Still fully rolling: the chosen window is measured
+ * from the LAST message, and it resets (to the new, larger value) on each new one.
+ */
+export function effectiveSettleMs(messageCount: number, baseMs: number, incrementMs: number, maxMs: number): number {
+  const n = Math.max(1, messageCount);
+  return Math.min(baseMs + (n - 1) * incrementMs, maxMs);
+}

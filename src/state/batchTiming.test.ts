@@ -2,10 +2,21 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isTypingFresh, shouldFlush } from './batchTiming.js';
+import { isTypingFresh, shouldFlush, effectiveSettleMs } from './batchTiming.js';
 
 const SETTLE = 5000;   // rolling window: flush 5s after the last message
 const t0 = 1_000_000;
+
+test('effectiveSettleMs grows +1s per message from a 5s base, capped at 20s', () => {
+  const eff = (n: number) => effectiveSettleMs(n, 5000, 1000, 20000);
+  assert.equal(eff(1), 5000);   // bubble 1 = 5s
+  assert.equal(eff(2), 6000);   // bubble 2 = 6s
+  assert.equal(eff(3), 7000);   // bubble 3 = 7s
+  assert.equal(eff(16), 20000); // 5 + 15 = 20s
+  assert.equal(eff(17), 20000); // capped
+  assert.equal(eff(100), 20000);
+  assert.equal(eff(0), 5000);   // defensive: treated as at least 1
+});
 
 test('lone message flushes after the settle window, not before', () => {
   const state = { lastActivityAt: t0 };
