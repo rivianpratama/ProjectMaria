@@ -56,15 +56,36 @@ function cleanResponse(text: string): string {
     .trim();
 }
 
-// Split a reply into chat bubbles. Breaks ONLY on "---", newlines, and a SPACED
-// em/en-dash (" — "), which is how a stray dash-used-as-a-pause shows up. A TIGHT
-// dash (3–5, $1,800–2,000, word—word) is part of a range/compound, NOT a bubble
-// break — it's left intact for cleanResponse to normalize, so ranges are never
-// chopped across two bubbles. Normal sentence punctuation (. , ? !) is left intact
-// so replies are not chopped into too many bubbles.
+// Abbreviations that end in a period but do NOT end a sentence, so splitSentences
+// doesn't chop after them (e.g. "9 a.m. tomorrow" stays one bubble).
+const SENTENCE_ABBREV = /\b(?:mr|mrs|ms|dr|st|ave|rd|blvd|apt|ste|no|vs|approx|est|etc|inc|co|jr|sr|ft|sq|e\.g|i\.e|a\.m|p\.m)\.$/i;
+
+// Enforce "one sentence / one question per bubble" even when the model forgot to put
+// "---" between them. Splits AFTER a sentence-ending . ? or ! that is followed by
+// whitespace and more text. This only RE-SPLITS one bubble into several — it never
+// removes, shortens, or truncates any text (word-count trimming stays prompt-only, by
+// design). Safe on numbers: a decimal/ordinal ("3.5", "1. ") is guarded by the
+// (?<![0-9]\.) lookbehind, and money ("$1,800.00") has no space after the dot; a few
+// common abbreviations (st., a.m. ...) are stitched back onto the previous bubble.
+function splitSentences(bubble: string): string[] {
+  const parts = bubble.split(/(?<=[.?!])(?<![0-9]\.)\s+/);
+  const out: string[] = [];
+  for (const p of parts) {
+    if (out.length && SENTENCE_ABBREV.test(out[out.length - 1])) out[out.length - 1] += ' ' + p;
+    else out.push(p);
+  }
+  return out;
+}
+
+// Split a reply into chat bubbles. Breaks on "---", newlines, a SPACED em/en-dash
+// (" — ", a stray dash-used-as-a-pause), AND every sentence boundary (. ? !) via
+// splitSentences, so no bubble ever carries two sentences or two questions. A TIGHT
+// dash (3–5, $1,800–2,000, word—word) is part of a range/compound and is left intact
+// for cleanResponse to normalize, so ranges are never chopped across two bubbles.
 function splitIntoBubbles(text: string): string[] {
   return text
     .split(/\s*---\s*|[\r\n]+|\s+[—–]\s+/)
+    .flatMap(m => splitSentences(m))
     .map(m => cleanResponse(m))
     .filter(m => m.length > 0);
 }
@@ -300,6 +321,22 @@ async function holdTyping(chatId: string, totalMs: number): Promise<void> {
   }
 }
 
+// Keep the typing indicator alive for the duration of an async task (chiefly the LLM
+// generation call). A single startTyping ping auto-expires after a few seconds on the
+// platform, so a reply that takes longer than that leaves a dead-air gap ("dots vanish,
+// then the message pops in later"). This re-pings every TYPING_REFRESH_MS while `work`
+// runs and is GUARANTEED to stop on resolve OR reject, so no interval ever leaks.
+async function withTypingKeptAlive<T>(chatId: string, work: Promise<T>): Promise<T> {
+  void startTyping(chatId);
+  const timer = setInterval(() => { void startTyping(chatId); }, TYPING_REFRESH_MS);
+  (timer as { unref?: () => void }).unref?.();  // don't keep the process alive just for this
+  try {
+    return await work;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 /**
  * Send pre-split bubbles with a live typing indicator. Before EVERY bubble (the first
  * included) we hold the typing indicator for a simulated-typing beat (based on character
@@ -464,7 +501,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
-  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await agentClient.chat(chatId, text, images, audio, {
+  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await withTypingKeptAlive(chatId, agentClient.chat(chatId, text, images, audio, {
     isGroupChat,
     participantNames,
     chatName: chatInfo.display_name,
@@ -477,7 +514,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     // On a burst (2+ text-bearing messages), hand the model the numbered manifest so it can tag
     // each bubble [[re:N]] with the message it answers. Omitted for a single message (no tagging).
     burstManifest: manifest.length > 1 ? manifest : undefined,
-  });
+  }));
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);
 
