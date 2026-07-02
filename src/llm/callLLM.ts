@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
 import { buildOpenRouterParams, hasDocument } from './openrouterRequest.js';
+import { inlineImageBlocks } from './inlineImages.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
@@ -108,7 +109,9 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
 // the pure, unit-tested ./openrouterRequest module. Here we only make the call + parse the reply.
 async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   if (!openrouter) throw new Error('OPENROUTER_API_KEY not configured (fallback unavailable)');
-  const params = buildOpenRouterParams(req);
+  // Inline remote images as base64 first — OpenRouter providers (esp. Google/Gemini) can't reliably
+  // fetch remote image URLs, and messaging-CDN links are often not publicly retrievable.
+  const params = buildOpenRouterParams(await inlineImageBlocks(req));
   const model = params.model;
 
   const resp = await openrouter.chat.completions.create(params);
