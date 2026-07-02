@@ -28,7 +28,8 @@
     "build": "tsc && cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
     "copy:context": "cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
     "start": "node dist/index.js",
-    "test": "TZ=UTC tsx --test \"src/**/*.test.ts\""
+    "mock:mail": "tsx scripts/mock-mailer/run.ts",
+    "test": "TZ=UTC tsx --test \"src/**/*.test.ts\" \"scripts/**/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
@@ -37,11 +38,15 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.0",
     "googleapis": "^173.0.0",
-    "openai": "^6.16.0"
+    "nodemailer": "^9.0.3",
+    "openai": "^6.16.0",
+    "pdfkit": "^0.19.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.0.0",
+    "@types/nodemailer": "^8.0.1",
+    "@types/pdfkit": "^0.17.6",
     "cpx2": "^9.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
