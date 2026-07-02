@@ -294,6 +294,8 @@ export function getDealMachineDocs(section?: string): string {
 // --- typed property fact-sheet (convenience over /v1/enrichment/address) ------
 export interface PropertyDetails {
   address: string;
+  /** The canonical address DealMachine matched ("Street, City, State ZIP"), for confirm-back. */
+  matchedAddress: string | null;
   beds: number | null;
   bathsFull: number | null;
   bathsHalf: number | null;
@@ -343,6 +345,17 @@ function mapResponse(raw: Record<string, unknown>, address: string, warnings: st
     occRaw === 'true' || occRaw === 'owner_occupied' || occRaw === 'owner' ? 'owner_occupied'
     : occRaw === 'false' || occRaw === 'absentee' ? 'absentee' : 'unknown';
 
+  // The address DealMachine actually matched, in "Street, City, State ZIP" form — the user's
+  // input can be partial or misspelled, so the caller confirms this back instead of echoing input.
+  const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const mStreet = str(raw.property_address ?? raw.address_line_1 ?? raw.street_address);
+  const mCity = str(raw.property_address_city ?? raw.city);
+  const mState = str(raw.property_address_state ?? raw.state);
+  const mZip = str(raw.property_address_zip ?? raw.zip ?? raw.zipcode);
+  const matchedAddress = mStreet && mCity && mState
+    ? `${mStreet}, ${mCity}, ${mState}${mZip ? ` ${mZip}` : ''}`
+    : str(raw.property_address_full ?? raw.full_address ?? raw.formatted_address);
+
   const saleHistoryRaw = (raw.sale_history ?? raw.sales ?? []) as Array<Record<string, unknown>>;
   const saleHistory = Array.isArray(saleHistoryRaw)
     ? saleHistoryRaw.map(s => ({ date: String(s.date ?? s.sale_date ?? ''), price: num(s.price ?? s.amount) }))
@@ -358,6 +371,7 @@ function mapResponse(raw: Record<string, unknown>, address: string, warnings: st
 
   return {
     address,
+    matchedAddress,
     beds: num(raw.num_bedrooms ?? raw.beds ?? raw.bedrooms),
     bathsFull: num(raw.num_bathrooms ?? raw.baths_full ?? raw.bathrooms),
     bathsHalf: num(raw.baths_half),
@@ -459,7 +473,7 @@ export function formatPropertyForIMessage(p: PropertyDetails): string[] {
     p.sqftTotal !== null ? `${fmt(p.sqftTotal)} sqft` : null,
     p.yearBuilt !== null ? `built ${p.yearBuilt}${p.ageYears !== null ? ` (${p.ageYears} yrs)` : ''}` : null,
   ].filter(Boolean);
-  bubbles.push(`${p.address}${specBits.length ? `\n${specBits.join(' / ')}` : ''}`);
+  bubbles.push(`${p.matchedAddress ?? p.address}${specBits.length ? `\n${specBits.join(' / ')}` : ''}`);
 
   const lotBits = [
     p.lotAcres !== null ? `lot: ${p.lotAcres} ac${p.lotSqft ? ` (${fmt(p.lotSqft)} sqft)` : ''}` : null,

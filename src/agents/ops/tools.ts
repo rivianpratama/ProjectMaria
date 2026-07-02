@@ -4,7 +4,8 @@
 import type { LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
 import { lookupPropertyByAddress, formatPropertyForIMessage, dealmachineRequest, summarizeRequestResult, getDealMachineDocs } from '../../services/dealmachine.js';
-import { findDealEmails } from '../../services/gmail.js';
+import { findDealEmails, fetchMessageById, fetchThread, getGmailDocs } from '../../services/gmail.js';
+import { searchMessages } from '../../db/repositories/conversations.js';
 import { extractContractFacts } from '../../services/contracts.js';
 import { assemblePartyMap } from '../../services/parties.js';
 import { clientHistory } from '../../services/clientHistory.js';
@@ -12,7 +13,7 @@ import { draftEmail, DraftType } from '../../services/drafting.js';
 import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
 import { GmailReauthRequired } from '../../oauth/google.js';
 import { resolveDeal } from '../../pipeline/resolveDeal.js';
-import { createAutomation } from '../../db/repositories/automations.js';
+import { createAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { createDeal, searchDealsByAddress, normalizeAddress } from '../../db/repositories/deals.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
@@ -45,10 +46,20 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
       required: ['method', 'path'],
     },
   },
+  gmail_docs: {
+    name: 'gmail_docs',
+    description: 'Read the Gmail research reference: full search-operator syntax (from:, subject:, OR, has:attachment, after:/before:, filename:), what each Gmail tool returns, and worked recipes for status checks, response tracking, timeline recaps, and in-body terms. Call this FIRST when unsure how to phrase a search. Omit "section" for everything, or pass a heading ("Tools", "Search Operators", "Recipes", "Limits").',
+    inputSchema: { type: 'object', properties: { section: { type: 'string', description: 'Optional section heading to return just that slice.' } } },
+  },
   search_deal_emails: {
     name: 'search_deal_emails',
-    description: "Search the user's Gmail for deal correspondence. Provide an address and/or keywords (contract, addendum, counter, inspection, lender, title, appraisal). Returns matching emails with ids and attachment ids.",
-    inputSchema: { type: 'object', properties: { address: { type: 'string' }, query: { type: 'string' }, client: { type: 'string' } } },
+    description: "Search the user's Gmail. Provide an address and/or a raw Gmail query (full operator syntax — from:, subject:, OR, has:attachment, filename:; see gmail_docs). Returns matches with ids, a body preview, and attachment ids. The preview is truncated — when the answer is in the body, follow up with read_email. Widen newer_than_days (default 180, up to 730) for history questions.",
+    inputSchema: { type: 'object', properties: { address: { type: 'string' }, query: { type: 'string' }, client: { type: 'string' }, newer_than_days: { type: 'number', description: 'How far back to search (default 180, max 730).' }, max_results: { type: 'number', description: 'Max matches (default 15, max 25).' } } },
+  },
+  read_email: {
+    name: 'read_email',
+    description: "Read email content from the user's Gmail. Pass message_id for one full body (plus attachment ids), or thread_id for the whole conversation oldest-first (use for \"has X responded\", back-and-forth, and timeline questions). Get ids from search_deal_emails.",
+    inputSchema: { type: 'object', properties: { message_id: { type: 'string' }, thread_id: { type: 'string' } } },
   },
   extract_contract_facts: {
     name: 'extract_contract_facts',
@@ -65,9 +76,14 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: 'List the parties on a deal (buyer, seller, agents, lender, title, inspector, attorney) with contact info, assembled from Gmail. Provide the address.',
     inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
   },
+  recall_history: {
+    name: 'recall_history',
+    description: "Search Maria's own recent chat history with this user (last ~7 days) by keyword — for \"what did we discuss about X\", a detail they mentioned in passing, or context from an earlier conversation. Returns matching messages with who said them and when. Older than that, durable facts live in the user context block instead.",
+    inputSchema: { type: 'object', properties: { keyword: { type: 'string', description: 'A word or short phrase to find (an address, a name, a topic).' } }, required: ['keyword'] },
+  },
   client_history: {
     name: 'client_history',
-    description: "Summarize a client's history: prior deals, last contact date, recent threads. Provide a name or email.",
+    description: "Pull a client's relationship history: prior deals, last contact date, recent threads, preference signals (what they said they wanted), offer/counter activity, response tracking (lastInbound = last email FROM them, lastOutbound = last one TO them), and a chronological thread timeline. Provide a name or email. Read the snippets and reason — follow up with read_email on anything that needs the full text.",
     inputSchema: { type: 'object', properties: { client: { type: 'string' } }, required: ['client'] },
   },
   draft_email: {
@@ -140,20 +156,30 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   },
 };
 
+// Primary tools per task kind. This is EMPHASIS, not a wall: every Gmail-touching kind also
+// carries gmail_docs + read_email (finding an email is useless if you can't read it), and
+// `general` — the "whatever obscure, comprehensive request" catch-all — gets the full
+// read-only union so one investigation can combine Gmail + DealMachine + web + the deal DB.
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
-  contract_intel: ['search_deal_emails', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
+  contract_intel: ['search_deal_emails', 'read_email', 'gmail_docs', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
   pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
-  party_map: ['assemble_party_map', 'search_deal_emails'],
-  contact_enrich: ['contact_identify', 'contact_find_email'],
-  email_draft: ['draft_email', 'search_deal_emails', 'get_deal_facts'],
-  client_history: ['client_history', 'search_deal_emails'],
+  party_map: ['assemble_party_map', 'search_deal_emails', 'read_email', 'gmail_docs'],
+  contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
+  email_draft: ['draft_email', 'search_deal_emails', 'read_email', 'get_deal_facts'],
+  client_history: ['client_history', 'search_deal_emails', 'read_email', 'gmail_docs', 'recall_history'],
   vision_escalation: [],
-  general: ['schedule_followup'], // open reasoning from the Convo meta-prompt, plus follow-up scheduling
+  general: Object.keys(ALL_OPS_TOOLS), // full union — see note above
 };
 
 export function toolsForKind(kind: TaskKind): LlmToolDef[] {
   return (KIND_TOOLS[kind] ?? KIND_TOOLS.general).map(n => ALL_OPS_TOOLS[n]);
+}
+
+/** The kind's primary tools, for the task prompt ("lead with these, reach wider if needed"). */
+export function primaryToolNamesForKind(kind: TaskKind): string[] {
+  if (kind === 'general' || kind === 'vision_escalation') return [];
+  return KIND_TOOLS[kind] ?? [];
 }
 
 // Web search (Anthropic server tool) is enabled only for the open-reasoning / market-data kinds; the
@@ -220,7 +246,13 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       case 'lookup_property': {
         const res = await lookupPropertyByAddress(String(input.address));
         if (res.status === 'ok' || res.status === 'unconfirmed_fields') {
-          return { result: formatPropertyForIMessage(res.property!).join('\n') + (res.warnings.length ? `\n(warnings: ${res.warnings.join('; ')})` : '') };
+          // Surface the canonical matched address so the answer can lead with it — the user's
+          // input may be partial/misspelled, and confirming the exact property is non-negotiable.
+          const matched = res.property!.matchedAddress;
+          const confirmLine = matched
+            ? `matched address on record: ${matched}\n(lead the answer with this so the user can confirm it's the right property)\n`
+            : `no canonical address came back — the match is unconfirmed. Lead the answer by restating the address you looked up and ask the user to confirm it (full form: Street, City, State ZIP).\n`;
+          return { result: confirmLine + formatPropertyForIMessage(res.property!).join('\n') + (res.warnings.length ? `\n(warnings: ${res.warnings.join('; ')})` : '') };
         }
         return { result: explainDealMachineStatus(res.status, res.warnings.join('; ') || undefined) };
       }
@@ -239,17 +271,46 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         }
         return { result: summarizeRequestResult(r) };
       }
+      case 'gmail_docs': {
+        return { result: getGmailDocs(input.section ? String(input.section) : undefined) };
+      }
       case 'search_deal_emails': {
+        const newerThanDays = input.newer_than_days ? Math.min(Math.max(Number(input.newer_than_days), 1), 730) : undefined;
+        const maxResults = input.max_results ? Math.min(Math.max(Number(input.max_results), 1), 25) : undefined;
         const emails = await findDealEmails(task.agentHandle, {
           address: input.address ? String(input.address) : undefined,
           query: input.query ? String(input.query) : undefined,
           clientName: input.client ? String(input.client) : undefined,
+          newerThanDays,
+          maxResults,
         });
         if (!emails.length) return { result: 'no matching emails found' };
-        return { result: emails.map(e =>
-          `- id=${e.id} | ${e.date} | from: ${e.from} | subj: ${e.subject}` +
-          (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '')
-        ).join('\n') };
+        // Include a body preview per hit: the answer usually lives in the text, and the model
+        // needs enough of it to pick which message to read_email in full.
+        return { result: emails.map(e => {
+          const preview = e.bodyText.replace(/\s+/g, ' ').trim().slice(0, 400);
+          return `- id=${e.id} | thread=${e.threadId} | ${e.date} | from: ${e.from} | subj: ${e.subject}` +
+            (preview ? `\n  body: ${preview}${e.bodyText.length > 400 ? ' …[read_email for the rest]' : ''}` : '') +
+            (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '');
+        }).join('\n') };
+      }
+      case 'read_email': {
+        const threadId = input.thread_id ? String(input.thread_id) : '';
+        if (threadId) {
+          const msgs = await fetchThread(task.agentHandle, threadId);
+          if (!msgs.length) return { result: 'no messages found in that thread' };
+          return { result: msgs.map(m =>
+            `--- ${m.date} | from: ${m.from} | subj: ${m.subject}\n${m.bodyText.trim() || '(no body text)'}` +
+            (m.attachments.length ? `\nattachments: ${m.attachments.map(a => `${a.filename} (id=${a.attachmentId})`).join('; ')}` : '')
+          ).join('\n\n') };
+        }
+        const messageId = input.message_id ? String(input.message_id) : '';
+        if (!messageId) return { result: 'read_email needs a message_id or thread_id' };
+        const msg = await fetchMessageById(task.agentHandle, messageId);
+        if (!msg) return { result: 'no message found with that id' };
+        return { result:
+          `From: ${msg.from}\nTo: ${msg.to.join(', ')}\nDate: ${msg.date}\nSubject: ${msg.subject}\nThread: ${msg.threadId}\n\n${msg.bodyText.trim() || '(no body text)'}` +
+          (msg.attachments.length ? `\n\nattachments: ${msg.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '') };
       }
       case 'extract_contract_facts': {
         const dealId = await ensureDeal(task, String(input.address));
@@ -277,6 +338,15 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         if (map.status !== 'ok' || !map.parties.length) return { result: 'no parties found for that deal yet' };
         return { result: map.parties.map(p => `${p.role}: ${p.name ?? '(unknown)'} ${p.email ?? ''}`.trim()).join('\n') };
       }
+      case 'recall_history': {
+        const hits = await searchMessages(task.chatId, String(input.keyword ?? ''));
+        if (!hits.length) return { result: 'nothing in the recent chat history matches that — it may be older than the retention window, so the honest move is to ask the user to restate it' };
+        return { result: hits.map(m => {
+          const when = m.at ? new Date(m.at).toISOString().slice(0, 16).replace('T', ' ') : '';
+          const who = m.role === 'assistant' ? 'Maria' : 'user';
+          return `[${when}] ${who}: ${m.content.slice(0, 300)}`;
+        }).join('\n') };
+      }
       case 'client_history': {
         const h = await clientHistory(task.agentHandle, String(input.client));
         if (h.status === 'none') return { result: 'no history found for that client' };
@@ -294,11 +364,12 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       }
       case 'contact_identify': {
         const r = await identifyInbound(task.agentHandle, String(input.phone));
-        return { result: `${r.status}: ${r.name ?? 'unknown'} ${r.email ?? ''} (${r.note})`.trim() };
+        const bits = [r.name ?? 'unknown', r.email ?? '', r.company ? `company: ${r.company}` : '', r.role ? `role: ${r.role}` : ''].filter(Boolean).join(' | ');
+        return { result: `${r.status}: ${bits} (${r.note})`.trim() };
       }
       case 'contact_find_email': {
         const r = await findEmailForPerson(task.agentHandle, String(input.person));
-        return { result: r.found ? `email: ${r.email}${r.subject ? ` | last subj: ${r.subject}` : ''}` : 'no email found' };
+        return { result: r.found ? `email: ${r.email}${r.subject ? ` | last subj: ${r.subject}` : ''}${r.source ? ` | via ${r.source}` : ''}` : 'no email found' };
       }
       case 'pipeline_deadline_sweep': {
         const items = await deadlineSweep(task.agentHandle, input.within_hours ? Number(input.within_hours) : 72);
@@ -341,17 +412,21 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           opsKind: input.ops_kind ? String(input.ops_kind) : null,
           respectQuietHours: true, // system-initiated nudge, not a user-chosen time
           timezone,
-          dedupeKey: input.dedupe_key ? String(input.dedupe_key) : null,
         };
         let created;
         if (input.schedule_kind === 'cron') {
           const cron = String(input.cron ?? '');
           if (!cron || !isValidCron(cron, timezone)) return { result: 'invalid cron expression; not scheduled' };
-          created = await createAutomation({ ...common, scheduleKind: 'cron', cron });
+          // Model-supplied dedupe_key preferred (stable across runs, e.g. address+deadline kind);
+          // derived fallback so an omitted key still can't double-queue the same follow-up.
+          const dedupeKey = input.dedupe_key ? String(input.dedupe_key) : deriveDedupeKey('ops', instruction, cron);
+          created = await createAutomation({ ...common, scheduleKind: 'cron', cron, dedupeKey });
         } else {
           const ts = Date.parse(String(input.fire_at ?? ''));
           if (Number.isNaN(ts) || ts <= Date.now()) return { result: 'fire_at must be a future ISO timestamp; not scheduled' };
-          created = await createAutomation({ ...common, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString() });
+          const fireAtIso = new Date(ts).toISOString();
+          const dedupeKey = input.dedupe_key ? String(input.dedupe_key) : deriveDedupeKey('ops', instruction, fireAtIso);
+          created = await createAutomation({ ...common, scheduleKind: 'once', nextRunAt: fireAtIso, dedupeKey });
         }
         return { result: created ? 'follow-up scheduled' : 'could not schedule the follow-up (storage error)' };
       }

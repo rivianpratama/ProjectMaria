@@ -12,6 +12,7 @@
 import { getMemory, type AgentMemory } from '../db/repositories/memory.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
 import { renderPreferenceBlock } from './preferences.js';
+import { renderStateContext } from './stateContext.js';
 import type { UserProfile } from '../db/types.js';
 
 // Defense-in-depth: a dossier must never dictate the assistant's scope. Drop any markdown section
@@ -36,6 +37,7 @@ export function stripScopeSections(md: string): string {
 function renderStructuredPrefs(prefs: Record<string, unknown>): string {
   const lines: string[] = [];
   if (prefs.comms_style) lines.push(`comms style: ${prefs.comms_style}`);
+  if (prefs.business_state) lines.push(`does business in: ${prefs.business_state}`);
   if (prefs.brokerage) lines.push(`brokerage: ${prefs.brokerage}`);
   if (prefs.commission_split) lines.push(`commission split: ${prefs.commission_split}`);
   if (prefs.market_area) lines.push(`market area: ${prefs.market_area}`);
@@ -85,6 +87,20 @@ export function renderUserContextBlock(
 
   const structured = renderStructuredPrefs(prefs);
   if (structured) parts.push(`## What you know about them\n${structured}`);
+
+  // Per-state transaction conventions (attorney-close vs title/escrow, option fees, review
+  // periods) so answers use the vocabulary and party structure of the user's actual market.
+  const stateBlock = renderStateContext(prefs);
+  if (stateBlock) parts.push(stateBlock);
+
+  // Facts the user explicitly asked Maria to remember. Rendered verbatim, above the dossier,
+  // and never folded into a summary — this ledger is the focused slice of long-term memory.
+  const notes = Array.isArray(prefs.important_notes)
+    ? (prefs.important_notes as Array<{ note?: unknown }>).filter(n => n && typeof n.note === 'string')
+    : [];
+  if (notes.length) {
+    parts.push(`## Things they told you to remember (keep these top of mind, they asked explicitly)\n${notes.map(n => `- ${String(n.note)}`).join('\n')}`);
+  }
 
   const dossierBody = memory?.dossierMd ? stripScopeSections(memory.dossierMd) : '';
   if (dossierBody) parts.push(dossierBody);

@@ -23,6 +23,57 @@ export interface Directive {
 
 const MAX_DIRECTIVES = 40; // a sane cap so the injected block can't grow unbounded
 
+/**
+ * A fact the user explicitly asked Maria to remember (the "forgot → re-ask → flag" loop).
+ * Rendered verbatim into every user-facing prompt and never summarized away by the dossier
+ * merge — this is the focused, always-on slice of long-term memory.
+ */
+export interface ImportantNote {
+  note: string;
+  at: number;
+}
+
+const MAX_IMPORTANT_NOTES = 20; // FIFO — old notes age out only when the ledger is full
+
+// Serialize read-modify-write merges per handle WITHIN this process, so concurrent writers
+// (a Convo turn, the orchestrator's result handoff, a Judge batch) can't interleave their
+// read→merge→upsert and clobber each other's keys. Single-VM deployment makes an in-process
+// lock sufficient (same reasoning as emailJudge's runLocks); a second instance would need a
+// DB-side merge instead.
+const writeLocks = new Map<string, Promise<unknown>>();
+function withHandleLock<T>(handle: string, fn: () => Promise<T>): Promise<T> {
+  const prev = writeLocks.get(handle) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  writeLocks.set(handle, next);
+  void next.finally(() => { if (writeLocks.get(handle) === next) writeLocks.delete(handle); });
+  return next;
+}
+
+/**
+ * Upsert the memory row with one retry. Returns true on durable success. A false with
+ * Supabase configured means the write is LOST on restart (the caller mirrors it in-memory
+ * so the session stays coherent) — logged loudly because lost learning is silent otherwise.
+ */
+async function upsertMemoryRow(row: { handle: string; dossier_md?: string; prefs?: Record<string, unknown> }): Promise<boolean> {
+  const supabase = getSupabase();
+  if (!supabase) return false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const { error } = await supabase.from('agent_memory').upsert(row, { onConflict: 'handle' });
+      if (error) throw error;
+      return true;
+    } catch (error) {
+      if (attempt === 0) {
+        logDbError('memory write failed, retrying once', error);
+        await new Promise(r => setTimeout(r, 250));
+      } else {
+        console.error(`[memory] DURABLE WRITE LOST for ${row.handle} after retry — learned state survives this session only`, error);
+      }
+    }
+  }
+  return false;
+}
+
 export async function getMemory(handle: string): Promise<AgentMemory | null> {
   const supabase = getSupabase();
   if (supabase) {
@@ -43,41 +94,23 @@ export async function getMemory(handle: string): Promise<AgentMemory | null> {
 }
 
 export async function saveDossier(handle: string, dossierMd: string): Promise<void> {
-  const supabase = getSupabase();
-  if (supabase) {
-    try {
-      const { error } = await supabase
-        .from('agent_memory')
-        .upsert({ handle, dossier_md: dossierMd }, { onConflict: 'handle' });
-      if (error) throw error;
-      return;
-    } catch (error) {
-      logDbError('saveDossier', error);
-    }
-  }
-  const existing = mem.agentMemory.get(handle);
-  mem.agentMemory.set(handle, { handle, dossierMd, prefs: existing?.prefs ?? {} });
+  return withHandleLock(handle, async () => {
+    if (await upsertMemoryRow({ handle, dossier_md: dossierMd })) return;
+    const existing = mem.agentMemory.get(handle);
+    mem.agentMemory.set(handle, { handle, dossierMd, prefs: existing?.prefs ?? {} });
+  });
 }
 
 /** Wipe the agent's learned dossier (e.g. on /forget me, or to clear a poisoned scope section).
  *  Preserves operational prefs like chat_id so background jobs can still reach them. */
 export async function clearDossier(handle: string): Promise<void> {
-  const existing = await getMemory(handle);
-  const chatId = existing?.prefs?.chat_id;
-  const prefs = chatId ? { chat_id: chatId } : {};
-  const supabase = getSupabase();
-  if (supabase) {
-    try {
-      const { error } = await supabase
-        .from('agent_memory')
-        .upsert({ handle, dossier_md: '', prefs }, { onConflict: 'handle' });
-      if (error) throw error;
-      return;
-    } catch (error) {
-      logDbError('clearDossier', error);
-    }
-  }
-  mem.agentMemory.set(handle, { handle, dossierMd: '', prefs });
+  return withHandleLock(handle, async () => {
+    const existing = await getMemory(handle);
+    const chatId = existing?.prefs?.chat_id;
+    const prefs = chatId ? { chat_id: chatId } : {};
+    if (await upsertMemoryRow({ handle, dossier_md: '', prefs })) return;
+    mem.agentMemory.set(handle, { handle, dossierMd: '', prefs });
+  });
 }
 
 export async function getPreference<T = unknown>(handle: string, key: string): Promise<T | undefined> {
@@ -93,40 +126,39 @@ export async function ensureChatId(handle: string, chatId: string): Promise<void
 }
 
 export async function setPreference(handle: string, key: string, value: unknown): Promise<void> {
-  const existing = (await getMemory(handle)) ?? { handle, dossierMd: '', prefs: {} };
-  const prefs = { ...existing.prefs, [key]: value };
-  const supabase = getSupabase();
-  if (supabase) {
-    try {
-      const { error } = await supabase
-        .from('agent_memory')
-        .upsert({ handle, dossier_md: existing.dossierMd, prefs }, { onConflict: 'handle' });
-      if (error) throw error;
-      return;
-    } catch (error) {
-      logDbError('setPreference', error);
-    }
-  }
-  mem.agentMemory.set(handle, { handle, dossierMd: existing.dossierMd, prefs });
+  return setPreferences(handle, { [key]: value });
 }
 
-/** Merge several preference keys in ONE read-modify-write (one round-trip, smaller race window). */
+/** Merge preference keys in ONE serialized read-modify-write (per-handle lock, retried upsert). */
 export async function setPreferences(handle: string, updates: Record<string, unknown>): Promise<void> {
-  const existing = (await getMemory(handle)) ?? { handle, dossierMd: '', prefs: {} };
-  const prefs = { ...existing.prefs, ...updates };
-  const supabase = getSupabase();
-  if (supabase) {
-    try {
-      const { error } = await supabase
-        .from('agent_memory')
-        .upsert({ handle, dossier_md: existing.dossierMd, prefs }, { onConflict: 'handle' });
-      if (error) throw error;
-      return;
-    } catch (error) {
-      logDbError('setPreferences', error);
-    }
-  }
-  mem.agentMemory.set(handle, { handle, dossierMd: existing.dossierMd, prefs });
+  return withHandleLock(handle, async () => {
+    const existing = (await getMemory(handle)) ?? { handle, dossierMd: '', prefs: {} };
+    const prefs = { ...existing.prefs, ...updates };
+    if (await upsertMemoryRow({ handle, dossier_md: existing.dossierMd, prefs })) return;
+    mem.agentMemory.set(handle, { handle, dossierMd: existing.dossierMd, prefs });
+  });
+}
+
+// --- Important notes ("remember this" ledger) ------------------------------------
+// Facts the user explicitly asked to keep. Rendered verbatim in every user-facing prompt
+// (userContext.ts) — never folded into the dossier where a merge could drop them.
+
+export async function listImportantNotes(handle: string): Promise<ImportantNote[]> {
+  const m = await getMemory(handle);
+  const raw = m?.prefs?.important_notes;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((n): n is ImportantNote => !!n && typeof (n as ImportantNote).note === 'string');
+}
+
+/** Append a note (deduped case-insensitively, FIFO-capped). Returns the stored note text. */
+export async function addImportantNote(handle: string, note: string): Promise<string | null> {
+  const clean = note.trim();
+  if (!clean) return null;
+  const existing = await listImportantNotes(handle);
+  if (existing.some(n => n.note.trim().toLowerCase() === clean.toLowerCase())) return clean;
+  const next = [...existing, { note: clean, at: Date.now() }].slice(-MAX_IMPORTANT_NOTES);
+  await setPreference(handle, 'important_notes', next);
+  return clean;
 }
 
 // --- Directives (free-form learned preferences) ---------------------------------

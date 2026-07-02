@@ -1,5 +1,6 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { fetchMediaAsBase64 } from '../../llm/inlineMedia.js';
+import { transcribeAudio } from '../../llm/transcribe.js';
 import { loadContext } from '../loadContext.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
@@ -100,9 +101,35 @@ export async function chat(
     // Only image URLs go to Ops on a delegation — its vision escalation reads image blocks only.
     return await processConvoResult({ res, chatId, handle, chatContext, textToSend: historyText, history, imageUrls: media.images.map(i => i.url) });
   } catch (error) {
-    // Graceful degrade: the multimodal model is OpenRouter-only and never falls back, so an outage or
-    // missing key throws here. Don't go silent — ask them to resend as text.
+    // Graceful degrade: the multimodal model is OpenRouter-only and never falls back on its own.
     console.error('[convomm] API error:', error);
+
+    // A voice memo gets a second chance before we ask for a resend: transcribe it server-side
+    // (separate, cheaper call) and retry the turn on the TEXT model with the transcript in place
+    // of the audio blocks. Images/docs ride along (the text role handles those); video can't.
+    if (media.audio.length) {
+      try {
+        const transcripts = (await Promise.all(media.audio.map(a => transcribeAudio(a.url, a.mimeType)))).filter((t): t is string => !!t);
+        if (transcripts.length) {
+          const fallbackContent: LlmContentBlock[] = [
+            ...content.filter(b => b.type === 'image' || b.type === 'document'),
+            { type: 'text', text: `${promptText}\n\n[voice memo transcript]\n${transcripts.join('\n')}` },
+          ];
+          const res = await callLLM({
+            role: 'convo',
+            system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm')),
+            tools,
+            messages: [...formatHistory(history, chatContext?.isGroupChat ?? false), { role: 'user', content: fallbackContent }],
+            trace: { chatId, handle, label: 'convo_mm_audio_fallback' },
+          });
+          return await processConvoResult({ res, chatId, handle, chatContext, textToSend: historyText, history, imageUrls: media.images.map(i => i.url) });
+        }
+      } catch (fallbackErr) {
+        console.error('[convomm] audio transcription fallback failed too', fallbackErr);
+      }
+    }
+
+    // Nothing worked — don't go silent, ask them to resend as text.
     return { text: "cant open that one right now\n---\nmind resending it or describing it in a text?", ...emptyExtras() };
   }
 }
