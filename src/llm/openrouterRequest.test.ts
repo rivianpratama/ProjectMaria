@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildOpenRouterParams, toOpenRouterContent, hasDocument } from './openrouterRequest.js';
+import { buildOpenRouterParams, toOpenRouterContent, hasDocument, hasNativeMedia } from './openrouterRequest.js';
+import { MODELS, MAX_TOKENS } from './models.js';
 import type { LlmRequest } from './types.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -17,6 +18,38 @@ test('image block maps to an image_url part', () => {
   const parts = toOpenRouterContent([{ type: 'image', url: 'https://x/y.png' }]) as Any[];
   assert.equal(parts[0].type, 'image_url');
   assert.equal(parts[0].image_url.url, 'https://x/y.png');
+});
+
+test('an inlined audio block maps to an input_audio part (base64 data + format)', () => {
+  const parts = toOpenRouterContent([{ type: 'audio', mimeType: 'audio/mp4', data: 'QUJD', format: 'm4a' }]) as Any[];
+  assert.equal(parts[0].type, 'input_audio');
+  assert.equal(parts[0].input_audio.data, 'QUJD');
+  assert.equal(parts[0].input_audio.format, 'm4a');
+});
+
+test('an inlined video block maps to a video_url part with a base64 data URL', () => {
+  const parts = toOpenRouterContent([{ type: 'video', mimeType: 'video/mp4', data: 'VklE' }]) as Any[];
+  assert.equal(parts[0].type, 'video_url');
+  assert.equal(parts[0].video_url.url, 'data:video/mp4;base64,VklE');
+});
+
+test('an un-inlined audio/video block (no data) is dropped rather than emitting a partial part', () => {
+  const parts = toOpenRouterContent([
+    { type: 'audio', mimeType: 'audio/mp4' },
+    { type: 'video', mimeType: 'video/mp4' },
+    { type: 'text', text: 'still here' },
+  ]) as Any[];
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].type, 'text');
+});
+
+test('hasNativeMedia is true for audio/video, false for image/text/document', () => {
+  const mk = (block: Any): LlmRequest => ({ role: 'convo_mm', messages: [{ role: 'user', content: [block] }] });
+  assert.equal(hasNativeMedia(mk({ type: 'audio', mimeType: 'audio/mp4', data: 'x' })), true);
+  assert.equal(hasNativeMedia(mk({ type: 'video', mimeType: 'video/mp4', data: 'x' })), true);
+  assert.equal(hasNativeMedia(mk({ type: 'image', url: 'u' })), false);
+  assert.equal(hasNativeMedia(mk({ type: 'document', mediaType: 'application/pdf', data: 'x' })), false);
+  assert.equal(hasNativeMedia({ role: 'convo_mm', messages: [{ role: 'user', content: 'plain' }] }), false);
 });
 
 test('a plain string content is passed through untouched', () => {
@@ -69,4 +102,18 @@ test('model + max_tokens default from the role tables; modelOverride wins', () =
 
   const overridden = buildOpenRouterParams({ role: 'judge', modelOverride: 'openai/gpt-4o', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(overridden.model, 'openai/gpt-4o');
+});
+
+test('convo_mm role resolves to its OpenRouter model + max_tokens from the role tables', () => {
+  const params = buildOpenRouterParams({ role: 'convo_mm', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.model, MODELS.convo_mm.openrouter);
+  assert.equal(params.max_tokens, MAX_TOKENS.convo_mm);
+  assert.equal(MAX_TOKENS.convo_mm, 1024);
+});
+
+test('reanalyze role resolves to its OpenRouter (DeepSeek) model + tiny max_tokens', () => {
+  const params = buildOpenRouterParams({ role: 'reanalyze', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.model, MODELS.reanalyze.openrouter);
+  assert.equal(params.max_tokens, MAX_TOKENS.reanalyze);
+  assert.equal(MAX_TOKENS.reanalyze, 8);
 });

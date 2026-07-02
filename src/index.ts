@@ -3,6 +3,7 @@ import express from 'express';
 import { createWebhookHandler } from './webhook/handler.js';
 import { sendMessage, markAsRead, startTyping, stopTyping, sendReaction, shareContactCard, getChat, renameGroupChat, setGroupChatIcon, removeParticipant } from './linq/client.js';
 import * as convoClient from './agents/convo/client.js';
+import * as routerClient from './agents/router/client.js';
 import * as deepseekClient from './deepseek/client.js';
 import { getUserProfile, addMessage } from './state/conversation.js';
 import { runOpsAndFollowUp } from './agents/orchestrator.js';
@@ -109,6 +110,7 @@ app.get('/health', (_req, res) => {
     timestamp: new Date().toISOString(),
     persona: {
       convo: personaFingerprint(loadContext('convo')),
+      convomm: personaFingerprint(loadContext('convomm')),
       ops: personaFingerprint(loadContext('ops')),
       composer: personaFingerprint(loadContext('composer')),
       autonome: personaFingerprint(loadContext('autonome')),
@@ -118,15 +120,14 @@ app.get('/health', (_req, res) => {
 });
 
 // Types for debounce queue
-import { ExtractedMedia, MessageEffect, ReplyTo } from './webhook/types.js';
+import { IncomingMedia, MessageEffect, ReplyTo, hasMedia } from './webhook/types.js';
 import { MessageService } from './webhook/handler.js';
 
 interface PendingMessage {
   from: string;
   text: string;
   messageId: string;
-  images: ExtractedMedia[];
-  audio: ExtractedMedia[];
+  media: IncomingMedia;
   incomingEffect?: MessageEffect;
   incomingReplyTo?: ReplyTo;
   service?: MessageService;
@@ -152,7 +153,7 @@ interface AgentChatResult {
 }
 
 interface AgentClient {
-  chat: (chatId: string, userMessage: string, images: ExtractedMedia[], audio: ExtractedMedia[], chatContext?: unknown) => Promise<AgentChatResult>;
+  chat: (chatId: string, userMessage: string, media: IncomingMedia, chatContext?: unknown) => Promise<AgentChatResult>;
   getGroupChatAction: (message: string, sender: string, chatId: string) => Promise<{ action: 'respond' | 'react' | 'ignore'; reaction?: Reaction }>;
   getTextForEffect: (effectName: string) => Promise<string>;
   generateImage: (prompt: string) => Promise<string | null>;
@@ -247,8 +248,7 @@ async function processPendingChat(chatId: string) {
       merged.from,
       merged.combinedText,
       merged.lastMessageId,
-      merged.images,
-      merged.audio,
+      merged.media,
       merged.incomingEffect,
       merged.incomingReplyTo,
       merged.service,
@@ -435,7 +435,7 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
 }
 
 // The core processing logic extracted from the webhook handler
-async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0) {
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -464,8 +464,8 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   const participantNames = chatInfo.handles.map(h => h.handle);
 
   // In group chats, check if agent should respond, react, or ignore
-  // Always respond to voice memos/images - someone sending media is clearly trying to communicate
-  if (isGroupChat && audio.length === 0 && images.length === 0) {
+  // Always respond to any media (image/audio/video/doc) - someone sending media is clearly communicating
+  if (isGroupChat && !hasMedia(media)) {
     await waitForUserQuiet(chatId);
     const { action, reaction: quickReaction } = await agentClient.getGroupChatAction(text, from, chatId);
 
@@ -501,7 +501,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
-  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await withTypingKeptAlive(chatId, agentClient.chat(chatId, text, images, audio, {
+  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await withTypingKeptAlive(chatId, agentClient.chat(chatId, text, media, {
     isGroupChat,
     participantNames,
     chatName: chatInfo.display_name,
@@ -658,7 +658,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
 const createAgentWebhookHandler = (agentClient: AgentClient) => {
   return createWebhookHandler(
-    async (chatId, from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service) => {
+    async (chatId, from, text, messageId, media, incomingEffect, incomingReplyTo, service) => {
       if (!pendingChats.has(chatId)) {
         pendingChats.set(chatId, {
           chatId,
@@ -672,7 +672,7 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
 
       const pending = pendingChats.get(chatId)!;
       pending.messages.push({
-        from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service, receivedAt: Date.now()
+        from, text, messageId, media, incomingEffect, incomingReplyTo, service, receivedAt: Date.now()
       });
 
       // Reset the rolling window from THIS message; its length grows with the burst size (5s, 6s, …).
@@ -710,12 +710,20 @@ app.use(createGmailPushRouter({ sendFollowUp }));
 // In-app prompt diagnostics dashboard (guarded by DEBUG_TOKEN / localhost).
 app.use(createDiagnosticsRouter());
 
-// Primary webhook — Maria (Convo agent, delegates to Ops). The casts bridge each
-// agent's concrete client to the relaxed AgentClient contract.
-app.post('/webhook', createAgentWebhookHandler(convoClient as unknown as AgentClient));
+// Primary webhook — Maria via the media router: text → Convo, media → Convo-MM (delegates to Ops).
+// The casts bridge each agent's concrete client to the relaxed AgentClient contract.
+app.post('/webhook', createAgentWebhookHandler(routerClient as unknown as AgentClient));
 
-// Legacy webhook — original Deepseek persona, kept as a regression anchor.
-app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekClient as unknown as AgentClient));
+// Legacy webhook — original Deepseek persona, kept as a regression anchor. It predates the media bag
+// and native multimodal, so adapt the bag back to its (images, audio) signature (video/docs dropped).
+const deepseekAgent: AgentClient = {
+  chat: (chatId, userMessage, media, chatContext) =>
+    deepseekClient.chat(chatId, userMessage, media.images, media.audio, chatContext as never),
+  getGroupChatAction: deepseekClient.getGroupChatAction,
+  getTextForEffect: deepseekClient.getTextForEffect,
+  generateImage: deepseekClient.generateImage,
+};
+app.post('/webhook/deepseek', createAgentWebhookHandler(deepseekAgent));
 
 // Start server
 app.listen(PORT, () => {

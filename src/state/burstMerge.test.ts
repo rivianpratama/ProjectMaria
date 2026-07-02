@@ -4,9 +4,10 @@ process.env.TZ = 'UTC';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeBurst, BurstInputMessage } from './burstMerge.js';
+import { emptyMedia } from '../webhook/types.js';
 
 const msg = (over: Partial<BurstInputMessage>): BurstInputMessage => ({
-  from: '+15550001111', text: '', messageId: 'm', images: [], audio: [], ...over,
+  from: '+15550001111', text: '', messageId: 'm', media: emptyMedia(), ...over,
 });
 
 test('preserves every text-bearing message id and numbers the manifest in order', () => {
@@ -55,12 +56,23 @@ test('earliestReceivedAt is the min arrival time (or 0 when none are stamped)', 
 test('a text-less (media-only) message is excluded from the manifest/ids but its media survives', () => {
   const r = mergeBurst([
     msg({ text: 'real ask', messageId: 'm1' }),
-    msg({ text: '', messageId: 'm2', images: [{ url: 'u', mimeType: 'image/png' }] }),
+    msg({ text: '', messageId: 'm2', media: { images: [{ url: 'u', mimeType: 'image/png' }], audio: [], video: [], docs: [] } }),
   ]);
   assert.deepEqual(r.incomingMessageIds, ['m1']); // m2 has no text → not taggable
   assert.equal(r.manifest.length, 1);
   assert.equal(r.combinedText, 'real ask');
-  assert.deepEqual(r.images, [{ url: 'u', mimeType: 'image/png' }]);
+  assert.deepEqual(r.media.images, [{ url: 'u', mimeType: 'image/png' }]);
+});
+
+test('every media kind (image/audio/video/doc) is flat-mapped across the burst', () => {
+  const r = mergeBurst([
+    msg({ text: 'a', messageId: 'm1', media: { images: [{ url: 'i', mimeType: 'image/jpeg' }], audio: [{ url: 'a', mimeType: 'audio/mp4' }], video: [], docs: [] } }),
+    msg({ text: '', messageId: 'm2', media: { images: [], audio: [], video: [{ url: 'v', mimeType: 'video/mp4' }], docs: [{ url: 'd', mimeType: 'application/pdf' }] } }),
+  ]);
+  assert.deepEqual(r.media.images, [{ url: 'i', mimeType: 'image/jpeg' }]);
+  assert.deepEqual(r.media.audio, [{ url: 'a', mimeType: 'audio/mp4' }]);
+  assert.deepEqual(r.media.video, [{ url: 'v', mimeType: 'video/mp4' }]);
+  assert.deepEqual(r.media.docs, [{ url: 'd', mimeType: 'application/pdf' }]);
 });
 
 test('a whitespace-only message is excluded from the manifest/ids (but kept in combinedText, as before)', () => {

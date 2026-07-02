@@ -19,9 +19,28 @@ export function toOpenRouterContent(
   for (const b of content) {
     if (b.type === 'text') parts.push({ type: 'text', text: b.text });
     else if (b.type === 'image') parts.push({ type: 'image_url', image_url: { url: b.url } });
+    // Native audio: OpenRouter wants a bare base64 string + a format string (NOT a data: URL). The
+    // base64 is filled by the media inliner; drop the block if it's somehow still un-inlined (a
+    // partial input_audio part would 400). Same SDK-cast precedent as the file part below.
+    else if (b.type === 'audio') {
+      if (!b.data) { console.warn('[llm] audio block missing inlined data — dropping'); continue; }
+      parts.push({
+        type: 'input_audio',
+        input_audio: { data: b.data, format: b.format ?? 'm4a' },
+      } as unknown as OpenAI.Chat.Completions.ChatCompletionContentPart);
+    }
+    // Native video: a data:<mime>;base64,… URL (Gemini/Vertex can't fetch CDN links). base64 filled
+    // by the inliner; drop if missing.
+    else if (b.type === 'video') {
+      if (!b.data) { console.warn('[llm] video block missing inlined data — dropping'); continue; }
+      parts.push({
+        type: 'video_url',
+        video_url: { url: `data:${b.mimeType};base64,${b.data}` },
+      } as unknown as OpenAI.Chat.Completions.ChatCompletionContentPart);
+    }
     // PDF/document: OpenRouter parses it server-side via the file-parser plugin (attached below),
     // so — unlike the old fallback — the contract text actually reaches the model.
-    else parts.push({
+    else if (b.type === 'document') parts.push({
       type: 'file',
       file: { filename: 'document.pdf', file_data: `data:${b.mediaType};base64,${b.data}` },
     } as unknown as OpenAI.Chat.Completions.ChatCompletionContentPart);
@@ -39,6 +58,12 @@ export function toOpenRouterTools(tools: LlmToolDef[]): OpenAI.Chat.Completions.
 /** True when any message carries a PDF/document block (drives the file-parser plugin). */
 export function hasDocument(req: LlmRequest): boolean {
   return req.messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === 'document'));
+}
+
+/** True when any message carries native audio/video — OpenRouter-only (Anthropic can't run these). */
+export function hasNativeMedia(req: LlmRequest): boolean {
+  return req.messages.some(m =>
+    Array.isArray(m.content) && m.content.some(b => b.type === 'audio' || b.type === 'video'));
 }
 
 /** OpenRouter create-params plus the non-SDK body field `plugins` (file-parser). */

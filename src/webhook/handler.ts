@@ -7,7 +7,10 @@ import {
   extractTextContent,
   extractImageUrls,
   extractAudioUrls,
-  ExtractedMedia,
+  extractVideoUrls,
+  extractDocUrls,
+  hasMedia,
+  IncomingMedia,
   MessageEffect,
   ReplyTo,
 } from './types.js';
@@ -15,7 +18,7 @@ import {
 export type MessageService = 'iMessage' | 'SMS' | 'RCS';
 
 export interface MessageHandler {
-  (chatId: string, from: string, text: string, messageId: string, images: ExtractedMedia[], audio: ExtractedMedia[], incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService): Promise<void>;
+  (chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService): Promise<void>;
 }
 
 export type TypingHandler = (chatId: string) => Promise<void>;
@@ -143,10 +146,14 @@ export function createWebhookHandler(onMessage: MessageHandler, onTypingStarted?
       }
 
       const text = extractTextContent(parts);
-      const images = extractImageUrls(parts);
-      const audio = extractAudioUrls(parts);
+      const media: IncomingMedia = {
+        images: extractImageUrls(parts),
+        audio: extractAudioUrls(parts),
+        video: extractVideoUrls(parts),
+        docs: extractDocUrls(parts),
+      };
 
-      if (!text.trim() && images.length === 0 && audio.length === 0) {
+      if (!text.trim() && !hasMedia(media)) {
         console.log(`[webhook] Skipping empty message`);
         return;
       }
@@ -154,13 +161,15 @@ export function createWebhookHandler(onMessage: MessageHandler, onTypingStarted?
       const effectInfo = incomingEffect ? ` [effect: ${incomingEffect.type}/${incomingEffect.name}]` : '';
       const replyInfo = incomingReplyTo ? ` [reply to: ${incomingReplyTo.message_id.slice(0, 8)}...]` : '';
       const mediaInfo = [
-        images.length > 0 ? `${images.length} image(s)` : '',
-        audio.length > 0 ? `${audio.length} audio` : '',
+        media.images.length > 0 ? `${media.images.length} image(s)` : '',
+        media.audio.length > 0 ? `${media.audio.length} audio` : '',
+        media.video.length > 0 ? `${media.video.length} video` : '',
+        media.docs.length > 0 ? `${media.docs.length} doc(s)` : '',
       ].filter(Boolean).join(', ');
       console.log(`[webhook] Message from ${from}: "${text.substring(0, 50)}..."${mediaInfo ? ` [${mediaInfo}]` : ''}${effectInfo}${replyInfo}`);
 
       try {
-        await onMessage(chat_id, from, text, message_id, images, audio, incomingEffect, incomingReplyTo, service);
+        await onMessage(chat_id, from, text, message_id, media, incomingEffect, incomingReplyTo, service);
       } catch (error) {
         console.error(`[webhook] Error handling message:`, error);
       }

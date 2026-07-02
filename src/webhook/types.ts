@@ -97,6 +97,24 @@ export interface ExtractedMedia {
   mimeType: string;
 }
 
+/** All non-text media on one inbound turn, grouped by kind. Threaded from the webhook to the agents. */
+export interface IncomingMedia {
+  images: ExtractedMedia[];
+  audio: ExtractedMedia[];
+  video: ExtractedMedia[];
+  docs: ExtractedMedia[];
+}
+
+/** A fresh, empty media bag (new arrays each call — safe to pass where none was received). */
+export function emptyMedia(): IncomingMedia {
+  return { images: [], audio: [], video: [], docs: [] };
+}
+
+/** True when a turn carries any non-text content (drives routing + the group-chat classifier skip). */
+export function hasMedia(m: IncomingMedia): boolean {
+  return m.images.length > 0 || m.audio.length > 0 || m.video.length > 0 || m.docs.length > 0;
+}
+
 export function extractImageUrls(parts: MessagePart[]): ExtractedMedia[] {
   return parts
     .filter((part): part is MediaPart =>
@@ -117,4 +135,28 @@ export function extractAudioUrls(parts: MessagePart[]): ExtractedMedia[] {
       part.mime_type.startsWith('audio/')
     )
     .map(part => ({ url: part.url!, mimeType: part.mime_type! }));
+}
+
+export function extractVideoUrls(parts: MessagePart[]): ExtractedMedia[] {
+  return parts
+    .filter((part): part is MediaPart =>
+      part.type === 'media' &&
+      !!part.url &&
+      !!part.mime_type &&
+      part.mime_type.startsWith('video/')
+    )
+    .map(part => ({ url: part.url!, mimeType: part.mime_type! }));
+}
+
+// Everything with a fetchable URL that ISN'T image/audio/video — PDFs, docs, and other attachments.
+// A missing mime defaults to application/octet-stream so nothing with a URL is silently dropped.
+// (PDFs are the reliably-readable case; other types are routed but may not be model-readable.)
+export function extractDocUrls(parts: MessagePart[]): ExtractedMedia[] {
+  return parts
+    .filter((part): part is MediaPart => {
+      if (part.type !== 'media' || !part.url) return false;
+      const mime = part.mime_type || '';
+      return !mime.startsWith('image/') && !mime.startsWith('audio/') && !mime.startsWith('video/');
+    })
+    .map(part => ({ url: part.url!, mimeType: part.mime_type || 'application/octet-stream' }));
 }

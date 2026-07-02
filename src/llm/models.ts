@@ -31,6 +31,22 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.JUDGE_MODEL || 'claude-sonnet-4-6',
     openrouter: process.env.JUDGE_MODEL_OPENROUTER || 'anthropic/claude-sonnet-4.6',
   },
+  // Convo-MM: the multimodal chat voice. Same tools/persona as Convo, but runs on a model that
+  // ingests image/audio/video/PDF NATIVELY (default Gemini flash). The `anthropic` slug is a
+  // required placeholder — this role runs on OpenRouter and never falls back (Anthropic has no
+  // native audio/video; see hasNativeMedia in callLLM). NOTE: role id is `convo_mm`, persona folder
+  // is `convomm` (matches src/agents/<name>/Context.md); the split is intentional.
+  convo_mm: {
+    anthropic: process.env.CONVO_MM_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.CONVO_MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
+  },
+  // Reanalyze: a tiny YES/NO classifier — does a text follow-up need a previously-sent attachment
+  // re-examined? Runs on DeepSeek (text-only, cheap); OpenRouter in practice. The anthropic slug is
+  // a required placeholder.
+  reanalyze: {
+    anthropic: process.env.REANALYZE_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.REANALYZE_MODEL_OPENROUTER || 'deepseek/deepseek-v4-flash',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
@@ -39,6 +55,8 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   classify: 20,
   autonome: 400,
   judge: 800, // structured verdict (tool call) + a short voiced surfacing message
+  convo_mm: 1024, // same tier as convo — short chat replies
+  reanalyze: 8, // one word: YES / NO
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
@@ -48,14 +66,15 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 // on OpenRouter they need a TOOLS-CAPABLE model (supported_parameters includes "tools").
 // A non-empty value that is neither provider is a typo — warn and default to anthropic
 // rather than silently swallowing it.
-function parseProvider(envName: string): LlmProvider {
+function parseProvider(envName: string, fallback: LlmProvider = 'anthropic'): LlmProvider {
   const raw = process.env[envName];
   const v = (raw || '').trim().toLowerCase();
   if (v === 'openrouter') return 'openrouter';
-  if (v !== '' && v !== 'anthropic') {
-    console.warn(`[llm] ${envName}="${raw}" is not 'anthropic' or 'openrouter' — defaulting to anthropic`);
+  if (v === 'anthropic') return 'anthropic';
+  if (v !== '') {
+    console.warn(`[llm] ${envName}="${raw}" is not 'anthropic' or 'openrouter' — defaulting to ${fallback}`);
   }
-  return 'anthropic';
+  return fallback;
 }
 
 export const PROVIDERS: Record<LlmRole, LlmProvider> = {
@@ -64,6 +83,11 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   classify: parseProvider('CLASSIFY_PROVIDER'),
   autonome: parseProvider('AUTONOME_PROVIDER'),
   judge: parseProvider('JUDGE_PROVIDER'),
+  // Multimodal route is OpenRouter-only (native audio/video), so default this role to openrouter
+  // even if CONVO_MM_PROVIDER is unset.
+  convo_mm: parseProvider('CONVO_MM_PROVIDER', 'openrouter'),
+  // Reanalyze runs on DeepSeek (OpenRouter) — default to openrouter even if the env line is missing.
+  reanalyze: parseProvider('REANALYZE_PROVIDER', 'openrouter'),
 };
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to

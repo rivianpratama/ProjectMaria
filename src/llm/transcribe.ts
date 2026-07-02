@@ -13,8 +13,8 @@ const client = process.env.OPENROUTER_API_KEY
   ? new OpenAI({ apiKey: process.env.OPENROUTER_API_KEY, baseURL: 'https://openrouter.ai/api/v1' })
   : null;
 
-/** Map an audio MIME type to the OpenRouter `format` string. */
-function formatFromMime(mime: string): string {
+/** Map an audio MIME type to the OpenRouter `format` string. Shared with the media inliner. */
+export function formatFromMime(mime: string): string {
   const m = (mime || '').toLowerCase();
   if (m.includes('mp4') || m.includes('m4a') || m.includes('aac')) return 'm4a'; // iMessage voice memos
   if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';

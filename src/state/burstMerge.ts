@@ -7,15 +7,14 @@
 // unchanged. `manifest` + `incomingMessageIds` are the ordered, text-bearing subset the model is shown
 // (numbered [msg 1], [msg 2] …) and that the send path maps `[[re:N]]` tags back onto.
 
-import type { ExtractedMedia, MessageEffect, ReplyTo } from '../webhook/types.js';
+import type { IncomingMedia, MessageEffect, ReplyTo } from '../webhook/types.js';
 import type { MessageService } from '../webhook/handler.js';
 
 export interface BurstInputMessage {
   from: string;
   text: string;
   messageId: string;
-  images: ExtractedMedia[];
-  audio: ExtractedMedia[];
+  media: IncomingMedia;
   incomingEffect?: MessageEffect;
   incomingReplyTo?: ReplyTo;
   service?: MessageService;
@@ -33,8 +32,7 @@ export interface MergedBurst {
   incomingEffect?: MessageEffect;
   lastMessageId: string;
   from: string;
-  images: ExtractedMedia[];
-  audio: ExtractedMedia[];
+  media: IncomingMedia;
   service?: MessageService;
   // Earliest arrival time in the batch — used to tell whether the reply is "gapped" (Maria sent other
   // bubbles after these messages arrived, so the reply needs a quote to stay connected to them).
@@ -55,8 +53,12 @@ export function mergeBurst(messages: BurstInputMessage[]): MergedBurst {
     incomingEffect: messages.find(m => m.incomingEffect)?.incomingEffect,
     lastMessageId: last?.messageId,
     from: last?.from,
-    images: messages.flatMap(m => m.images),
-    audio: messages.flatMap(m => m.audio),
+    media: {
+      images: messages.flatMap(m => m.media.images),
+      audio: messages.flatMap(m => m.media.audio),
+      video: messages.flatMap(m => m.media.video),
+      docs: messages.flatMap(m => m.media.docs),
+    },
     service: last?.service,
     earliestReceivedAt: receivedTimes.length ? Math.min(...receivedTimes) : 0,
   };

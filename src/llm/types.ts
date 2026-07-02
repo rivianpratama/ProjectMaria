@@ -1,13 +1,27 @@
 // Provider-neutral LLM shapes so agents never import SDK types directly.
 
-export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge';
+export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge' | 'convo_mm' | 'reanalyze';
 export type LlmProvider = 'anthropic' | 'openrouter';
 
 export interface LlmTextBlock { type: 'text'; text: string }
 export interface LlmImageBlock { type: 'image'; url: string; mimeType?: string }
 /** PDF/document block — Anthropic-native (used for contract extraction). */
 export interface LlmDocumentBlock { type: 'document'; mediaType: string; data: string } // base64
-export type LlmContentBlock = LlmTextBlock | LlmImageBlock | LlmDocumentBlock;
+/**
+ * Native audio for the OpenRouter multimodal route (input_audio). Carries a remote `url` +
+ * `mimeType` when built from an inbound media part; the OpenRouter inliner fills `data` (base64) +
+ * `format` at the provider boundary (its wire shape is a bare base64 string + a format string, NOT
+ * a data: URL). Anthropic has no native audio, so these must not reach it (see hasNativeMedia).
+ */
+export interface LlmAudioBlock { type: 'audio'; url?: string; mimeType: string; data?: string; format?: string }
+/**
+ * Native video for the OpenRouter multimodal route (video_url). Like audio, carries a remote `url` +
+ * `mimeType` pre-inline; the inliner fills `data` (base64) and the mapper wraps it into a
+ * `data:<mime>;base64,…` URL. Anthropic-unsupported (see hasNativeMedia).
+ */
+export interface LlmVideoBlock { type: 'video'; url?: string; mimeType: string; data?: string }
+export type LlmContentBlock =
+  | LlmTextBlock | LlmImageBlock | LlmDocumentBlock | LlmAudioBlock | LlmVideoBlock;
 
 export interface LlmMessage {
   role: 'user' | 'assistant';

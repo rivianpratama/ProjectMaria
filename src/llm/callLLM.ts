@@ -1,8 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
-import { buildOpenRouterParams, hasDocument } from './openrouterRequest.js';
+import { buildOpenRouterParams, hasDocument, hasNativeMedia } from './openrouterRequest.js';
 import { inlineImageBlocks } from './inlineImages.js';
+import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
@@ -23,12 +24,20 @@ function shouldFallback(err: unknown): boolean {
 // --- Anthropic ------------------------------------------------------------
 function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.ContentBlockParam[] | string {
   if (typeof content === 'string') return content;
-  return content.map((b): Anthropic.ContentBlockParam => {
-    if (b.type === 'text') return { type: 'text', text: b.text };
-    if (b.type === 'image') return { type: 'image', source: { type: 'url', url: b.url } };
-    // document (PDF)
-    return { type: 'document', source: { type: 'base64', media_type: b.mediaType as 'application/pdf', data: b.data } };
-  });
+  const out: Anthropic.ContentBlockParam[] = [];
+  for (const b of content) {
+    if (b.type === 'text') out.push({ type: 'text', text: b.text });
+    else if (b.type === 'image') out.push({ type: 'image', source: { type: 'url', url: b.url } });
+    else if (b.type === 'document') out.push({ type: 'document', source: { type: 'base64', media_type: b.mediaType as 'application/pdf', data: b.data } });
+    else {
+      // audio | video — Anthropic has no native support. The fallback guard (hasNativeMedia) keeps
+      // these off this path in practice; this is a belt-and-suspenders drop-with-note so a
+      // misconfigured role degrades to text instead of throwing.
+      console.warn(`[llm] ${b.type} block dropped on the Anthropic path (unsupported)`);
+      out.push({ type: 'text', text: `[${b.type} attachment omitted — not supported on this model]` });
+    }
+  }
+  return out;
 }
 
 // The web_search server tool can return stop_reason 'pause_turn' mid-turn; we must echo the
@@ -109,9 +118,10 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
 // the pure, unit-tested ./openrouterRequest module. Here we only make the call + parse the reply.
 async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   if (!openrouter) throw new Error('OPENROUTER_API_KEY not configured (fallback unavailable)');
-  // Inline remote images as base64 first — OpenRouter providers (esp. Google/Gemini) can't reliably
-  // fetch remote image URLs, and messaging-CDN links are often not publicly retrievable.
-  const params = buildOpenRouterParams(await inlineImageBlocks(req));
+  // Inline remote media as base64 first — OpenRouter providers (esp. Google/Gemini) can't reliably
+  // fetch remote image/audio/video URLs, and messaging-CDN links are often not publicly retrievable.
+  // Each inliner only touches its own block types, so the order is irrelevant.
+  const params = buildOpenRouterParams(await inlineMediaBlocks(await inlineImageBlocks(req)));
   const model = params.model;
 
   const resp = await openrouter.chat.completions.create(params);
@@ -156,7 +166,10 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   // (deadlines/parties), so a silent engine swap on a transient blip could write subtly-wrong deal
   // data as status:'ok'. For document requests we therefore do NOT fall back — a clean failure
   // (the caller degrades gracefully) beats durably-wrong data. Non-document requests are unaffected.
-  const fallbackUsable = !hasDocument(req) && (fallback === 'anthropic' || !!openrouter);
+  // Also never fall back when the request carries native audio/video: the MM route runs
+  // primary=openrouter, and Anthropic can't take audio/video — a fallback would silently drop the
+  // media (wrong answer) or 400. A clean failure (the caller degrades) is better.
+  const fallbackUsable = !hasDocument(req) && !hasNativeMedia(req) && (fallback === 'anthropic' || !!openrouter);
 
   let result: LlmResult;
   try {
