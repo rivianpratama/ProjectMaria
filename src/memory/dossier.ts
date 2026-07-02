@@ -167,7 +167,7 @@ export async function updateDossier(handle: string, recent: StoredMessage[]): Pr
     const res = await callLLM({
       role: 'classify',
       maxTokens: 600,
-      system: `You maintain a concise markdown dossier of durable facts ABOUT THE USER (a real-estate agent by profession), for an assistant to reference. Capture ONLY long-lived facts about the person: name/how they like to be addressed (e.g. a nickname or "call me Chief"), location, communication style (e.g. casual/lowercase, brief), brokerage, commission split, market area, preferred lenders/title companies, recurring working habits, and stable personal context.
+      system: `You maintain a concise markdown dossier of durable facts ABOUT THE USER (a real-estate agent by profession), for an assistant to reference. Capture ONLY long-lived facts about the person: name/how they like to be addressed (e.g. a nickname or "call me Chief"), location — ESPECIALLY the US state(s) they do business in (rules differ by state, so always record a state when one surfaces), communication style (e.g. casual/lowercase, brief), brokerage, commission split, market area, preferred lenders/title companies, recurring working habits, and stable personal context.
 
 NEVER record anything about the ASSISTANT's scope, capabilities, or what it can/can't do. Specifically, do NOT write "Scope", "Capabilities", "Out of scope", "in scope", "not my lane", "requires Gmail", "works best with an active deal", or any list of things the assistant does or refuses — the assistant's abilities are defined by its own instructions, NOT learned from conversations, and recording them here corrupts its behavior. Also skip ephemeral chatter, one-off questions, and deal-specific data (that lives elsewhere).
 

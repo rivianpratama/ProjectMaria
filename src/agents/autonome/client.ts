@@ -24,8 +24,14 @@ import type { OpsTask, OpsResult, TaskKind } from '../types.js';
 // Recent window prepended for register/continuity only (never a fact source).
 const HISTORY_WINDOW = 10;
 // If their last message landed within this window, treat the chat as a LIVE exchange and weave
-// the reach-out into it rather than opening cold. Wide enough that app-vs-DB clock skew on the
-// message timestamp is irrelevant; a missing timestamp degrades to "not live" (never barge).
+// the reach-out into it rather than opening cold.
+// DELIBERATE cross-clock comparison: `lastAt` is a DB-clock timestamp and we compare it against
+// app-clock Date.now(), which the conversation repo warns against for CORRECTNESS-critical
+// checks. Here it's fine by construction: the window is 90s wide against clock skews measured
+// in ms-to-low-seconds, and both failure modes are soft (weave-in when idle = one slightly odd
+// segue; cold-open mid-chat = the persona's normal orient-first). A missing timestamp degrades
+// to "not live" (never barge). Don't reuse this shortcut where facts depend on ordering —
+// interveningMessages does it properly on a single clock.
 const LIVE_EXCHANGE_MS = 90_000;
 
 function buildOpsTask(a: Automation): OpsTask {

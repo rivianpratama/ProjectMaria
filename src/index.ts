@@ -85,15 +85,25 @@ function splitSentences(bubble: string): string[] {
 // for cleanResponse to normalize, so ranges are never chopped across two bubbles.
 function splitIntoBubbles(text: string): string[] {
   return text
+    // Normalize SPACED numeric/currency ranges ("$1,800 – $2,000", "3 – 5") to a tight
+    // hyphen BEFORE the split below, or the spaced-dash rule would chop the range across
+    // two bubbles. Word-level spaced dashes still split (that rule stays).
+    .replace(/([\d%])\s+[—–]\s+([$€£¥]?\d)/g, '$1-$2')
     .split(/\s*---\s*|[\r\n]+|\s+[—–]\s+/)
     .flatMap(m => splitSentences(m))
     .map(m => cleanResponse(m))
     .filter(m => m.length > 0);
 }
 
-// Track message count per chat for contact card sharing
+// Track message count per chat for contact card sharing.
+// The Linq API can only share MARIA'S OWN card (verified: POST /chats/{id}/share_contact_card
+// takes no body — always the from-number's card; docs.linqapp.com). Re-sharing it every few
+// messages reads as self-promo spam mid-conversation, so it's opt-in and off by default;
+// when enabled, the card still goes out on the FIRST message (so Maria's name/photo replace
+// the bare number) and then on the interval.
 const chatMessageCount = new Map<string, number>();
-const CONTACT_CARD_INTERVAL = 5; // Share every N messages
+const CONTACT_CARD_PROMO = process.env.CONTACT_CARD_PROMO === 'true';
+const CONTACT_CARD_INTERVAL = Number(process.env.CONTACT_CARD_INTERVAL || 5); // every N messages, when promo enabled
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -444,8 +454,10 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   const count = (chatMessageCount.get(chatId) || 0) + 1;
   chatMessageCount.set(chatId, count);
 
-  // Share contact card on first message or every N messages
-  const shouldShareContact = count === 1 || count % CONTACT_CARD_INTERVAL === 0;
+  // Share Maria's own card on the very first message (name/photo instead of a bare number);
+  // the every-N-messages re-share is opt-in via CONTACT_CARD_PROMO (default off — it reads
+  // as self-promo spam mid-conversation).
+  const shouldShareContact = count === 1 || (CONTACT_CARD_PROMO && count % CONTACT_CARD_INTERVAL === 0);
 
   // Mark as read, start typing, get chat info, and fetch user profile in parallel
   const parallelTasks: Promise<unknown>[] = [markAsRead(chatId), startTyping(chatId), getChat(chatId), getUserProfile(from)];
