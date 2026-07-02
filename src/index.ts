@@ -22,7 +22,7 @@ import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
-import { redactInternalTools } from './agents/guardrails.js';
+import { redactInternalTools, stripOpsScaffolding } from './agents/guardrails.js';
 import type { OpsTask } from './agents/types.js';
 
 // Short, stable fingerprint of a persona body so /health can confirm which version is live.
@@ -360,16 +360,18 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
   // Hard guardrail: this is the single send path for EVERY user-facing bubble (live reply,
   // Ops follow-up, sweeper, post-OAuth). Per bubble we (1) strip any `[[re:N]]` reply-routing tag
   // — a backstop so a model slip from ANY agent can never leak it, even when targets aren't supplied
-  // — and (2) scrub internal tool names, so nothing (a model slip, or the composer-failure path that
-  // falls back to Ops' raw summary) can ever reach the user. A bubble that is empty after stripping
-  // (e.g. it was only a tag) is dropped so we never POST blank text to Linq. Inter-agent text
-  // (meta-prompts to Ops) never passes through here. `targets` (aligned to rawBubbles by index) gives
-  // each surviving bubble its own native reply target; without it we fall back to replyToFirst.
+  // — (2) scrub internal tool names, and (3) strip raw Ops summary scaffolding (ANSWER:/SOURCE:/
+  // FLAGS:/Subject:/Sender: labels), so nothing — a model slip, or the composer-failure path that
+  // falls back to Ops' raw summary — can ever reach the user as a labeled machine block. A bubble
+  // that is empty after stripping (e.g. it was only a tag or a bare SOURCE:/FLAGS: line) is dropped
+  // so we never POST blank text to Linq. Inter-agent text (meta-prompts to Ops) never passes through
+  // here. `targets` (aligned to rawBubbles by index) gives each surviving bubble its own native
+  // reply target; without it we fall back to replyToFirst.
   const prepared: { text: string; replyTo?: ReplyTo }[] = [];
   for (let i = 0; i < rawBubbles.length; i++) {
     const stripped = stripReplyTag(rawBubbles[i]);
     if (stripped !== rawBubbles[i]) console.warn('[guardrail] stripped a reply-routing tag from a user-facing bubble');
-    const text = redactInternalTools(stripped);
+    const text = stripOpsScaffolding(redactInternalTools(stripped));
     if (!text) continue;
     const replyTo = opts.targets?.[i] ?? (i === 0 ? opts.replyToFirst : undefined);
     prepared.push({ text, replyTo });

@@ -96,7 +96,15 @@ function fallbackText(a: Automation, result: OpsResult | null): string {
   if (result && result.status !== 'ok') {
     return `tried to run something you set up\n---\ncouldnt finish it just now\n---\nwant me to try again in a bit?`;
   }
-  return result?.summary || a.instruction;
+  // Branch B (fresh-data automation, Ops succeeded) but the voicing model failed/returned empty:
+  // NEVER relay result.summary here — it's the raw Ops block (ANSWER:/SOURCE:/FLAGS: labels) and
+  // nothing re-voices it on this path. Send a safe, in-character heads-up instead; the sendBubbles
+  // stripOpsScaffolding tripwire is the final backstop. (A plain reminder has no Ops result, so it
+  // still voices its own stored instruction, which is user/Maria-authored text and safe to relay.)
+  if (result?.status === 'ok') {
+    return `had an update for you on something you set up\n---\nmy end glitched sending it\n---\nping me and i'll pull it right back up`;
+  }
+  return a.instruction;
 }
 
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {

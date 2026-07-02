@@ -46,3 +46,43 @@ export function redactInternalTools(text: string | null | undefined): string {
   }
   return out;
 }
+
+// The SECOND user-facing invariant, backed by code for the same reason (§10.1): the Ops engine
+// writes its result as a labeled, machine-shaped block — "ANSWER:", "SOURCE:", "FLAGS:",
+// "NO RESULT:", and, for email findings, "Subject:"/"Sender:"/"Summary:" (see ops/Context.md).
+// The Composer persona is supposed to strip every one of those and re-voice into Maria's chat
+// voice. When that primary defense doesn't run — the composer-failure fallback that would relay
+// Ops' raw summary with no model in the loop (orchestrator.composeFollowUp / autonome fallbackText)
+// — this is the deterministic tripwire that keeps the scaffolding off the user's phone.
+//
+// It does NOT re-voice (no third-person→second-person, no reshaping) — that stays the persona's
+// job. It only removes the machine labels so a slipped summary can't land as a labeled block.
+// Applied per line because the send path has already split the text into bubbles on newlines/---.
+
+// Whole lines that are pure back-office machinery (the "how"/where the Composer always drops).
+const OPS_DROP_LINE = /^\s*(?:SOURCE|FLAGS)\s*:/i;
+// Labels that prefix a real value — drop the label, keep the value.
+const OPS_STRIP_LABEL = /^\s*(?:ANSWER|NO RESULT|SUMMARY|SUBJECT|SENDER)\s*:\s*/i;
+
+/**
+ * Strip raw Ops summary scaffolding (ANSWER:/SOURCE:/FLAGS:/NO RESULT:/Subject:/Sender:/Summary:
+ * labels) from a single piece of user-facing text. Idempotent, never throws, and safe to call on
+ * every outbound bubble alongside redactInternalTools. Logs once per hit — a hit means the Composer
+ * was bypassed and a persona/fallback path needs reinforcing (§10.1, §13). Never re-voices; only
+ * removes the labels so a leaked scaffold degrades to plain text instead of a labeled block.
+ */
+export function stripOpsScaffolding(text: string | null | undefined): string {
+  if (!text) return text ?? '';
+  let hit = false;
+  const kept: string[] = [];
+  for (const line of text.split('\n')) {
+    if (OPS_DROP_LINE.test(line)) { hit = true; continue; }        // SOURCE:/FLAGS: → drop the line
+    const stripped = line.replace(OPS_STRIP_LABEL, '');            // ANSWER:/Subject:/… → keep value
+    if (stripped !== line) hit = true;
+    kept.push(stripped);
+  }
+  if (!hit) return text;
+  console.warn('[guardrail] stripped raw Ops scaffolding from user-facing text');
+  // Collapse blank lines a dropped SOURCE/FLAGS line may have left behind.
+  return kept.join('\n').replace(/\n{2,}/g, '\n').trim();
+}

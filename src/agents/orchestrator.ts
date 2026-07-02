@@ -152,16 +152,30 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // their style preferences (override style only, never fidelity).
     const userCtx = await buildUserContextBlock(handle);
     const system = userCtx ? `${loadContext('composer')}\n\n${userCtx}` : loadContext('composer');
-    const res = await callLLM({
-      role: 'convo',
-      system,
-      maxTokens: 400,
-      messages,
-      trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
-    });
-    if (res.text) return res.text;
-    // Empty model output: fall through to the safe degraded-path text below.
-    throw new Error('composer returned no text');
+    // One retry before we degrade. The composer failures we actually see are transient — a 5xx/429
+    // or timeout that outlived the SDK's own retries, or an empty completion — and this path is
+    // fire-and-forget, so a second attempt is well within budget and converts most incidents into a
+    // clean re-voice. A second empty/failed attempt falls through to the SAFE degraded text below
+    // (never the raw summary). callLLM already handles cross-provider fallback for transient errors.
+    let lastErr: unknown;
+    for (let n = 1; n <= 2; n++) {
+      try {
+        const res = await callLLM({
+          role: 'convo',
+          system,
+          maxTokens: 400,
+          messages,
+          trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
+        });
+        if (res.text) return res.text;
+        lastErr = new Error('composer returned no text');
+      } catch (err) {
+        lastErr = err;
+      }
+      if (n < 2) console.warn('[orchestrator] composer attempt failed, retrying once');
+    }
+    // Both attempts came back empty / threw: hand off to the degraded path below.
+    throw lastErr;
   } catch (err) {
     console.error('[orchestrator] composeFollowUp failed', err);
     // Degraded path (no model in the loop): still reach the user, leak nothing, invent nothing
@@ -174,9 +188,13 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
         ? "couldn't track that one down\n---\nwant me to try it another way?"
         : "which one did you want me to look at?";
     }
-    // Defense-in-depth: sendBubbles redacts every outgoing bubble anyway, but never hand a
-    // raw Ops summary further down the pipe with a brand name still in it.
-    return redactInternalTools(result.summary);
+    // 'answer' with no model left in the loop. We must NOT relay result.summary: it's the raw Ops
+    // block (ANSWER:/SOURCE:/FLAGS: labels, machine-shaped prose) and re-voicing it is the ONE thing
+    // the composer exists to do (charter §9.5: reach the user, invent nothing, leak nothing). The
+    // real answer is already stashed in recent_research above, so a re-ask is answered from cache in
+    // Maria's own voice — this line just keeps the seam intact until then. (sendBubbles' stripOps-
+    // Scaffolding tripwire is the final backstop if any raw text ever reaches the pipe anyway.)
+    return "i've got that for you\n---\nmy end glitched sending it though\n---\nping me again and i'll fire it right over";
   }
 }
 
