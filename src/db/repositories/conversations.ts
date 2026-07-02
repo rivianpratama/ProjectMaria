@@ -4,11 +4,12 @@ import type { StoredMessage } from '../types.js';
 
 export type { StoredMessage } from '../types.js';
 
-// Conversation history retention. Bumped from the original 1h to 24h so that
-// deal-relevant facts have a wider window to be extracted into the relational
-// tables before the chat context is pruned.
-const RETENTION_MS = 24 * 60 * 60 * 1000;
-const MAX_MESSAGES = 20;
+// Conversation history retention. Bumped 1h → 24h → 7d: the live context windows still
+// slice to the last ~10-20 messages (cost unchanged), but keeping a week lets the
+// recall path (searchMessages) answer "what did we say about X the other day" and gives
+// deal-relevant facts a wide window to be extracted into the relational tables.
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_MESSAGES = 40;
 
 export async function getConversation(chatId: string): Promise<StoredMessage[]> {
   const supabase = getSupabase();
@@ -73,6 +74,48 @@ export async function addMessage(
     }
   }
   return memAdd(chatId, role, content, handle);
+}
+
+/**
+ * Keyword recall over the stored history window (newest first, returned oldest-first).
+ * Powers "what did we say about X the other day" — beyond this window, durable facts
+ * live in the dossier / important notes, not the chat log.
+ */
+export async function searchMessages(chatId: string, keyword: string, limit = 12): Promise<StoredMessage[]> {
+  const kw = keyword.trim();
+  if (!kw) return [];
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const cutoff = new Date(Date.now() - RETENTION_MS).toISOString();
+      const escaped = kw.replace(/[%_]/g, '\\$&');
+      const { data, error } = await supabase
+        .from('messages')
+        .select('role, content, handle, created_at')
+        .eq('chat_id', chatId)
+        .gt('created_at', cutoff)
+        .ilike('content', `%${escaped}%`)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (error) throw error;
+      return (data ?? [])
+        .reverse()
+        .map(r => ({
+          role: r.role,
+          content: r.content,
+          ...(r.handle ? { handle: r.handle } : {}),
+          ...(r.created_at ? { at: Date.parse(r.created_at) } : {}),
+        }));
+    } catch (error) {
+      logDbError('searchMessages', error);
+    }
+  }
+  const cutoffMs = Date.now() - RETENTION_MS;
+  const lower = kw.toLowerCase();
+  return (mem.messages.get(chatId) ?? [])
+    .filter(m => m.at > cutoffMs && m.content.content.toLowerCase().includes(lower))
+    .slice(-limit)
+    .map(m => ({ ...m.content, at: m.at }));
 }
 
 export async function clearConversation(chatId: string): Promise<void> {

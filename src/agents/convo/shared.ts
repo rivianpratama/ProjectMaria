@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { loadContext } from '../loadContext.js';
 import { createConsentLink } from '../../oauth/google.js';
-import { createAutomation, listAutomations, cancelAutomation } from '../../db/repositories/automations.js';
+import { createAutomation, listAutomations, cancelAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { disconnectGmail } from '../../pipeline/gmailWatch.js';
 import {
-  getPreference, setPreference,
+  getPreference, setPreference, addImportantNote,
   listDirectives, addDirective, updateDirective, removeDirective,
 } from '../../db/repositories/memory.js';
 import { validateDirective } from '../../memory/preferences.js';
@@ -101,6 +101,7 @@ function formatWhen(iso: string, tz: string): string {
 // Persist an automation the agent asked for. Returns a `confirmation` (used as a
 // fallback only if the model wrote no text of its own) or an `error` note to append.
 type ScheduleResult = { confirmation?: string; error?: string };
+
 async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<ScheduleResult> {
   const instruction = String(input.instruction ?? '').trim();
   if (!instruction) return {};
@@ -117,14 +118,15 @@ async function handleScheduleAutomation(input: Record<string, unknown>, handle: 
       if (!cron || !isValidCron(cron, timezone)) {
         return { error: "hmm, couldn't lock in that repeat schedule\n---\nmind telling me the timing again?" };
       }
-      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'cron', cron, timezone, needsOps, opsKind, respectQuietHours: false });
+      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'cron', cron, timezone, needsOps, opsKind, respectQuietHours: false, dedupeKey: deriveDedupeKey('convo', instruction, cron) });
       confirmation = "all set 👍\n---\ni'll keep reminding you on that schedule";
     } else {
       const ts = Date.parse(String(input.fire_at ?? ''));
       if (Number.isNaN(ts)) return { error: "i didn't catch when you want that\n---\nwhat time should i remind you?" };
       if (ts <= Date.now()) return { error: "that time's already passed\n---\nwant me to set it for later instead?" };
-      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'once', nextRunAt: new Date(ts).toISOString(), timezone, needsOps, opsKind, respectQuietHours: false });
-      confirmation = `all set 👍\n---\ni'll remind you ${formatWhen(new Date(ts).toISOString(), timezone).toLowerCase()}`;
+      const fireAtIso = new Date(ts).toISOString();
+      created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'once', nextRunAt: fireAtIso, timezone, needsOps, opsKind, respectQuietHours: false, dedupeKey: deriveDedupeKey('convo', instruction, fireAtIso) });
+      confirmation = `all set 👍\n---\ni'll remind you ${formatWhen(fireAtIso, timezone).toLowerCase()}`;
     }
     // null = the write failed (e.g. Supabase error); surface that, don't falsely confirm.
     return created ? { confirmation } : { error: snag };
@@ -332,6 +334,8 @@ export async function processConvoResult(args: {
   // Same idea for disconnect: a guaranteed line so the turn is never silent if the model
   // called disconnect_gmail (or asked to confirm) but wrote no text of its own.
   let disconnectConfirmation: string | null = null;
+  // And for "remember this": a saved important note must never be met with silence.
+  let noteConfirmation: string | null = null;
 
   for (const call of res.toolCalls) {
     const input = call.input;
@@ -359,7 +363,12 @@ export async function processConvoResult(args: {
         }
       }
     } else if (call.name === 'set_preference' && handle) {
-      if (input.key) await setPreference(handle, String(input.key), input.value);
+      // 'important_note' APPENDS to the remember-this ledger (rendered verbatim into every
+      // user-facing prompt by userContext.ts); every other key is a plain overwrite.
+      if (String(input.key) === 'important_note' && input.value != null) {
+        const saved = await addImportantNote(handle, String(input.value));
+        if (saved) noteConfirmation = 'got it, locked in 👍';
+      } else if (input.key) await setPreference(handle, String(input.key), input.value);
     } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
       // If a recent look came up thin and Maria asked a steering question, this delegation is
       // the refined second look: bump the attempt (so the composer does its soft "couldn't find
@@ -382,6 +391,11 @@ export async function processConvoResult(args: {
       // to a two-strike refinement (that re-delegation is deliberate).
       const opsKind = String(input.kind);
       const opsRequest = String(input.request ?? textToSend);
+      // 'general' is the tool-less-hint catch-all: the brief IS the steering. If the model
+      // skipped it, synthesize a minimal one from the request so Ops never runs blind.
+      if (opsKind === 'general' && !metaPrompt) {
+        metaPrompt = `The user asked: "${opsRequest}". Work out what they actually need, use whatever tools fit (their email, public records, the web), and return a concrete, useful answer.`;
+      }
       if (!isRefinement) {
         const dup = isDuplicateDelegation(chatId, opsKind, opsRequest);
         // 'in_flight' = literally running now → never duplicate. 'recent' = just answered → reuse the
@@ -449,6 +463,7 @@ export async function processConvoResult(args: {
   if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
   if (!textResponse && scheduleConfirmation) textResponse = scheduleConfirmation;
   if (!textResponse && disconnectConfirmation) textResponse = disconnectConfirmation;
+  if (!textResponse && noteConfirmation) textResponse = noteConfirmation;
   // Fold in any automations list / schedule-cancel notes as extra bubbles.
   if (appendParts.length) {
     const block = appendParts.join('\n---\n');

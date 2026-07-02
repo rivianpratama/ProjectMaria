@@ -1,4 +1,6 @@
 // Gmail read layer (inventory buckets 1, 6, 8). Pure data — no LLM calls.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { gmail_v1 } from 'googleapis';
 import { getGmailClientForHandle } from '../oauth/google.js';
 
@@ -250,6 +252,24 @@ export async function listNewMessageIds(handle: string, startHistoryId: string):
   return { messageIds: [...ids], newHistoryId };
 }
 
+/** Fetch one message by id with the full body (the read-email path for the Ops agent). */
+export async function fetchMessageById(handle: string, messageId: string): Promise<DealEmail | null> {
+  const gmail = await getGmailClientForHandle(handle);
+  const res = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' }).catch(() => null);
+  if (!res?.data?.id) return null;
+  return messageToDealEmail(res.data, 20000);
+}
+
+/** Fetch a whole thread in order (every message, full-ish bodies) for timeline/response questions. */
+export async function fetchThread(handle: string, threadId: string): Promise<DealEmail[]> {
+  const gmail = await getGmailClientForHandle(handle);
+  const res = await gmail.users.threads.get({ userId: 'me', id: threadId, format: 'full' });
+  const messages = (res.data.messages ?? [])
+    .filter((m): m is gmail_v1.Schema$Message => !!m?.id)
+    .map(m => messageToDealEmail(m, 4000));
+  return messages.sort((a, b) => a.internalDate - b.internalDate);
+}
+
 /** Fetch full messages by id and hydrate them into DealEmails (bounded concurrency). */
 export async function fetchMessagesByIds(handle: string, ids: string[]): Promise<DealEmail[]> {
   if (!ids.length) return [];
@@ -270,6 +290,44 @@ export async function getAttachment(handle: string, messageId: string, attachmen
   const gmail = await getGmailClientForHandle(handle);
   const res = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: attachmentId });
   return Buffer.from(res.data.data ?? '', 'base64url');
+}
+
+// --- bundled research reference (read by the Ops agent before searching) ------
+// Same pattern as getDealMachineDocs: a .txt shipped by the build's src/**/*.txt copy
+// step, sliceable by `## / ### <section>` heading so the model pulls only what it needs.
+let gmailDocsCache: string | null = null;
+
+/** Return the bundled Gmail research reference, or a single `## / ### <section>` slice. */
+export function getGmailDocs(section?: string): string {
+  if (gmailDocsCache === null) {
+    const path = process.env.GMAIL_DOCS_PATH || join(__dirname, 'gmail.llms-full.txt');
+    try {
+      gmailDocsCache = readFileSync(path, 'utf8').trim();
+      if (!gmailDocsCache) throw new Error('empty');
+    } catch {
+      throw new Error(`[gmail] Missing research reference at ${path}. Did the build copy step run (npm run build copies src/**/*.txt into dist)?`);
+    }
+  }
+  if (!section) return gmailDocsCache;
+
+  const lines = gmailDocsCache.split('\n');
+  const wanted = section.trim().toLowerCase();
+  let start = -1;
+  let startLevel = 2;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(#{2,3})\s+(.*)$/);
+    if (m && m[2].trim().toLowerCase() === wanted) { start = i; startLevel = m[1].length; break; }
+  }
+  if (start === -1) {
+    return `Section "${section}" not found. Call gmail_docs with no section for the full reference. Top-level sections include: Tools, Search Operators, Recipes, Limits.`;
+  }
+  const out = [lines[start]];
+  for (let i = start + 1; i < lines.length; i++) {
+    const h = lines[i].match(/^(#+)\s/);
+    if (h && h[1].length <= startLevel) break;
+    out.push(lines[i]);
+  }
+  return out.join('\n').trim();
 }
 
 /** Most-recent message date for a client (for "when did I last email X"). */

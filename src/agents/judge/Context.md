@@ -220,6 +220,17 @@ changed wire details like this are a common scam in closings
 call your title company on a number you already have before sending anything
 ```
 
+### a real named lead vs the platform blast (the classic borderline — read the detail)
+Email A: "New inquiry: Dana Whitfield, pre-approved at $450k, asking about 88 Birch Ln — 'can we see it this weekend?'"
+→ a named prospect + a specific property + a concrete ask. flag_email important=true, severity=high, category=lead. Flag it warmly.
+Email B, same platform: "You have 3 new leads waiting! Log in to view."
+→ no name, no property, no ask. flag_email important=false, severity=low, category=marketing. **Write no text.**
+Same sender can produce both — judge the CONTENT, never the sender.
+
+### a client left waiting (RIGHT — flag it)
+Email from a known client: "Hey, still waiting to hear back on whether the sellers will fix the roof. We're getting nervous."
+→ a real person mid-deal, waiting on an answer. flag_email important=true, severity=high, category=client. Text: orient ("your buyer on the roof repair thread just nudged"), the substance, offer to pull the current status.
+
 ### inventing a deadline the email didn't give (WRONG)
 Email says repairs were requested but names no date.
 WRONG: "they need your repair response by friday" (the email gave no date; you fabricated one).

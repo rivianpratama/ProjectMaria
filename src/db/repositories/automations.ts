@@ -1,10 +1,18 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getSupabase, logDbError } from '../client.js';
 import { mem } from '../memory.js';
 import { nextRunAt as cronNextRunAt } from '../../pipeline/cron.js';
 import type { Automation, NewAutomation } from '../types.js';
 
 const LEASE_MS = 10 * 60 * 1000; // matches claim_due_automations' stuck-claim recovery window
+
+/** Stable dedupe key from what + when, so the same reminder requested twice (a double-tap,
+ *  a burst re-fire, a model retry) creates ONE row. A genuinely different time or wording
+ *  makes a different key, so re-asking for a similar reminder later still works. */
+export function deriveDedupeKey(source: string, instruction: string, when: string): string {
+  const digest = createHash('sha1').update(`${instruction.trim().toLowerCase()}|${when}`).digest('hex').slice(0, 16);
+  return `${source}:${digest}`;
+}
 
 function rowToAutomation(r: any): Automation {
   return {
@@ -59,9 +67,13 @@ export async function createAutomation(a: NewAutomation): Promise<Automation | n
     try {
       if (a.dedupeKey) {
         // Scope dedupe by agent — keys can collide across agents (e.g. two agents
-        // with a deal at the same address producing "412-maple|closing").
+        // with a deal at the same address producing "412-maple|closing"). A row the
+        // user CANCELLED (or that failed out) doesn't block deliberate re-creation;
+        // active/paused/done rows do (done = already fired once, don't re-nag).
         const { data: existing } = await supabase.from('automations').select('*')
-          .eq('agent_handle', a.agentHandle).eq('dedupe_key', a.dedupeKey).maybeSingle();
+          .eq('agent_handle', a.agentHandle).eq('dedupe_key', a.dedupeKey)
+          .in('status', ['active', 'paused', 'done'])
+          .limit(1).maybeSingle();
         if (existing) return rowToAutomation(existing);
       }
       const { data, error } = await supabase.from('automations').insert({
@@ -90,7 +102,9 @@ export async function createAutomation(a: NewAutomation): Promise<Automation | n
   }
   // In-memory mode (no Supabase configured).
   if (a.dedupeKey) {
-    const dup = [...mem.automations.values()].find(x => x.dedupeKey === a.dedupeKey && x.agentHandle === a.agentHandle);
+    const dup = [...mem.automations.values()].find(x =>
+      x.dedupeKey === a.dedupeKey && x.agentHandle === a.agentHandle
+      && (x.status === 'active' || x.status === 'paused' || x.status === 'done'));
     if (dup) return dup;
   }
   const automation: Automation = {
@@ -246,9 +260,21 @@ export async function failAutomation(a: Automation, errMsg: string, nextRetryAt?
  * Defer a claimed row to a later time and release the lease, WITHOUT counting it as
  * a run or a failure. Used for quiet-hours: a row claimed during 9pm-8am is pushed to
  * the next 8am so it isn't held under a stale lease for the whole window.
+ *
+ * MUST re-arm status: the atomic claim (migration 0006) already retired a one-time row
+ * to 'done', so a defer that only moved next_run_at would leave it permanently
+ * unclaimable — the reminder would silently vanish instead of firing at 8am. Re-activating
+ * is safe for cron rows too (their status was still 'active'). The claim's one-time
+ * run_count bump is rolled back so the row doesn't double-count when it really fires.
  */
 export async function deferAutomation(a: Automation, next: string): Promise<void> {
-  const patch = { next_run_at: next, claimed_at: null };
+  const rearmOnce = a.scheduleKind === 'once' && a.status === 'done';
+  const patch = {
+    next_run_at: next,
+    claimed_at: null,
+    status: 'active' as const,
+    ...(rearmOnce ? { run_count: Math.max(0, a.runCount - 1) } : {}),
+  };
   const supabase = getSupabase();
   if (supabase) {
     try {
@@ -260,7 +286,10 @@ export async function deferAutomation(a: Automation, next: string): Promise<void
     }
   }
   const cur = mem.automations.get(a.id);
-  if (cur) mem.automations.set(a.id, { ...cur, nextRunAt: next, claimedAt: null });
+  if (cur) mem.automations.set(a.id, {
+    ...cur, nextRunAt: next, claimedAt: null, status: 'active',
+    ...(rearmOnce ? { runCount: Math.max(0, cur.runCount - 1) } : {}),
+  });
 }
 
 /** Active + paused automations for one agent, soonest first (for list/cancel UX). */

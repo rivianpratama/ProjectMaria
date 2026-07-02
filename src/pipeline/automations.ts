@@ -30,6 +30,8 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
     // Quiet hours: push the row to the next 8am (local) and release the claim, so it
     // isn't held under a stale lease (or re-claimed every cycle) all night and fires
     // promptly once quiet hours end. Only respect_quiet_hours rows are gated.
+    // deferAutomation re-arms status too — the atomic claim already retired a one-time
+    // row to 'done', and a deferred row must be claimable again at 8am.
     if (a.respectQuietHours && inQuietHours(a.timezone)) {
       await deferAutomation(a, nextRunAt('0 8 * * *', a.timezone, new Date()));
       continue;

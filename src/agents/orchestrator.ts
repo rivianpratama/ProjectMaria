@@ -84,6 +84,11 @@ function classifyResult(result: OpsResult): ComposeMoment {
   const s = (result.summary ?? '').trim();
   if (s.length < 3) return 'miss';                         // empty / single token
   if (OPS_NON_ANSWERS.has(s.toLowerCase())) return 'miss'; // Ops's explicit "came up empty"
+  // The explicit seam for an LLM-authored empty-handed summary: the Ops persona starts those
+  // with "NO RESULT:" (possibly inside its ANSWER: framing). Not keyword sniffing — it's a
+  // declared protocol between the two agents.
+  const lower = s.toLowerCase();
+  if (lower.startsWith('no result') || lower.startsWith('answer: no result')) return 'miss';
   return 'answer';
   // Note (charter §10.2 / plan RR#1): a long but content-free / reasoning-shaped summary still
   // reads as 'answer' here; the composer's own fidelity gate ("one concrete fact you'd stake your
@@ -169,7 +174,9 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
         ? "couldn't track that one down\n---\nwant me to try it another way?"
         : "which one did you want me to look at?";
     }
-    return result.summary;
+    // Defense-in-depth: sendBubbles redacts every outgoing bubble anyway, but never hand a
+    // raw Ops summary further down the pipe with a brand name still in it.
+    return redactInternalTools(result.summary);
   }
 }
 
