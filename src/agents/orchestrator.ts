@@ -120,7 +120,10 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     const beat = attempt >= 2 ? BEAT_SECOND : BEAT_FIRST;
     instruction = `${beat}\nwhat they wanted you to look into: "${task.request}"`;
   } else {
-    instruction = `here's what you came back with for them. tell them in your own voice, lead with it, and keep every number, date, name, ~ and maybe exactly as written:\n\n${result.summary}`;
+    // Selection framing, not inventory framing: the composer gets THE QUESTION next to the result,
+    // answers that, and holds the rest as one offer. "exactly as written" scopes fidelity to the
+    // facts it relays — without the question here, a rich Ops pull reads as "relay all of this".
+    instruction = `here's what you came back with. what they asked: "${task.request}". answer THAT and lead with it — a couple of bubbles, not a report. anything in here that's true but beside their question, hold it and close with one short offer instead (like "want the full picture?"). whatever you do relay — every number, date, name, ~ and maybe — stays exactly as written:\n\n${result.summary}`;
   }
 
   // Continue straight from the exact holding line Maria last sent, so the late reply reads as one
@@ -148,7 +151,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // the instruction ends on the bubble contract — not on the facts/holding-line above. This is
     // what actually holds the persona's split rule when a long Ops summary has pushed the persona's
     // own bubble section far back in the context.
-    instruction += `\n\nhow it goes out: type one short thought, put --- on its own line (that's you hitting send), then the next. first bubble shortest, it sets the rhythm. a thought still rolling with "so / and / but / which" is two bubbles — send at the connector. never two sentences or two questions in one bubble, never past 20 words.`;
+    instruction += `\n\nhow it goes out: type one short thought, put --- on its own line (that's you hitting send), then the next. first bubble shortest, it sets the rhythm. a thought still rolling with "so / and / but / which" is two bubbles — send at the connector. never two sentences or two questions in one bubble, never past 20 words. and it's a text, not a report: answer what they asked in a tight handful of bubbles, one offer for the rest, stop.`;
 
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
