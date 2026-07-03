@@ -23,6 +23,7 @@ import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessag
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { loadContext } from './agents/loadContext.js';
 import { redactInternalTools, stripOpsScaffolding } from './agents/guardrails.js';
+import { splitIntoBubbles } from './pipeline/bubbles.js';
 import type { OpsTask } from './agents/types.js';
 
 // Short, stable fingerprint of a persona body so /health can confirm which version is live.
@@ -32,68 +33,8 @@ function personaFingerprint(body: string): { chars: number; hash: string } {
   return { chars: body.length, hash: (h >>> 0).toString(16).padStart(8, '0') };
 }
 
-// Clean up LLM response formatting quirks before sending
-function cleanResponse(text: string): string {
-  return text
-    // Numeric/currency ranges (3–5, 10%–12%, $1,800–$2,000) keep a hyphen — never a
-    // comma/list and never a bubble break — so a range is relayed faithfully, not chopped.
-    .replace(/(\d%?)\s*[—–]\s*([$€£¥]?\d)/g, '$1-$2')
-    // Em-dashes / en-dashes otherwise read as an AI tell. A mid-sentence dash between
-    // words becomes a comma pause; any other stray dash just becomes a space.
-    .replace(/(\w)\s*[—–]\s*(\w)/g, '$1, $2')
-    .replace(/\s*[—–]\s*/g, ' ')
-    // Turn newline-dash into inline dash (e.g., "foo\n - bar" → "foo - bar")
-    .replace(/\n\s*-\s*/g, ' - ')
-    // Remove markdown underlines/italics (_text_ → text)
-    .replace(/(?<!\w)_([^_]+)_(?!\w)/g, '$1')
-    // Remove markdown bold (**text** → text)
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    // Remove stray asterisks used for emphasis
-    .replace(/(?<!\w)\*([^*]+)\*(?!\w)/g, '$1')
-    // Clean up multiple spaces
-    .replace(/  +/g, ' ')
-    // Clean up extra newlines (but preserve intentional double-newlines for --- splits)
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-// Abbreviations that end in a period but do NOT end a sentence, so splitSentences
-// doesn't chop after them (e.g. "9 a.m. tomorrow" stays one bubble).
-const SENTENCE_ABBREV = /\b(?:mr|mrs|ms|dr|st|ave|rd|blvd|apt|ste|no|vs|approx|est|etc|inc|co|jr|sr|ft|sq|e\.g|i\.e|a\.m|p\.m)\.$/i;
-
-// Enforce "one sentence / one question per bubble" even when the model forgot to put
-// "---" between them. Splits AFTER a sentence-ending . ? or ! that is followed by
-// whitespace and more text. This only RE-SPLITS one bubble into several — it never
-// removes, shortens, or truncates any text (word-count trimming stays prompt-only, by
-// design). Safe on numbers: a decimal/ordinal ("3.5", "1. ") is guarded by the
-// (?<![0-9]\.) lookbehind, and money ("$1,800.00") has no space after the dot; a few
-// common abbreviations (st., a.m. ...) are stitched back onto the previous bubble.
-function splitSentences(bubble: string): string[] {
-  const parts = bubble.split(/(?<=[.?!])(?<![0-9]\.)\s+/);
-  const out: string[] = [];
-  for (const p of parts) {
-    if (out.length && SENTENCE_ABBREV.test(out[out.length - 1])) out[out.length - 1] += ' ' + p;
-    else out.push(p);
-  }
-  return out;
-}
-
-// Split a reply into chat bubbles. Breaks on "---", newlines, a SPACED em/en-dash
-// (" — ", a stray dash-used-as-a-pause), AND every sentence boundary (. ? !) via
-// splitSentences, so no bubble ever carries two sentences or two questions. A TIGHT
-// dash (3–5, $1,800–2,000, word—word) is part of a range/compound and is left intact
-// for cleanResponse to normalize, so ranges are never chopped across two bubbles.
-function splitIntoBubbles(text: string): string[] {
-  return text
-    // Normalize SPACED numeric/currency ranges ("$1,800 – $2,000", "3 – 5") to a tight
-    // hyphen BEFORE the split below, or the spaced-dash rule would chop the range across
-    // two bubbles. Word-level spaced dashes still split (that rule stays).
-    .replace(/([\d%])\s+[—–]\s+([$€£¥]?\d)/g, '$1-$2')
-    .split(/\s*---\s*|[\r\n]+|\s+[—–]\s+/)
-    .flatMap(m => splitSentences(m))
-    .map(m => cleanResponse(m))
-    .filter(m => m.length > 0);
-}
+// The bubble pipeline (cleanResponse / splitSentences / splitIntoBubbles + the 20-word-ceiling
+// splitLongBubble backstop) lives in the pure, unit-tested ./pipeline/bubbles module.
 
 // Track message count per chat for contact card sharing.
 // The Linq API can only share MARIA'S OWN card (verified: POST /chats/{id}/share_contact_card

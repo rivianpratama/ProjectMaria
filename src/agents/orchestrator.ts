@@ -144,6 +144,12 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
       instruction += `\n\nwhile you were looking they also texted you (this is CONTEXT, never a fact source): "${intervening.join(' / ')}". give it one light, natural nod — if it's just an ack ("ok"/"thanks"), don't belabor it, just deliver. every figure, date and name still comes ONLY from above; never treat their texts as facts.`;
     }
 
+    // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so
+    // the instruction ends on the bubble contract — not on the facts/holding-line above. This is
+    // what actually holds the persona's split rule when a long Ops summary has pushed the persona's
+    // own bubble section far back in the context.
+    instruction += `\n\nhow it goes out: type one short thought, put --- on its own line (that's you hitting send), then the next. first bubble shortest, it sets the rhythm. a thought still rolling with "so / and / but / which" is two bubbles — send at the connector. never two sentences or two questions in one bubble, never past 20 words.`;
+
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
       { role: 'user', content: instruction },

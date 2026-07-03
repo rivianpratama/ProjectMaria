@@ -285,6 +285,12 @@ export function buildSystemPrompt(
 
   if (extraSection) prompt += `\n\n${extraSection}`;
 
+  // The LAST tokens of the system prompt get the strongest recency attention (charter §11.3), so
+  // the assembled prompt ends on the persona's #1 rule — the bubble contract — not on the time
+  // block above. Without this, the persona's own top/tail anchors sit mid-prompt (lost in the
+  // middle) once the Gmail/dossier/time sections are appended after them.
+  prompt += `\n\n## Last thing before you type\nYou're texting from a phone. Type one short thought, put \`---\` on its own line (that's you hitting send), then the next thought. First bubble shortest — it sets the rhythm. A thought that keeps rolling with "so / and / but / which" is two bubbles: send at the connector. One sentence per bubble, one question per bubble, never past 20 words.`;
+
   return prompt;
 }
 
