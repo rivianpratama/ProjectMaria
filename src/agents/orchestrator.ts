@@ -9,7 +9,7 @@ import { selectInterveningUserMessages } from './interveningMessages.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
-import { redactInternalTools } from './guardrails.js';
+import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
 import type { LlmMessage } from '../llm/types.js';
@@ -148,8 +148,11 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
 
   // Continue straight from the exact holding line Maria last sent, so the late reply reads as one
   // seamless thread, not a fresh delivery. This is a continuity anchor only — never a fact source.
+  // The continuation is SEMANTIC, spelled out hard: a literal-minded model used to retype the
+  // holding line and glue its answer on with no whitespace ("...a Pine property nownothing under
+  // 'Pine'..."), which shipped as one fused bubble. stripEchoedHolding below is the code backstop.
   if (task.holdingText) {
-    instruction += `\n\nthe last thing you said to them, keep going straight from it, don't restart or re-introduce:\n"${task.holdingText}"`;
+    instruction += `\n\nthe last thing you said to them is below. it's ALREADY on their screen — never retype it or any part of it. your reply is the next text after it: fresh words that pick up where it left off, not a continuation of its sentence:\n"${task.holdingText}"`;
   }
 
   try {
@@ -196,7 +199,9 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
           messages,
           trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
         });
-        if (res.text) return res.text;
+        // Tripwire for the fused-bubble failure: if the model retyped the holding line at the head
+        // of its reply (glued to the answer), cut the echo — that line is already on their screen.
+        if (res.text) return stripEchoedHolding(res.text, task.holdingText);
         lastErr = new Error('composer returned no text');
       } catch (err) {
         lastErr = err;

@@ -1,6 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { redactInternalTools, stripOpsScaffolding } from './guardrails.js';
+import { redactInternalTools, stripOpsScaffolding, stripEchoedHolding } from './guardrails.js';
+
+// ── stripEchoedHolding: the fused-bubble bug ────────────────────────────────────────────────────
+// The Composer retyped its holding line glued to the answer with no whitespace, and the 19-word
+// result slid under the 20-word splitter ceiling — shipping as one fused bubble.
+
+const HOLDING = 'checking your inbox for any repair requests on a Pine property now';
+
+test('strips the exact reported fusion (zero-space echo)', () => {
+  const fused = `checking your inbox for any repair requests on a Pine property nownothing under "Pine" in your inbox or deals`;
+  assert.equal(stripEchoedHolding(fused, HOLDING), 'nothing under "Pine" in your inbox or deals');
+});
+
+test('strips an echo that differs in case and punctuation', () => {
+  const fused = `Checking your inbox for any repair requests on a Pine property, now! nothing under Pine in there`;
+  assert.equal(stripEchoedHolding(fused, HOLDING), 'nothing under Pine in there');
+});
+
+test('strips an echo followed by a separator or newline, trimming the seam', () => {
+  assert.equal(stripEchoedHolding(`${HOLDING}\n---\nnothing under Pine`, HOLDING), 'nothing under Pine');
+  assert.equal(stripEchoedHolding(`${HOLDING} — nothing under Pine`, HOLDING), 'nothing under Pine');
+});
+
+test('leaves a reply alone when it only reuses a few holding words', () => {
+  const reply = 'checking your inbox turned up nothing on Pine';
+  assert.equal(stripEchoedHolding(reply, HOLDING), reply);
+});
+
+test('a reply that IS only the echo is returned unchanged (never blank)', () => {
+  assert.equal(stripEchoedHolding(HOLDING, HOLDING), HOLDING);
+  assert.equal(stripEchoedHolding(`${HOLDING}...`, HOLDING), `${HOLDING}...`);
+});
+
+test('passthrough on missing holding text or empty reply', () => {
+  const reply = 'nothing under Pine in your inbox';
+  assert.equal(stripEchoedHolding(reply, undefined), reply);
+  assert.equal(stripEchoedHolding(reply, null), reply);
+  assert.equal(stripEchoedHolding(reply, ''), reply);
+  assert.equal(stripEchoedHolding('', HOLDING), '');
+});
 
 // The exact leak from production: a user asked "what is my latest email" and the composer-failure
 // fallback relayed Ops' raw ANSWER:/SOURCE:/FLAGS: block, split into bubbles. stripOpsScaffolding is
