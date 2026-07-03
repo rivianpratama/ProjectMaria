@@ -22,6 +22,13 @@ interface StoredRecentMedia {
   at: number;          // epoch ms the media was received
 }
 
+// How long a BARE DEICTIC ("what about it?", "and that one?") can still mean the attachment. A
+// deictic points at whatever is freshest in the conversation — minutes after a photo, "it" is very
+// plausibly the photo; a day later, "that one" is about whatever they're discussing NOW, and
+// recalling the old photo makes Maria bring up an attachment nobody asked about. Explicit media
+// words ("the photo", "that contract", "zoom in") keep the full recall window. Env-tunable.
+export const DEICTIC_RECALL_MS = Number(process.env.DEICTIC_RECALL_MS || 15 * 60 * 1000);
+
 // Cheap sync pre-filter: does this text plausibly refer to a previously-sent attachment? Keeps the
 // pref read + DeepSeek classifier off ordinary text turns. Generous by design — the classifier is the
 // real gate — mirroring the regex-then-LLM screen in memory/preferences.ts.
@@ -37,11 +44,18 @@ const MEDIA_REFERENCE_RE = new RegExp([
 // A bare deictic in a short message ("what about it?", "and that one?") — likely a follow-up.
 const DEICTIC_RE = /\b(it|that|this|those|these|them|one)\b/i;
 
-export function mightReferencePriorMedia(text: string): boolean {
+/**
+ * 'explicit' = names media or a re-examination cue (honors the full recall window).
+ * 'deictic'  = a bare "it/that/this/one" in a short message (only trusted for FRESH media —
+ *              the caller gates it with DEICTIC_RECALL_MS).
+ */
+export type MediaReference = 'explicit' | 'deictic' | null;
+
+export function mightReferencePriorMedia(text: string): MediaReference {
   const t = text.trim();
-  if (!t) return false;
-  if (MEDIA_REFERENCE_RE.test(t)) return true;
-  return DEICTIC_RE.test(t) && t.split(/\s+/).length <= 8;
+  if (!t) return null;
+  if (MEDIA_REFERENCE_RE.test(t)) return 'explicit';
+  return DEICTIC_RE.test(t) && t.split(/\s+/).length <= 8 ? 'deictic' : null;
 }
 
 /** Stash the media from a fresh media turn so a later text follow-up can recall it (overwrites the last). */
@@ -72,18 +86,41 @@ function describeMedia(media: IncomingMedia): string {
   return bits.join(' + ') || 'an attachment';
 }
 
+/** Human phrase for how long ago the media was sent, for the classifier and Convo-MM framing. */
+export function describeAge(ageMs: number): string {
+  const min = Math.round(ageMs / 60_000);
+  if (min < 2) return 'moments ago';
+  if (min < 60) return `about ${min} minutes ago`;
+  const h = Math.round(min / 60);
+  if (h < 24) return h === 1 ? 'about an hour ago' : `about ${h} hours ago`;
+  return 'about a day ago';
+}
+
 /**
  * Tiny DeepSeek YES/NO: does answering `userText` require RE-EXAMINING the earlier attachment for
  * detail not already in the conversation? YES → the router re-routes to Convo-MM. Fails safe to false
  * on any error (the turn just proceeds on the text model).
+ *
+ * The classifier is given the media's AGE and the recent conversation — without them it judged
+ * "what about that one?" against a bare "user earlier shared a photo" and said YES to messages that
+ * were about the live topic, which is exactly how day-old photos kept resurfacing. Ambiguity
+ * defaults to NO: a wrong NO costs one "which one do you mean?" turn, a wrong YES makes Maria
+ * bring up an old attachment nobody asked about.
  */
-export async function needsMediaReanalysis(userText: string, media: IncomingMedia): Promise<boolean> {
+export async function needsMediaReanalysis(
+  userText: string,
+  media: IncomingMedia,
+  ctx: { ageMs: number; recentLines?: string },
+): Promise<boolean> {
   try {
+    const recent = ctx.recentLines
+      ? `\nRecent conversation (what "it"/"that" most likely refers to):\n${ctx.recentLines}\n`
+      : '';
     const res = await callLLM({
       role: 'reanalyze',
       maxTokens: 8,
-      system: `The user earlier shared ${describeMedia(media)} with a real-estate assistant. Decide if answering their NEW message requires RE-EXAMINING that file — looking at the image/video again, re-listening to the audio, or re-reading the document — for detail that ISN'T already in the conversation. Reply with exactly one word: YES or NO.\nYES for asks that need raw detail from the file (e.g. "zoom into the corner", "read the 3rd line", "what's in the background", "what did the memo say exactly", "what's the number on it"). NO if it's answerable from what was already discussed, or is unrelated to that file.`,
-      messages: [{ role: 'user', content: `New message: "${userText.trim()}"\n\nRe-examine the file to answer? YES or NO.` }],
+      system: `The user shared ${describeMedia(media)} with a real-estate assistant ${describeAge(ctx.ageMs)}. Decide if answering their NEW message requires RE-EXAMINING that file — looking at the image/video again, re-listening to the audio, or re-reading the document — for detail that ISN'T already in the conversation. Reply with exactly one word: YES or NO.\nYES only when the message is UNAMBIGUOUSLY about that file and needs raw detail from it (e.g. "zoom into the corner", "read the 3rd line", "what's in the background of the photo", "what did the memo say exactly").\nNO if it's answerable from what was already discussed, could plausibly be about the current conversation topic instead of the file, or is unrelated. The older the file, the less likely a vague reference means it. When unsure, NO.`,
+      messages: [{ role: 'user', content: `${recent}\nNew message: "${userText.trim()}"\n\nRe-examine the file to answer? YES or NO.` }],
       trace: { label: 'reanalyze' },
     });
     return (res.text || '').toUpperCase().includes('YES');

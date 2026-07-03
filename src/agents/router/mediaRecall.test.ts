@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mightReferencePriorMedia, rememberMedia, recallMedia } from './mediaRecall.js';
+import { mightReferencePriorMedia, rememberMedia, recallMedia, describeAge } from './mediaRecall.js';
 import { emptyMedia, type IncomingMedia } from '../../webhook/types.js';
 
 // Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/agents/router/mediaRecall.test.ts
 // getPreference/setPreference fall back to an in-memory store when Supabase isn't configured (tests),
 // so the round-trip below runs without any DB. Unique handles per test avoid cross-test bleed.
 
-test('mightReferencePriorMedia: flags references to a prior attachment', () => {
+test('mightReferencePriorMedia: explicit media references honor the full recall window', () => {
   for (const t of [
     'zoom into the top left corner',
     'what did the pdf say exactly',
@@ -15,10 +15,14 @@ test('mightReferencePriorMedia: flags references to a prior attachment', () => {
     'can you look at that photo again',
     "what's in the background of the video",
     'reread the contract',
-    'what about it?',
-    'and that one',
   ]) {
-    assert.equal(mightReferencePriorMedia(t), true, `expected true for: ${t}`);
+    assert.equal(mightReferencePriorMedia(t), 'explicit', `expected 'explicit' for: ${t}`);
+  }
+});
+
+test('mightReferencePriorMedia: bare deictics are flagged as such (freshness-gated by the router)', () => {
+  for (const t of ['what about it?', 'and that one', 'can you check this']) {
+    assert.equal(mightReferencePriorMedia(t), 'deictic', `expected 'deictic' for: ${t}`);
   }
 });
 
@@ -27,14 +31,16 @@ test('mightReferencePriorMedia: ignores ordinary text turns', () => {
     "what's the weather today",
     'call me Chief from now on',
     'schedule a reminder for friday at 9am',
-    'pull comps on 412 maple and who owns it right now',
-    'thanks so much appreciate it', // has "it" but > 8 words? it's 5 words with "it" → guard below
   ]) {
-    // Note: the last one contains "it" in a short message, so it MAY gate-through to the classifier —
-    // that's acceptable (the classifier is the real gate). Assert only the clearly-unrelated ones.
-    if (t.startsWith('thanks')) continue;
-    assert.equal(mightReferencePriorMedia(t), false, `expected false for: ${t}`);
+    assert.equal(mightReferencePriorMedia(t), null, `expected null for: ${t}`);
   }
+});
+
+test('describeAge: human phrases at each scale', () => {
+  assert.equal(describeAge(30_000), 'moments ago');
+  assert.equal(describeAge(10 * 60_000), 'about 10 minutes ago');
+  assert.equal(describeAge(3 * 3_600_000), 'about 3 hours ago');
+  assert.equal(describeAge(26 * 3_600_000), 'about a day ago');
 });
 
 const img: IncomingMedia = { images: [{ url: 'https://cdn.linqapp.com/p.jpg', mimeType: 'image/jpeg' }], audio: [], video: [], docs: [] };

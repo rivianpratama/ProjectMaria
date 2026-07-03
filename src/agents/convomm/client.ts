@@ -2,6 +2,7 @@ import { callLLM } from '../../llm/callLLM.js';
 import { fetchMediaAsBase64 } from '../../llm/inlineMedia.js';
 import { transcribeAudio } from '../../llm/transcribe.js';
 import { loadContext } from '../loadContext.js';
+import { describeAge } from '../router/mediaRecall.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, DISCONNECT_GMAIL_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
@@ -39,6 +40,10 @@ export async function chat(
   userMessage: string,
   media: IncomingMedia,
   chatContext?: ChatContext,
+  // Set by the media-recall router when `media` is an EARLIER attachment re-attached for a text
+  // follow-up. Without this framing the model reads the old file as part of the user's current
+  // message — a fresh send — and starts talking about yesterday's photo unprompted.
+  recalled?: { ageMs: number },
 ): Promise<ChatResponse> {
   const history = await getConversation(chatId);
   const handle = chatContext?.senderHandle;
@@ -56,7 +61,13 @@ export async function chat(
   // no caption, store a placeholder so the transcript stays coherent, and nudge the model to react to
   // the attached media.
   const historyText = userText || mediaPlaceholder(media);
-  const promptText = userText || '(no caption — respond to the attached media, real-estate read if relevant)';
+  let promptText = userText || '(no caption — respond to the attached media, real-estate read if relevant)';
+  if (recalled) {
+    // Recall framing: the attachment is OLD, re-attached only so the model can look again. Answer
+    // the question from it; if it doesn't actually help, ignore it — never greet it as a new send
+    // ("love the photo!") and never bring it up beyond what their question needs.
+    promptText = `(the attachment isn't new — it's the one they sent ${describeAge(recalled.ageMs)}, re-attached so you can look at it again because their message seems to refer to it. use it to answer their question. if it turns out their message isn't about this file, ignore the file completely and answer normally — don't mention it.)\n\n${promptText}`;
+  }
 
   await addMessage(chatId, 'user', historyText, handle);
 

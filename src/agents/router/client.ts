@@ -1,11 +1,11 @@
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
-import { addMessage } from '../../state/conversation.js';
+import { addMessage, getConversation } from '../../state/conversation.js';
 import * as convo from '../convo/client.js';
 import * as convomm from '../convomm/client.js';
 import { emptyExtras } from '../convo/shared.js';
 import type { ChatContext, ChatResponse } from '../convo/shared.js';
 import {
-  MEDIA_RECALL_TTL_MS, mightReferencePriorMedia, rememberMedia, recallMedia, needsMediaReanalysis,
+  MEDIA_RECALL_TTL_MS, DEICTIC_RECALL_MS, mightReferencePriorMedia, rememberMedia, recallMedia, needsMediaReanalysis,
 } from './mediaRecall.js';
 
 // Media router: the single front-line entry the webhook is wired to. It picks which agent handles the
@@ -42,19 +42,34 @@ export async function chat(
   // Text-only: it might be a follow-up that needs an earlier attachment re-examined. Cheap regex gate
   // first (keeps ordinary turns free), then a durable pref read + a tiny DeepSeek YES/NO before paying
   // for the multimodal path.
-  if (handle && mightReferencePriorMedia(userMessage)) {
+  const ref = handle ? mightReferencePriorMedia(userMessage) : null;
+  if (handle && ref) {
     const recalled = await recallMedia(handle, chatId);
-    if (recalled && await needsMediaReanalysis(userMessage, recalled.media)) {
-      if (Date.now() - recalled.at <= MEDIA_RECALL_TTL_MS) {
-        // Re-attach the earlier media and let Convo-MM look again. `at` is NOT refreshed — the recall
-        // window runs from when they originally sent it.
-        return convomm.chat(chatId, userMessage, recalled.media, chatContext);
+    if (recalled) {
+      const ageMs = Date.now() - recalled.at;
+      // A bare deictic ("what about that one?") points at whatever is freshest in the conversation.
+      // It only plausibly means the attachment while the attachment IS the fresh thing — past that,
+      // treating "it/that" as the old photo is how Maria kept resurfacing yesterday's attachment on
+      // ordinary follow-ups. Explicit references ("the photo", "zoom in") keep the full window.
+      const deicticTooOld = ref === 'deictic' && ageMs > DEICTIC_RECALL_MS;
+      if (!deicticTooOld) {
+        // Give the classifier the live topic + the media's age, so "that one" is judged against
+        // what's actually being discussed, not against the attachment in a vacuum.
+        const recentLines = (await getConversation(chatId)).slice(-6)
+          .map(m => `${m.role === 'assistant' ? 'maria' : 'user'}: ${m.content}`).join('\n');
+        if (await needsMediaReanalysis(userMessage, recalled.media, { ageMs, recentLines })) {
+          if (ageMs <= MEDIA_RECALL_TTL_MS) {
+            // Re-attach the earlier media and let Convo-MM look again, FRAMED as a recall — never as
+            // a fresh send. `at` is NOT refreshed — the recall window runs from the original send.
+            return convomm.chat(chatId, userMessage, recalled.media, chatContext, { ageMs });
+          }
+          // Referenced, but older than the recall window — be honest instead of guessing at it.
+          const apology = 'sorry, i cant pull that one back up anymore\n---\nmind sending it again?';
+          await addMessage(chatId, 'user', userMessage, handle);
+          await addMessage(chatId, 'assistant', apology.split(/(?:---|[\r\n]+)/).map(s => s.trim()).filter(Boolean).join(' '));
+          return { text: apology, ...emptyExtras() };
+        }
       }
-      // Referenced, but older than the recall window — be honest instead of guessing at it.
-      const apology = 'sorry, i cant pull that one back up anymore\n---\nmind sending it again?';
-      await addMessage(chatId, 'user', userMessage, handle);
-      await addMessage(chatId, 'assistant', apology.split(/(?:---|[\r\n]+)/).map(s => s.trim()).filter(Boolean).join(' '));
-      return { text: apology, ...emptyExtras() };
     }
   }
 
