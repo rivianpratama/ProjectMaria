@@ -61,6 +61,26 @@ async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<v
 
 export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
 
+// Hard deadline on one Ops run. Without it, a hung tool HTTP call or a slow multi-step Opus loop
+// leaves the user's holding text dangling FOREVER — they sit waiting until they ask "how's it
+// going?". Kept under opsCoordination's 5-min STALE_MS so "still on it" wording and the in-flight
+// dedup stay truthful for the task's whole actual lifetime. On timeout the normal catch below
+// sends the honest snag line and `finally` clears the in-flight marker, so a re-ask runs fresh.
+const OPS_TASK_TIMEOUT_MS = Number(process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000);
+
+/** Reject after `ms` if `work` hasn't settled. The abandoned work keeps running harmlessly in the
+ * background (an LLM loop can't be cancelled mid-flight); its late result is simply discarded. */
+function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms deadline`)), ms);
+    (timer as { unref?: () => void }).unref?.();
+    work.then(
+      v => { clearTimeout(timer); resolve(v); },
+      e => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 // What this turn actually is, from the agent's point of view (never the machinery's):
 // a real answer to hand over, a request that needs their Gmail, or a look that came back
 // with nothing usable. The composer persona has machinery-free behavior for each.
@@ -217,7 +237,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
       label: `delegate:${task.kind}`, detail: { request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint },
     });
-    const result = await runTask(task);
+    const result = await withDeadline(runTask(task), OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
 
     if (result.status === 'needs_auth' && !result.authUrl) {
       result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {

@@ -403,13 +403,17 @@ export async function processConvoResult(args: {
         metaPrompt = `The user asked: "${opsRequest}". Work out what they actually need, use whatever tools fit (their email, public records, the web), and return a concrete, useful answer.`;
       }
       if (!isRefinement) {
+        // ONLY 'in_flight' suppresses: the original task's follow-up is genuinely coming, so the
+        // model's fresh holding line stays honest. A 'recent' duplicate is NOT suppressed anymore:
+        // the model has already written a holding text promising a follow-up, and suppressing here
+        // made that a promise nothing would ever keep — the user sat waiting until they asked
+        // "how's it going?". Re-running a just-answered ask costs one redundant Ops run; a dangling
+        // "pulling that up" costs their trust. (The cheap path for a 'recent' repeat remains the
+        // PROMPT: Convo is told to answer same-topic follow-ups from recent_research directly.)
         const dup = isDuplicateDelegation(chatId, opsKind, opsRequest);
-        // 'in_flight' = literally running now → never duplicate. 'recent' = just answered → reuse the
-        // cached result (only when recent_research actually exists to reuse).
-        const reuseCached = dup === 'recent' && !!(await getPreference(chatContext.senderHandle, 'recent_research'));
-        if (dup === 'in_flight' || reuseCached) {
+        if (dup === 'in_flight') {
           suppressedDuplicate = true;
-          console.log(`[convo] suppressing duplicate delegation (${opsKind}) — ${dup === 'in_flight' ? 'already in flight' : 'just answered'}`);
+          console.log(`[convo] suppressing duplicate delegation (${opsKind}) — already in flight`);
         }
       }
       if (suppressedDuplicate) continue;
