@@ -29,6 +29,7 @@ export interface ContractFacts {
   possession: { type: 'at_close' | 'rent_back' | 'other' | null; date: string | null; note: string | null };
   as_is_addendum: { present: boolean; summary: string | null };
   hoa_disclosure_received: boolean | null;
+  parties: { buyer: string | null; seller: string | null } | null;
   doc_kind: 'purchase_agreement' | 'addendum' | 'counter' | 'inspection_report' | 'disclosure' | 'other' | null;
   confidence_notes: string | null;
 }
@@ -51,6 +52,7 @@ Return ONLY a single JSON object (no prose, no code fences) matching this TypeSc
   "possession": {"type": "at_close"|"rent_back"|"other"|null, "date": string|null, "note": string|null},
   "as_is_addendum": {"present": boolean, "summary": string|null},
   "hoa_disclosure_received": boolean|null,
+  "parties": {"buyer": string|null, "seller": string|null}|null,
   "doc_kind": "purchase_agreement"|"addendum"|"counter"|"inspection_report"|"disclosure"|"other"|null,
   "confidence_notes": string|null
 }
@@ -104,10 +106,7 @@ export async function extractContractFacts(args: {
     if (!facts) return { status: 'error', facts: null, warning: 'model returned unparseable output' };
 
     if (args.dealId) {
-      await saveContractFacts(args.dealId, facts as unknown as Record<string, unknown>, {
-        messageId: args.messageId, attachmentId: args.attachmentId,
-      });
-      await promoteDeadlines(args.dealId, facts);
+      await persistFactsForDeal(args.dealId, facts, { messageId: args.messageId, attachmentId: args.attachmentId });
     }
     return { status: 'ok', facts };
   } catch (err) {
@@ -125,8 +124,22 @@ function parseFacts(text: string | null): ContractFacts | null {
   try { return JSON.parse(match[0]) as ContractFacts; } catch { return null; }
 }
 
+/**
+ * Persist extracted facts for a deal + promote their dated fields to deadlines. The single
+ * write path shared by the on-demand Ops tool and the ingestion indexer, so a deal's facts are
+ * stored and its deadlines promoted identically no matter which trigger produced them.
+ */
+export async function persistFactsForDeal(
+  dealId: string,
+  facts: ContractFacts,
+  source?: { messageId?: string; attachmentId?: string },
+): Promise<void> {
+  await saveContractFacts(dealId, facts as unknown as Record<string, unknown>, source);
+  await promoteDeadlines(dealId, facts);
+}
+
 /** Promote dated facts to deadlines + 48h automations so the Autonome runner can fire. */
-async function promoteDeadlines(dealId: string, facts: ContractFacts): Promise<void> {
+export async function promoteDeadlines(dealId: string, facts: ContractFacts): Promise<void> {
   const deal = await getDeal(dealId);
   if (!deal) return;
 

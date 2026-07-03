@@ -33,6 +33,9 @@ export interface OpsTask {
   // Single-clock with the conversation it's compared against — the composer uses it to find
   // messages the user sent WHILE Ops ran, so the late reply can nod to them.
   holdingAt?: number;
+  // Force the grounding backstop ON regardless of kind (the routing gate sets this so a data
+  // question it pushes into the open-reasoning 'general' kind still can't ship an ungrounded fact).
+  forceGrounding?: boolean;
   createdAt: number;
 }
 

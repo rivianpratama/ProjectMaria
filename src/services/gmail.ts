@@ -156,6 +156,38 @@ export async function fetchInbox(
   return results;
 }
 
+/**
+ * Fetch the inbox for one-time INDEXING (not triage): unlike fetchInbox this does NOT filter to
+ * is:unread (the seeded/existing inbox has been read), keeps primary-category mail, follows
+ * pageToken up to `maxResults`, and hydrates larger bodies. Read-only; never advances any watermark.
+ */
+export async function fetchInboxForBackfill(
+  handle: string,
+  opts: { newerThanDays?: number; maxResults?: number } = {},
+): Promise<DealEmail[]> {
+  const gmail = await getGmailClientForHandle(handle);
+  const cap = opts.maxResults ?? 400;
+  const q = ['in:inbox', 'category:primary', opts.newerThanDays ? `newer_than:${opts.newerThanDays}d` : '']
+    .filter(Boolean).join(' ');
+
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  do {
+    const list = await gmail.users.messages.list({ userId: 'me', q, maxResults: Math.min(100, cap - ids.length), pageToken });
+    for (const m of list.data.messages ?? []) if (m.id) ids.push(m.id);
+    pageToken = list.data.nextPageToken ?? undefined;
+  } while (pageToken && ids.length < cap);
+
+  const results: DealEmail[] = [];
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = ids.slice(i, i + 5);
+    const fetched = await Promise.all(batch.map(id =>
+      gmail.users.messages.get({ userId: 'me', id, format: 'full' }).catch(() => null)));
+    for (const f of fetched) if (f?.data?.id) results.push(messageToDealEmail(f.data, 20000));
+  }
+  return results;
+}
+
 /** Hydrate a raw Gmail message into a DealEmail. Shared by the push/history path. */
 function messageToDealEmail(msg: gmail_v1.Schema$Message, bodyLimit = 8000): DealEmail {
   const payload = msg.payload;

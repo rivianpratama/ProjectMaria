@@ -38,6 +38,23 @@ export async function saveContractFacts(
   });
 }
 
+/** True if facts were already extracted+stored for this exact (message, attachment) source — the
+ *  dedup guard so ingestion never re-pays an Opus extraction for mail it already indexed. */
+export async function contractFactsExistForSource(messageId: string, attachmentId: string): Promise<boolean> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('contract_facts')
+        .select('id').eq('source_message_id', messageId).eq('source_attachment_id', attachmentId).limit(1);
+      if (error) throw error;
+      return (data ?? []).length > 0;
+    } catch (error) {
+      logDbError('contractFactsExistForSource', error);
+    }
+  }
+  return [...mem.contractFacts.values()].some(f => f.sourceMessageId === messageId && f.sourceAttachmentId === attachmentId);
+}
+
 export async function getContractFactsForDeal(dealId: string): Promise<ContractFactsRecord[]> {
   const supabase = getSupabase();
   if (supabase) {

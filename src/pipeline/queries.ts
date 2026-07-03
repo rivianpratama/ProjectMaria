@@ -7,6 +7,28 @@ import type { Deal, Deadline, DeadlineWithDeal } from '../db/types.js';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ACTIVE: Deal['status'][] = ['active', 'under_contract', 'pending'];
 
+export interface DealBrief {
+  address: string;
+  side: string | null;
+  status: string;
+  closingDate: string | null;
+  lastActivity: string | null;
+}
+
+/** Enumerate ALL of an agent's deals — the "list all my deals" primitive that lets Ops answer
+ *  cross-deal/portfolio questions by iterating a known set instead of guessing from one search. */
+export async function listDeals(agentHandle: string, opts: { activeOnly?: boolean } = {}): Promise<DealBrief[]> {
+  let deals = await findDealsByAgent(agentHandle);
+  if (opts.activeOnly) deals = deals.filter(d => ACTIVE.includes(d.status));
+  return deals.map(d => ({
+    address: d.addressLine1,
+    side: d.side ?? null,
+    status: d.status,
+    closingDate: d.closingDate ?? null,
+    lastActivity: d.lastGmailActivityAt ?? null,
+  }));
+}
+
 export async function deadlineSweep(agentHandle: string, withinHours = 72): Promise<DeadlineWithDeal[]> {
   return sweepUpcomingDeadlines(agentHandle, withinHours);
 }

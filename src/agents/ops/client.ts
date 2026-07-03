@@ -1,7 +1,8 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { fetchImageAsDataUrl } from '../../llm/inlineImages.js';
 import { loadContext } from '../loadContext.js';
-import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
+import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
+import { groundOrDowngrade } from './fidelity.js';
 import type { OpsTask, OpsResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 
@@ -24,8 +25,26 @@ function buildTaskPrompt(task: OpsTask): string {
   return `User handle: ${task.agentHandle}\nTask kind: ${task.kind}${emphasis}\n${hints}${meta}\nThe user asked: "${task.request}"\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
 }
 
-/** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic. */
-export async function runTask(task: OpsTask): Promise<OpsResult> {
+// Human-facing progress phrases per tool, for the "still working" pings. Only tools worth a beat;
+// the caller rate-limits, so listing several is fine. Nothing here ever names internal machinery.
+const PROGRESS_PHRASE: Record<string, string> = {
+  list_all_deals: 'pulling up all your deals',
+  pipeline_deadline_sweep: 'checking deadlines across your deals',
+  pipeline_closing_week: 'seeing what\'s closing',
+  pipeline_open_contingencies: 'checking open contingencies',
+  pipeline_stalled: 'scanning for anything gone quiet',
+  search_deal_emails: 'searching your inbox',
+  read_email: 'reading through the emails',
+  extract_contract_facts: 'reading the contract',
+  assemble_party_map: 'mapping who\'s on the deal',
+  client_history: 'pulling their history',
+  lookup_property: 'looking up the property',
+  dealmachine_request: 'pulling the property records',
+};
+
+/** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic.
+ *  @param onProgress optional milestone callback ("checking your deals…") for long-run "still working" pings. */
+export async function runTask(task: OpsTask, onProgress?: (msg: string) => void): Promise<OpsResult> {
   // Vision escalation: no tools, just re-examine the image(s) with Opus.
   if (task.kind === 'vision_escalation') {
     // Inline the images up front. Messaging-CDN URLs (Linq) expire quickly and aren't reliably
@@ -56,26 +75,70 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
   }
 
   const tools = toolsForKind(task.kind);
-  const enableWebSearch = webSearchForKind(task.kind);
+  // forceGrounding (routing-gate tasks) turns web search OFF as well as enforcement ON: server-side
+  // web results never enter toolCorpus, so enforcing grounding WITH web search on would suppress
+  // every legitimately web-sourced fact. Gate-forced questions are about the user's own data
+  // (inbox/deals/records), which the full 'general' toolset still covers.
+  const enableWebSearch = webSearchForKind(task.kind) && task.forceGrounding !== true;
   const messages: LlmMessage[] = [{ role: 'user', content: buildTaskPrompt(task) }];
+
+  // Grounding backstop state. `toolCorpus` accumulates every tool output across steps — the ONLY
+  // authoritative grounding source (never the model's own turns). `softGround` grounds name/address
+  // mentions only, and is USER-authored text (request + hints) — NOT metaPrompt, which is a
+  // Convo/LLM turn that could itself carry a hallucinated name.
+  const toolCorpus: string[] = [];
+  const softGround = [task.request, task.addressHint, task.dealHint].filter(Boolean).join('\n');
+  const finalize = async (text: string | null): Promise<OpsResult> => {
+    const g = await groundOrDowngrade(text ?? 'no result', toolCorpus.join('\n\n'), softGround, {
+      // Enforcement follows the KIND (corpus-grounded kinds) plus explicit forceGrounding — NOT the
+      // web-search toggle. A gate-pushed data question ('general' + forceGrounding) stays checked.
+      enforce: enforceGroundingForKind(task.kind) || task.forceGrounding === true,
+      label: `${task.kind}:${task.id}`,
+    });
+    return { taskId: task.id, kind: task.kind, status: 'ok', summary: g.summary };
+  };
+
+  // Completeness guard for cross-deal ("all my deals", "which deals...", "listings vs buyer") asks:
+  // the model must enumerate (list_all_deals or a pipeline_* sweep) before answering, or it will
+  // answer from one email search and miss deals. We nudge ONCE if it tries to finalize without it —
+  // but only for kinds that actually CARRY the enumeration tools (pipeline_view + general), else the
+  // nudge would ask for a tool the model doesn't have.
+  const canEnumerate = task.kind === 'pipeline_view' || task.kind === 'general';
+  const ENUM_TOOLS = new Set(['list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_weekly_check', 'pipeline_stalled']);
+  const aggregateIntent = canEnumerate && (task.kind === 'pipeline_view'
+    || /\b(all|across|every|each|any of my|portfolio|which deals|my deals|listings|buyer[- ]side)\b/i.test(softGround));
+  let enumerated = false;
+  let nudgedForEnumeration = false;
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
       const res = await callLLM({ role: 'ops', system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
 
       if (res.toolCalls.length === 0) {
-        return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'no result' };
+        // One-time completeness nudge: a cross-deal question answered without enumerating first is
+        // the classic "only found 123 Main" failure — send it back to enumerate, then let it answer.
+        if (aggregateIntent && !enumerated && !nudgedForEnumeration) {
+          nudgedForEnumeration = true;
+          messages.push({ role: 'assistant', content: res.text || '(checking)' });
+          messages.push({ role: 'user', content: 'Before answering: this is a cross-deal question. Call list_all_deals (or the right pipeline_* tool) to enumerate the FULL set of deals, then confirm you covered every one. Do not answer from a single email search.' });
+          continue;
+        }
+        return await finalize(res.text);
       }
 
       messages.push({ role: 'assistant', content: res.text ?? '(running tools)' });
 
       const lines: string[] = [];
       for (const call of res.toolCalls) {
+        if (ENUM_TOOLS.has(call.name)) enumerated = true;
+        const phrase = PROGRESS_PHRASE[call.name];
+        if (phrase) onProgress?.(phrase);
         const outcome = await runOpsTool(call.name, call.input, task);
         if (outcome.needsAuth) {
           return { taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' };
         }
         lines.push(`TOOL ${call.name} RESULT:\n${outcome.result}`);
+        toolCorpus.push(`TOOL ${call.name} RESULT:\n${outcome.result}`);
       }
       messages.push({
         role: 'user',
@@ -84,7 +147,7 @@ export async function runTask(task: OpsTask): Promise<OpsResult> {
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
     const final = await callLLM({ role: 'ops', system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
-    return { taskId: task.id, kind: task.kind, status: 'ok', summary: final.text ?? 'no result' };
+    return await finalize(final.text);
   } catch (err) {
     console.error('[ops] runTask failed', err);
     return { taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that' };

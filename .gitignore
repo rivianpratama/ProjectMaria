@@ -18,6 +18,9 @@ linqV3api.yaml
 
 /reference
 
+# Deal-index extraction cache (local, regenerable)
+scripts/.index-cache.json
+
 # Mock-mailer: real account credentials + local artifacts (never commit)
 scripts/mock-mailer/accounts.local.json
 scripts/mock-mailer/oauth-tokens.local.json

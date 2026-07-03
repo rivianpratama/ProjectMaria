@@ -59,7 +59,7 @@ async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<v
   }
 }
 
-export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo }) => Promise<void>;
+export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo; priority?: 'critical' }) => Promise<void>;
 
 // Hard deadline on one Ops run. Without it, a hung tool HTTP call or a slow multi-step Opus loop
 // leaves the user's holding text dangling FOREVER — they sit waiting until they ask "how's it
@@ -82,9 +82,10 @@ function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T
 }
 
 // What this turn actually is, from the agent's point of view (never the machinery's):
-// a real answer to hand over, a request that needs their Gmail, or a look that came back
-// with nothing usable. The composer persona has machinery-free behavior for each.
-type ComposeMoment = 'answer' | 'auth' | 'miss';
+// a real answer to hand over, a request that needs their Gmail, a look that came back with nothing
+// usable, or a transient snag (timeout / rate limit / crash) where the ASK was fine but the run
+// failed — that last one must NOT read as the miss re-aim ("which one did you mean?").
+type ComposeMoment = 'answer' | 'auth' | 'miss' | 'transient';
 
 // Ops's own "I came up empty" fallback strings (see ops/client.ts). When a summary IS one of
 // these — or is empty — there is no real answer to hand over, so it's a miss even though the
@@ -94,14 +95,23 @@ const OPS_NON_ANSWERS = new Set([
   'no result',
   'could not read the photo',
   'failed to analyze the photo',
-  'ran into a problem completing that',
+  // NOTE: 'ran into a problem completing that' (the runTask catch-all crash string) is deliberately
+  // NOT here — it always rides status:'error' and must classify as 'transient' (an infra snag), not
+  // a miss. The photo strings stay: an unreadable photo is a genuine miss (ask them to resend).
   'i need access to your gmail to answer that',
 ]);
 
 function classifyResult(result: OpsResult): ComposeMoment {
   if (result.status === 'needs_auth') return 'auth';
-  if (result.status !== 'ok') return 'miss';               // not_found / error / rate_limited
   const s = (result.summary ?? '').trim();
+  // error/rate_limited = the run FAILED (crash, timeout, provider cap), not "nothing found" — voice
+  // as a transient snag, distinct from the miss re-aim. EXCEPT the vision "couldn't read the photo"
+  // failures, which ARE a miss (ask the user to resend), not an infra hiccup — so let those fall
+  // through to the OPS_NON_ANSWERS check below.
+  if ((result.status === 'error' || result.status === 'rate_limited') && !OPS_NON_ANSWERS.has(s.toLowerCase())) {
+    return 'transient';
+  }
+  if (result.status !== 'ok' && !OPS_NON_ANSWERS.has(s.toLowerCase())) return 'miss'; // not_found
   if (s.length < 3) return 'miss';                         // empty / single token
   if (OPS_NON_ANSWERS.has(s.toLowerCase())) return 'miss'; // Ops's explicit "came up empty"
   // The explicit seam for an LLM-authored empty-handed summary: the Ops persona starts those
@@ -139,6 +149,11 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // composer can aim a steering question (first beat) or offer a real adjacent thing (second).
     const beat = attempt >= 2 ? BEAT_SECOND : BEAT_FIRST;
     instruction = `${beat}\nwhat they wanted you to look into: "${task.request}"`;
+  } else if (moment === 'transient') {
+    // The run itself failed (timeout / rate limit / crash) — the ASK was fine. Tell them honestly
+    // that YOU hit a snag and will get back to it, and DON'T ask them to restate the question (that
+    // wrongly implies they were unclear). No fact content to relay.
+    instruction = `you hit a snag on your end pulling this up (a timeout / hiccup, not their fault) — tell them warmly and briefly that you couldn't finish it this moment and they should give you a nudge in a bit and you'll get it. do NOT ask them to rephrase or re-pick; the ask was clear. what they wanted: "${task.request}"`;
   } else {
     // Selection framing, not inventory framing: the composer gets THE QUESTION next to the result,
     // answers that, and holds the rest as one offer. "exactly as written" scopes fidelity to the
@@ -222,6 +237,9 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
         ? "couldn't track that one down\n---\nwant me to try it another way?"
         : "which one did you want me to look at?";
     }
+    if (moment === 'transient') {
+      return "hit a snag pulling that up just now\n---\ngive me a nudge in a bit and i'll grab it";
+    }
     // 'answer' with no model left in the loop. We must NOT relay result.summary: it's the raw Ops
     // block (ANSWER:/SOURCE:/FLAGS: labels, machine-shaped prose) and re-voicing it is the ONE thing
     // the composer exists to do (charter §9.5: reach the user, invent nothing, leak nothing). The
@@ -237,12 +255,31 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
  * Never rejects: all errors are handled so the floating promise is safe.
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
+  // Progressive "still working" pings so a long cross-deal / multi-PDF run never goes silent (the
+  // user's "don't leave me hanging"). ONE heartbeat at 8s, then milestone pings from runTask
+  // (checking deals, reading a thread, extracting a contract), rate-limited to ≥15s apart and
+  // suppressed the instant the run settles. Sent on the unpaced 'critical' path so they don't queue
+  // behind the eventual answer.
+  let settled = false;
+  let lastPingAt = 0;
+  const ping = (msg: string): void => {
+    if (settled) return;
+    const now = Date.now();
+    if (now - lastPingAt < 15_000) return;
+    lastPingAt = now;
+    void sendFollowUp(task.chatId, msg, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
+  };
+  const heartbeat = setTimeout(() => ping('still digging on that — hang tight'), 8_000);
+  (heartbeat as { unref?: () => void }).unref?.();
+  const stopPings = () => { settled = true; clearTimeout(heartbeat); };
+
   try {
     record({
       type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
       label: `delegate:${task.kind}`, detail: { request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint },
     });
-    const result = await withDeadline(runTask(task), OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
+    const result = await withDeadline(runTask(task, ping), OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
+    stopPings(); // no more "still digging" once we have the answer, before the (slower) compose+send
 
     if (result.status === 'needs_auth' && !result.authUrl) {
       result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
@@ -292,11 +329,14 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {
+    // Includes the timeout from withDeadline: the ASK was fine, the run didn't finish. Honest snag
+    // line (never asks them to rephrase), matching the 'transient' compose beat.
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
-      await sendFollowUp(task.chatId, "ran into a snag pulling that up, mind trying again in a bit?");
+      await sendFollowUp(task.chatId, "hit a snag pulling that up just now\n---\ngive me a nudge in a bit and i'll grab it");
     } catch { /* give up silently */ }
   } finally {
+    stopPings(); // safety: kill the heartbeat on every exit path (error/timeout included)
     // Clear this task's in-flight marker LAST, so it outlives the result handoff above. Per-taskId
     // clear means a concurrent distinct task's marker survives. This is what lets Convo stop saying
     // "still on it" once the answer is actually out.

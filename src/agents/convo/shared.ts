@@ -10,7 +10,8 @@ import {
 } from '../../db/repositories/memory.js';
 import { validateDirective } from '../../memory/preferences.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
-import { isDuplicateDelegation, type ActiveOps } from '../../state/opsCoordination.js';
+import { isDuplicateDelegation, getActiveOps, type ActiveOps } from '../../state/opsCoordination.js';
+import { needsGrounding } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
@@ -71,6 +72,10 @@ export function emptyExtras() {
 // True last-resort fallback — fires only if the model delegated without writing any text.
 // The model is expected to generate its own contextual holding text every time (per Context.md).
 // This is a safety net, not a menu.
+// Mirror of dossier's recent-research TTL: if Convo answered a data question from a still-fresh
+// cached result, the routing gate must NOT re-force a delegation for it.
+const ROUTING_RECENT_TTL_MS = 45 * 60 * 1000;
+
 function holdingTextFor(kind: TaskKind): string {
   const fallback: Partial<Record<TaskKind, string>> = {
     dealmachine: 'checking property records, one sec',
@@ -402,6 +407,14 @@ export async function processConvoResult(args: {
       if (opsKind === 'general' && !metaPrompt) {
         metaPrompt = `The user asked: "${opsRequest}". Work out what they actually need, use whatever tools fit (their email, public records, the web), and return a concrete, useful answer.`;
       }
+      // Cross-deal asks: bake the enumerate-first requirement into the brief so Ops starts from the
+      // full deal set (list_all_deals / a pipeline_* sweep) instead of one email search — the fix for
+      // "asked about all my deals, only heard about 123 Main".
+      if ((opsKind === 'pipeline_view' || opsKind === 'general')
+        && /\b(all|across|every|each|which deals|my deals|listings|buyer[- ]side|portfolio|anything (?:due|closing|open))\b/i.test(opsRequest)) {
+        const enumerate = 'This is a CROSS-DEAL question: enumerate the full set of deals first (list_all_deals, or the matching pipeline_* sweep) and confirm you covered every one before answering. Never answer a portfolio question from a single email search.';
+        metaPrompt = metaPrompt ? `${enumerate}\n\n${metaPrompt}` : enumerate;
+      }
       if (!isRefinement) {
         // ONLY 'in_flight' suppresses: the original task's follow-up is genuinely coming, so the
         // model's fresh holding line stays honest. A 'recent' duplicate is NOT suppressed anymore:
@@ -461,6 +474,41 @@ export async function processConvoResult(args: {
     } else if (call.name === 'update_directives' && handle) {
       const note = await handleUpdateDirectives(input, handle);
       if (note) appendParts.push(note);
+    }
+  }
+
+  // Routing floor: a data question Convo tried to answer ITSELF (no delegation) is the one
+  // fabrication path Ops' grounding backstop can't see. Force it through Ops and DISCARD the
+  // un-grounded direct draft (a holding line replaces it below). Conservative: only on a confident
+  // 'yes', never when a run is already in flight or a fresh cached answer exists, and disable-able.
+  // (textToSend is THIS turn's user message — including any voice-memo transcript; `history` is a
+  // pre-append snapshot that does NOT contain it, so we must use textToSend, not history.)
+  // Skips: any turn that already did real work — delegated, consent link, schedule/note/disconnect
+  // action — must not be clobbered with a forced delegation + holding line.
+  if (process.env.ROUTING_GATE !== 'off' && !delegatedTask && !suppressedDuplicate && !gmailConsentUrl
+      && !scheduleConfirmation && !disconnectConfirmation && !noteConfirmation && appendParts.length === 0
+      && handle && chatContext?.senderHandle) {
+    const lastUser = textToSend ?? '';
+    // In-flight dedup must be KIND-AGNOSTIC: the running task may have been delegated under any
+    // kind, while the gate would key its check as 'general' and miss it.
+    const normText = lastUser.trim().toLowerCase().replace(/\s+/g, ' ');
+    const alreadyRunning = getActiveOps(chatId).some(a => a.request.trim().toLowerCase().replace(/\s+/g, ' ') === normText);
+    if (needsGrounding(lastUser) === 'yes' && !alreadyRunning && isDuplicateDelegation(chatId, 'general', lastUser) !== 'in_flight') {
+      const rr = await getPreference<{ at?: number }>(chatContext.senderHandle, 'recent_research');
+      const freshCache = !!(rr && typeof rr.at === 'number' && Date.now() - rr.at <= ROUTING_RECENT_TTL_MS);
+      if (!freshCache) {
+        delegatedTask = {
+          id: randomUUID(), chatId, agentHandle: chatContext.senderHandle,
+          kind: 'general', request: lastUser,
+          // forceGrounding: 'general' carries web search (so enforce would be off by kind), but a
+          // pushed-in DATA question must stay honest — this keeps the fidelity backstop ON for it.
+          forceGrounding: true,
+          metaPrompt: `The user asked: "${lastUser}". This needs their real data (their Gmail, property/public records, or their deals) — do NOT answer from general knowledge. Use the right tools and return only grounded facts; if you can't find it, say so.`,
+          replyToMessageId: chatContext?.incomingMessageId, attempt: 1, createdAt: Date.now(),
+        };
+        textParts.length = 0; // drop the un-delegated direct draft; the holding line below replaces it
+        console.log('[convo] routing gate forced delegation for a grounded query');
+      }
     }
   }
 

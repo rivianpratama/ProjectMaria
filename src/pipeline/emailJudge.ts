@@ -17,6 +17,7 @@ import { getConversation } from '../state/conversation.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
+import { indexEmailIntoIndex, indexMode } from './indexEmail.js';
 
 const POLL_MAX = Number(process.env.EMAIL_POLL_MAX || 25);
 const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60 * 60 * 1000); // hourly safety net
@@ -143,6 +144,10 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
     // time predates the watermark can still legitimately be new — backdated/re-labeled mail).
     if (!fromHistory && email.internalDate <= watermark) continue;
     if (seen.has(email.id)) continue;
+    // Index every genuinely-new email into the deal store (facts/deadlines/parties/activity),
+    // regardless of read status or whether it's important enough to surface. Fire-and-forget so an
+    // index failure can't drop a Judge flag or stall the watermark; deduped internally.
+    if (indexMode() !== 'off') void indexEmailIntoIndex(handle, targetChat, email, {});
     // Only spend a Sonnet call on mail the agent hasn't already read. On the push/history path an
     // email can be opened on another device in the seconds before we fetch it; the backstop's
     // fetchInbox already filters is:unread, so this is a cheap, authoritative double-check against

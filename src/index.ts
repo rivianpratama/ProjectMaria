@@ -13,7 +13,9 @@ import { startAutonome } from './pipeline/automations.js';
 import { judgeNewEmailsForHandle, startEmailBackstop } from './pipeline/emailJudge.js';
 import { startWatchForHandle, startWatchRenewal } from './pipeline/gmailWatch.js';
 import { createGmailPushRouter } from './webhook/gmailPush.js';
-import { ensureChatId } from './db/repositories/memory.js';
+import { ensureChatId, getMemory } from './db/repositories/memory.js';
+import { listConnectedHandles } from './db/repositories/tokens.js';
+import { backfillIndexForHandle, indexMode } from './pipeline/indexEmail.js';
 import { markOpsStart } from './state/opsCoordination.js';
 import { withChatLock } from './state/sendQueue.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
@@ -652,8 +654,15 @@ app.use(createOAuthRouter({
     void ensureChatId(handle, chatId);
     // Initialize the watermark (no backfill ping) and start the real-time push watch so new
     // mail instantly triggers the Judge. The watch's first historyId becomes the sync cursor.
+    // Also index the recent inbox so deal facts/deadlines exist from the moment they connect
+    // (the watermark skips pinging about old mail, but we still want it searchable).
     void (async () => {
       await judgeNewEmailsForHandle(handle, sendFollowUp, { backfill: true });
+      if (indexMode() !== 'off') {
+        await backfillIndexForHandle(handle, chatId, { useCache: false })
+          .then(r => console.log(`[index] connect backfill for ${handle}: ${r.dealsTouched} deals, ${r.extracted} extracted`))
+          .catch(err => console.error('[index] connect backfill failed', err));
+      }
       await startWatchForHandle(handle);
     })().catch(err => console.error('[main] post-connect email setup failed', err));
   },
@@ -690,6 +699,22 @@ app.listen(PORT, () => {
   startAutonome(sendFollowUp);
   startWatchRenewal();
   startEmailBackstop(sendFollowUp);
+
+  // Boot-time index backfill (EMAIL_BACKFILL_ON_BOOT=true). Runs IN-PROCESS, so it populates the
+  // live store even on the memory backend — the way to (re)index an already-connected, already-read
+  // inbox that the connect watermark skipped. Cheap on re-runs via the extraction cache.
+  if (process.env.EMAIL_BACKFILL_ON_BOOT === 'true' && indexMode() !== 'off') {
+    void (async () => {
+      const handles = await listConnectedHandles();
+      for (const handle of handles) {
+        const mem = await getMemory(handle);
+        const chatId = mem?.prefs?.chat_id as string | undefined;
+        if (!chatId) { console.log(`[index] boot backfill: no chat_id for ${handle}, skipping`); continue; }
+        const r = await backfillIndexForHandle(handle, chatId, { useCache: true }).catch(err => { console.error(`[index] boot backfill failed for ${handle}`, err); return null; });
+        if (r) console.log(`[index] boot backfill ${handle}: scanned ${r.scanned}, ${r.dealsTouched} deals, ${r.extracted} extracted, skipped ${JSON.stringify(r.skipped)}`);
+      }
+    })();
+  }
 
   console.log(`
 ╔═══════════════════════════════════════════════════════╗

@@ -12,13 +12,12 @@ import { clientHistory } from '../../services/clientHistory.js';
 import { draftEmail, DraftType } from '../../services/drafting.js';
 import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
 import { GmailReauthRequired } from '../../oauth/google.js';
-import { resolveDeal } from '../../pipeline/resolveDeal.js';
+import { resolveDeal, resolveOrCreateDeal } from '../../pipeline/resolveDeal.js';
 import { createAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
-import { createDeal, searchDealsByAddress, normalizeAddress } from '../../db/repositories/deals.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
 import {
-  deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck,
+  deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck, listDeals,
 } from '../../pipeline/queries.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
@@ -75,6 +74,11 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     name: 'assemble_party_map',
     description: 'List the parties on a deal (buyer, seller, agents, lender, title, inspector, attorney) with contact info, assembled from Gmail. Provide the address.',
     inputSchema: { type: 'object', properties: { address: { type: 'string' } }, required: ['address'] },
+  },
+  list_all_deals: {
+    name: 'list_all_deals',
+    description: "List ALL of the user's deals (address, side, status, closing date). START HERE for any cross-deal or portfolio question — \"all my deals\", \"which deals is X on\", \"listings vs buyer-side\", \"what am I closing\" — then use the per-deal tools to fill in details. Never answer a portfolio question from a single email search.",
+    inputSchema: { type: 'object', properties: { active_only: { type: 'boolean', description: 'Only active/under-contract/pending deals (default false = all).' } } },
   },
   recall_history: {
     name: 'recall_history',
@@ -163,7 +167,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
   contract_intel: ['search_deal_emails', 'read_email', 'gmail_docs', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
-  pipeline_view: ['pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
+  pipeline_view: ['list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails', 'read_email', 'gmail_docs'],
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
   email_draft: ['draft_email', 'search_deal_emails', 'read_email', 'get_deal_facts'],
@@ -193,6 +197,20 @@ const KIND_WEB_SEARCH: Partial<Record<TaskKind, boolean>> = {
 
 export function webSearchForKind(kind: TaskKind): boolean {
   return WEB_SEARCH_ENABLED && !!KIND_WEB_SEARCH[kind];
+}
+
+// Grounding enforcement is a property of the KIND, independent of the web-search toggle. Corpus-
+// grounded kinds (Gmail/DB) MUST have every hard fact appear in tool output. Open-reasoning/web
+// kinds ('general', 'dealmachine') don't enforce by default — their facts can legitimately come
+// from web results not captured in the tool corpus — UNLESS the task sets forceGrounding (the
+// routing gate does, to keep a pushed-in data question honest). Deliberately NOT tied to
+// OPS_WEB_SEARCH_ENABLED, so disabling web search never starts suppressing valid reasoning answers.
+const KIND_ENFORCES_GROUNDING: Partial<Record<TaskKind, boolean>> = {
+  contract_intel: true, pipeline_view: true, party_map: true,
+  contact_enrich: true, client_history: true, email_draft: true,
+};
+export function enforceGroundingForKind(kind: TaskKind): boolean {
+  return !!KIND_ENFORCES_GROUNDING[kind];
 }
 
 /** Coerce a model-supplied object arg (some providers stringify nested JSON). */
@@ -227,17 +245,10 @@ function explainDealMachineStatus(status: string, detail?: string): string {
   }
 }
 
-/** Find an existing deal for an address, or create a lightweight one so facts/parties can attach. */
+/** Find an existing deal for an address, or create a lightweight one so facts/parties can attach.
+ *  Delegates to the shared resolveOrCreateDeal so the indexer and the tools anchor to one row. */
 async function ensureDeal(task: OpsTask, address: string): Promise<string> {
-  const matches = await searchDealsByAddress(task.agentHandle, address);
-  if (matches.length) return matches[0].id;
-  const deal = await createDeal({
-    agentHandle: task.agentHandle,
-    chatId: task.chatId,
-    addressLine1: address,
-    addressNorm: normalizeAddress(address),
-  });
-  return deal.id;
+  return resolveOrCreateDeal(task.agentHandle, task.chatId, address);
 }
 
 export async function runOpsTool(name: string, input: Record<string, unknown>, task: OpsTask): Promise<ToolOutcome> {
@@ -370,6 +381,13 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       case 'contact_find_email': {
         const r = await findEmailForPerson(task.agentHandle, String(input.person));
         return { result: r.found ? `email: ${r.email}${r.subject ? ` | last subj: ${r.subject}` : ''}${r.source ? ` | via ${r.source}` : ''}` : 'no email found' };
+      }
+      case 'list_all_deals': {
+        const deals = await listDeals(task.agentHandle, { activeOnly: input.active_only === true });
+        if (!deals.length) return { result: 'no deals on record yet' };
+        return { result: deals.map(d =>
+          `${d.address} | side: ${d.side ?? 'unknown'} | status: ${d.status}${d.closingDate ? ` | closing ${d.closingDate.slice(0, 10)}` : ''}`
+        ).join('\n') };
       }
       case 'pipeline_deadline_sweep': {
         const items = await deadlineSweep(task.agentHandle, input.within_hours ? Number(input.within_hours) : 72);

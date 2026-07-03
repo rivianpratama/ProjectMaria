@@ -29,6 +29,7 @@
     "copy:context": "cpx \"src/agents/**/*.md\" dist/agents && cpx \"src/**/*.txt\" dist",
     "start": "node dist/index.js",
     "mock:mail": "tsx scripts/mock-mailer/run.ts",
+    "backfill:index": "tsx scripts/backfill-index.ts",
     "test": "TZ=UTC tsx --test \"src/**/*.test.ts\" \"scripts/**/*.test.ts\""
   },
   "dependencies": {
