@@ -28,6 +28,16 @@ interface RedactionRule {
 
 const INTERNAL_TOOL_REDACTIONS: RedactionRule[] = [
   { pattern: /\bdeal[\s-]?machine(?:['’]s)?\b/gi, replacement: 'public records' },
+  // "Ops" is the second banned name — the back-line agent. To the user there is only Maria, so a
+  // leaked "ops is pulling that up" cracks the single-entity seam the same way a brand does. The
+  // rules are ordered most-specific-first and grammar-aware, so the common leak shapes degrade to
+  // first-person Maria instead of garbled text. Bare "ops" is guarded against "co-ops" (the real
+  // estate term) by the hyphen lookbehind; "oops"/"stops"/"workshops" never match \bops\b at all.
+  { pattern: /\b(?:(?:my|the|our)\s+)?ops(?:\s+(?:engine|agent|team|side|system))?\s+is\b/gi, replacement: "i'm" },
+  { pattern: /\b(?:(?:my|the|our)\s+)?ops(?:\s+(?:engine|agent|team|side|system))?\s+(came back|found|pulled|says|said|has|got)\b/gi, replacement: 'i $1' },
+  { pattern: /\s+(?:off\s+)?to\s+(?:(?:my|the|our)\s+)?ops(?:\s+(?:engine|agent|team|side|system))?\b/gi, replacement: '' },
+  { pattern: /\b(?:(?:my|the|our)\s+)?ops\s+(?:engine|agent|team|side|system)\b/gi, replacement: 'me' },
+  { pattern: /(?<!-)\bops\b/gi, replacement: 'i' },
 ];
 
 /**

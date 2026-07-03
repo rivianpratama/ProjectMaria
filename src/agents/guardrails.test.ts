@@ -57,6 +57,30 @@ test('idempotent and null-safe', () => {
   assert.equal(stripOpsScaffolding(undefined), '');
 });
 
+// The "Ops" seam: the back-line agent's name must never reach the user — to them there is only
+// Maria. The rules degrade the common leak shapes to first-person instead of garbled text.
+
+test('redacts "ops" leaks into first-person Maria', () => {
+  assert.equal(redactInternalTools('ops is pulling that up'), "i'm pulling that up");
+  assert.equal(redactInternalTools('my ops engine is on it'), "i'm on it");
+  assert.equal(redactInternalTools('the ops engine found the owner'), 'i found the owner');
+  assert.equal(redactInternalTools('handed that off to ops, one sec'), 'handed that, one sec');
+  assert.equal(redactInternalTools('sent it to my ops team already'), 'sent it already');
+  assert.equal(redactInternalTools('checking with my ops side now'), 'checking with me now');
+  assert.equal(redactInternalTools('Ops came back with the deadline'), 'i came back with the deadline');
+});
+
+test('never false-positives on real words containing "ops"', () => {
+  const coops = 'a few co-ops on that block allow subletting';
+  assert.equal(redactInternalTools(coops), coops);
+  const oops = 'oops, typo, i meant june 30';
+  assert.equal(redactInternalTools(oops), oops);
+  const stops = 'the bus stops right at the corner lot';
+  assert.equal(redactInternalTools(stops), stops);
+  const workshops = 'they run first-time buyer workshops monthly';
+  assert.equal(redactInternalTools(workshops), workshops);
+});
+
 test('composes with redactInternalTools the way sendBubbles applies them', () => {
   // sendBubbles runs stripOpsScaffolding(redactInternalTools(x)) per bubble.
   const raw = 'SOURCE: DealMachine (public property data)';
