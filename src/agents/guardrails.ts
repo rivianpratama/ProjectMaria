@@ -78,33 +78,57 @@ const OPS_STRIP_LABEL = /^\s*(?:ANSWER|NO RESULT|SUMMARY|SUBJECT|SENDER)\s*:\s*/
  * Strip an echoed holding line off the front of a composed reply. The Composer is handed Maria's
  * exact holding text ("checking your inbox for repair requests now") as a continuity anchor; a
  * literal-minded model sometimes RETYPES it and glues its answer on with no whitespace
- * ("...a Pine property nownothing under 'Pine'..."), which ships as one fused bubble — the line
- * is already on the user's screen, so the echo doubles it AND fuses the seam. This tripwire cuts
- * the echo when (and only when) the reply's normalized head is the ENTIRE normalized holding line:
- * partial word reuse is never touched, and if the reply IS just the echo we return it unchanged
- * rather than send nothing. Logs on hit (persona-slip telemetry, §10.1/§13).
+ * ("...a Pine property nownothing under 'Pine'...", "checking your inbox nowokay i found it"),
+ * which ships as one fused bubble — the line is already on the user's screen, so the echo doubles
+ * it AND fuses the seam.
+ *
+ * A holding text is 1–3 bubbles (`---`-separated), and the model most naturally echoes its LAST
+ * bubble (the line it was told to "continue straight from"), so we try the full text first, then
+ * every individual bubble longest-first, and repeat until nothing more strips (an echo of bubbles
+ * 2 then 3 peels off in two passes). A prefix must match an ENTIRE candidate — partial word reuse
+ * is never touched — and if stripping would leave nothing, the reply is returned unchanged rather
+ * than send blank. Logs on hit (persona-slip telemetry, §10.1/§13).
  */
 export function stripEchoedHolding(reply: string, holdingText: string | null | undefined): string {
   if (!reply || !holdingText) return reply ?? '';
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/gi, '');
-  const target = norm(holdingText);
-  if (!target) return reply;
-  // Walk the raw reply, normalizing as we go, until we've matched the whole holding line (or
-  // provably can't). `i` ends just past the raw chars that spelled the echo.
-  let matched = 0;
-  let i = 0;
-  for (; i < reply.length && matched < target.length; i++) {
-    const c = reply[i].toLowerCase();
-    if (!/[a-z0-9]/.test(c)) continue;           // separators/punctuation never break the match
-    if (c !== target[matched]) return reply;     // diverged: not an echo, leave it alone
-    matched++;
+
+  // Cut `text`'s head if its normalized form starts with ALL of normalized `candidate`; null = no match.
+  const stripPrefix = (text: string, candidate: string): string | null => {
+    const target = norm(candidate);
+    if (!target) return null;
+    let matched = 0;
+    let i = 0;
+    for (; i < text.length && matched < target.length; i++) {
+      const c = text[i].toLowerCase();
+      if (!/[a-z0-9]/.test(c)) continue;         // separators/punctuation never break the match
+      if (c !== target[matched]) return null;    // diverged: not an echo of this candidate
+      matched++;
+    }
+    if (matched < target.length) return null;    // text is shorter than the candidate
+    // Trim the seam: leftover whitespace, --- separators, and leading punctuation the echo left.
+    return text.slice(i).replace(/^[\s\-–—.,:;!?]+/, '').trim();
+  };
+
+  // Full holding text first (strips the most), then each bubble longest-first.
+  const bubbles = holdingText.split(/\s*---\s*|[\r\n]+/).map(s => s.trim()).filter(Boolean);
+  const candidates = [holdingText, ...bubbles.sort((a, b) => b.length - a.length)];
+
+  let out = reply;
+  let stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const c of candidates) {
+      const rest = stripPrefix(out, c);
+      if (rest !== null && rest) {               // never strip down to blank
+        out = rest;
+        stripped = true;
+        break;                                   // restart: the remainder may echo the next bubble
+      }
+    }
   }
-  if (matched < target.length) return reply;     // reply is shorter than the holding line
-  // Trim the seam: leftover whitespace, --- separators, and leading punctuation the echo left.
-  const rest = reply.slice(i).replace(/^[\s\-–—.,:;!?]+/, '').trim();
-  if (!rest) return reply;                       // the reply WAS the echo — never send blank
-  console.warn('[guardrail] stripped an echoed holding line from a composed reply');
-  return rest;
+  if (out !== reply) console.warn('[guardrail] stripped an echoed holding line from a composed reply');
+  return out;
 }
 
 /**

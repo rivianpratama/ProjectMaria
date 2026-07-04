@@ -33,6 +33,24 @@ test('a reply that IS only the echo is returned unchanged (never blank)', () => 
   assert.equal(stripEchoedHolding(`${HOLDING}...`, HOLDING), `${HOLDING}...`);
 });
 
+test('strips an echo of only the LAST bubble of a multi-bubble holding text (the Ops-dispatch fusion)', () => {
+  const multi = 'lemme find that contract\n---\nscanning your inbox now';
+  // The model continues "straight from" the last bubble it sent, glued with no space.
+  assert.equal(stripEchoedHolding('scanning your inbox nowokay found it, June 12', multi), 'okay found it, June 12');
+  // Echo of the first bubble alone strips too, seam punctuation trimmed.
+  assert.equal(stripEchoedHolding('lemme find that contract, found it — June 12', multi), 'found it — June 12');
+});
+
+test('strips chained echoes of consecutive bubbles', () => {
+  const multi = 'on it\n---\nchecking the records now';
+  assert.equal(stripEchoedHolding('on itchecking the records nowowner is the delgado trust', multi), 'owner is the delgado trust');
+});
+
+test('a reply that IS only a bubble echo is returned unchanged (never blank)', () => {
+  const multi = 'lemme find that contract\n---\nscanning your inbox now';
+  assert.equal(stripEchoedHolding('scanning your inbox now', multi), 'scanning your inbox now');
+});
+
 test('passthrough on missing holding text or empty reply', () => {
   const reply = 'nothing under Pine in your inbox';
   assert.equal(stripEchoedHolding(reply, undefined), reply);
