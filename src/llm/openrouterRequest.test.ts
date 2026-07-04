@@ -108,7 +108,7 @@ test('convo_mm role resolves to its OpenRouter model + max_tokens from the role 
   const params = buildOpenRouterParams({ role: 'convo_mm', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(params.model, MODELS.convo_mm.openrouter);
   assert.equal(params.max_tokens, MAX_TOKENS.convo_mm);
-  assert.equal(MAX_TOKENS.convo_mm, 1024);
+  assert.equal(MAX_TOKENS.convo_mm, 1280); // bumped for JSON-bubble envelope overhead
 });
 
 test('reanalyze role resolves to its OpenRouter (DeepSeek) model + tiny max_tokens', () => {

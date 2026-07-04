@@ -50,12 +50,15 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
-  convo: 1024,
-  ops: 4096,
+  // Headroom bumped for the JSON bubble envelope: the `{"bubbles":[{"text":"…"}]}` scaffolding adds
+  // ~10–20 tokens per bubble over the old plain-`---` format. jsonrepair rescues a truncated reply,
+  // but budget headroom is cheaper than relying on the repair path.
+  convo: 1280,
+  ops: 4096, // unchanged — Ops stays plain-text ANSWER/SOURCE/FLAGS (agent-to-agent), not JSON bubbles
   classify: 20,
-  autonome: 400,
-  judge: 800, // structured verdict (tool call) + a short voiced surfacing message
-  convo_mm: 1024, // same tier as convo — short chat replies
+  autonome: 512,
+  judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
+  convo_mm: 1280, // same tier as convo — short chat replies
   reanalyze: 8, // one word: YES / NO
 };
 

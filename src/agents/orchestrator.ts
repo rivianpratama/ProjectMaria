@@ -10,6 +10,9 @@ import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
+import { normalizeLlmText } from '../pipeline/bubbleJson.js';
+import { stripReplyTag } from '../state/replyThreading.js';
+import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
 import type { LlmMessage } from '../llm/types.js';
@@ -185,20 +188,22 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
       instruction += `\n\nwhile you were looking they also texted you (this is CONTEXT, never a fact source): "${intervening.join(' / ')}". give it one light, natural nod — if it's just an ack ("ok"/"thanks"), don't belabor it, just deliver. every figure, date and name still comes ONLY from above; never treat their texts as facts.`;
     }
 
-    // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so
-    // the instruction ends on the bubble contract — not on the facts/holding-line above. This is
-    // what actually holds the persona's split rule when a long Ops summary has pushed the persona's
-    // own bubble section far back in the context.
-    instruction += `\n\nhow it goes out: type one short thought, put --- on its own line (that's you hitting send), then the next. first bubble shortest, it sets the rhythm. a thought still rolling with "so / and / but / which" is two bubbles — send at the connector. never two sentences or two questions in one bubble, never past 20 words. and it's a text, not a report: answer what they asked in a tight handful of bubbles, one offer for the rest, stop.`;
+    // Honor everything we durably know about the user — who they are / how to address them, plus
+    // their style preferences (override style only, never fidelity). It's per-user data, so it rides
+    // inside the <prompt> block as a data tag; the system prompt stays the static composer persona.
+    const userCtx = await buildUserContextBlock(handle);
+    const dynamic = [instruction, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
+
+    // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so the
+    // message ends on the JSON bubble contract — AFTER the <prompt> block — not on the facts/holding
+    // line inside it. This is what holds the split rule when a long Ops summary sits far back.
+    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}]}\`. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one offer for the rest, stop.`;
 
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
-      { role: 'user', content: instruction },
+      { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` },
     ];
-    // Honor everything we durably know about the user — who they are / how to address them, plus
-    // their style preferences (override style only, never fidelity).
-    const userCtx = await buildUserContextBlock(handle);
-    const system = userCtx ? `${loadContext('composer')}\n\n${userCtx}` : loadContext('composer');
+    const system = loadContext('composer');
     // One retry before we degrade. The composer failures we actually see are transient — a 5xx/429
     // or timeout that outlived the SDK's own retries, or an empty completion — and this path is
     // fire-and-forget, so a second attempt is well within budget and converts most incidents into a
@@ -210,13 +215,23 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
         const res = await callLLM({
           role: 'convo',
           system,
-          maxTokens: 400,
+          maxTokens: 512, // composer replies are short; a touch over the old 400 for JSON envelope overhead
           messages,
           trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
         });
+        // Normalize the JSON bubble envelope back to legacy `---` text FIRST — task.holdingText is in
+        // that format, so stripEchoedHolding must compare against normalized text (ordering matters:
+        // an echo hidden inside JSON string syntax would never match). A null here means an empty/
+        // unparseable reply → treat as "no text" and retry/degrade.
+        const composed0 = normalizeLlmText(res.text);
+        // A composer follow-up is a single out-of-band reply, not a burst response, so a `[[re:N]]`
+        // tag is meaningless here — strip any stray one up front so it can't defeat the echo match
+        // below (a leading tag would make the normalized prefix diverge and ship a doubled holding
+        // line). sendBubbles strips it again on the way out regardless, so nothing leaks either way.
+        const composed = composed0 ? stripReplyTag(composed0) : composed0;
         // Tripwire for the fused-bubble failure: if the model retyped the holding line at the head
         // of its reply (glued to the answer), cut the echo — that line is already on their screen.
-        if (res.text) return stripEchoedHolding(res.text, task.holdingText);
+        if (composed) return stripEchoedHolding(composed, task.holdingText);
         lastErr = new Error('composer returned no text');
       } catch (err) {
         lastErr = err;

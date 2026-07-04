@@ -16,6 +16,8 @@ import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
 import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
+import { normalizeLlmText } from '../../pipeline/bubbleJson.js';
+import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
 import type { Automation } from '../../db/types.js';
@@ -144,19 +146,24 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
     brief += `\n\nNOTE: they're mid-conversation with you right now (see the recent turns above). weave this in as the same thread — continue naturally, don't open cold or barge over what's being discussed. if it doesn't fit the live moment, keep it to one light line.`;
   }
   // Honor everything we durably know about the user in the proactive voice — who they are / how to
-  // address them, plus their style preferences (override style only).
+  // address them, plus their style preferences. It's per-user data, so it rides inside the <prompt>
+  // block; the system prompt stays the static autonome persona.
   const userCtx = await buildUserContextBlock(a.agentHandle);
-  const system = userCtx ? `${loadContext('autonome')}\n\n${userCtx}` : loadContext('autonome');
+  const dynamic = [brief, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
+  // JSON bubble contract last (recency, charter §11.3). A reach-out always says something, so never
+  // an empty envelope here.
+  const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}]}\`. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something.`;
+  const system = loadContext('autonome');
 
   try {
     const res = await callLLM({
       role: 'autonome',
       system,
-      maxTokens: 400,
-      messages: [...formatHistory(history), { role: 'user', content: brief }],
+      maxTokens: 512, // up from 400 for JSON envelope overhead
+      messages: [...formatHistory(history), { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
       trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },
     });
-    return redactInternalTools(res.text || fallbackText(a, result));
+    return redactInternalTools(normalizeLlmText(res.text) || fallbackText(a, result));
   } catch (err) {
     console.error('[autonome] voicing failed', err);
     // The data step (if any) already succeeded; don't lose the reach-out.
