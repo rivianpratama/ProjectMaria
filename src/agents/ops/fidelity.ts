@@ -20,7 +20,7 @@
 
 import { callLLM } from '../../llm/callLLM.js';
 
-export type FactFamily = 'currency' | 'date' | 'phone' | 'email' | 'address' | 'name';
+export type FactFamily = 'currency' | 'date' | 'phone' | 'email' | 'address' | 'name' | 'identifier';
 
 export interface AtomicFact {
   family: FactFamily;
@@ -43,7 +43,7 @@ function enforceMode(): EnforceMode {
   const v = (process.env.FIDELITY_ENFORCE || 'all').toLowerCase();
   return v === 'hard' || v === 'off' ? v : 'all';
 }
-const HARD_FAMILIES: FactFamily[] = ['currency', 'date', 'phone', 'email', 'address'];
+const HARD_FAMILIES: FactFamily[] = ['currency', 'date', 'phone', 'email', 'address', 'identifier'];
 
 // ── extraction / normalization ─────────────────────────────────────────────
 
@@ -203,6 +203,12 @@ export function extractAtomicFacts(summary: string): AtomicFact[] {
     const d = parseDate(m[0]);
     if (d && (d.iso || d.md)) add('date', m[0], d.iso ?? d.md!);
   }
+  // labeled identifiers: NMLS/MLS/license/file/escrow/APN numbers etc. A test run caught a
+  // FABRICATED "NMLS #2123456" shipping because a bare 6-7 digit id fits no other family. Only
+  // LABELED ids are extracted (label word + number token) so ordinary counts don't false-positive.
+  for (const m of summary.matchAll(/\b(?:nmls|mls|license|lic|file|escrow|loan|case|apn|policy|permit)\s*(?:number|no\.?|#|:)?\s*#?\s*([A-Za-z]{0,3}-?\d[\d-]{2,})\b/gi)) {
+    add('identifier', m[0], m[1].toUpperCase());
+  }
   // person names: 2-3 capitalized alpha tokens, none a stopword, not ALLCAPS acronyms
   for (const m of summary.matchAll(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})\b/g)) {
     const tokens = m[1].split(/\s+/);
@@ -229,7 +235,7 @@ export function checkGrounding(summary: string, corpus: string, softGround: stri
   const phoneSet = corpusPhoneSet(corpus);
   const { isos, mds } = corpusDateSets(corpus);
 
-  const checkedFamilies: Record<FactFamily, number> = { currency: 0, date: 0, phone: 0, email: 0, address: 0, name: 0 };
+  const checkedFamilies: Record<FactFamily, number> = { currency: 0, date: 0, phone: 0, email: 0, address: 0, name: 0, identifier: 0 };
   const ungrounded: AtomicFact[] = [];
   const softUngrounded: AtomicFact[] = [];
 
@@ -253,6 +259,12 @@ export function checkGrounding(summary: string, corpus: string, softGround: stri
         grounded = corpusLower.replace(/[.,#]/g, ' ').replace(/\s+/g, ' ').includes(f.norm)
           || softLower.replace(/[.,#]/g, ' ').replace(/\s+/g, ' ').includes(f.norm);
         break;
+      case 'identifier': {
+        // Grounded if the exact id token appears (word-bounded) in corpus or the request/hints.
+        const idRe = new RegExp(`\\b${f.norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+        grounded = idRe.test(corpus) || idRe.test(softGround);
+        break;
+      }
       case 'name': {
         // Grounded if ANY token of the name appears as a word in corpus OR request/hints. Multi-token
         // "names" are often really company names ("Bright Lending") — requiring the LAST token only
@@ -323,7 +335,7 @@ export async function groundOrDowngrade(
   const trimmed = (summary ?? '').trim();
   const lower = trimmed.toLowerCase();
   if (trimmed.length < 3 || lower.startsWith('no result') || lower.startsWith('answer: no result')) {
-    return { summary, downgraded: false, report: { ok: true, ungrounded: [], softUngrounded: [], checkedFamilies: { currency: 0, date: 0, phone: 0, email: 0, address: 0, name: 0 } } };
+    return { summary, downgraded: false, report: { ok: true, ungrounded: [], softUngrounded: [], checkedFamilies: { currency: 0, date: 0, phone: 0, email: 0, address: 0, name: 0, identifier: 0 } } };
   }
 
   const report = checkGrounding(summary, corpus, softGround);

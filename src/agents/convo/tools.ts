@@ -58,7 +58,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
       request: { type: 'string', description: "The user's underlying ask, distilled." },
       meta_prompt: {
         type: 'string',
-        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the user actually needs, any relevant context you know about them or the deal, and what a great answer looks like. This is how Ops handles anything, so be specific and human, not a template. REQUIRED in practice for kind 'general' — there the brief is the main steering Ops gets.",
+        description: "Write a clear instruction to Ops, in your own words, as if briefing a sharp colleague: what the user actually needs, any relevant context you know about them or the deal, and what a great answer looks like. ALWAYS include a one-line SOURCE PLAN naming where the answer should come from, in priority order — if the property/person is one of the user's OWN deals, say so explicitly and direct Ops to their deal file/Gmail (their contract beats public records for their own deal); public property data only for outside/public questions; web for market facts. Be specific and human, not a template. REQUIRED in practice for kind 'general' — there the brief is the main steering Ops gets.",
       },
       address: { type: 'string', description: 'Property address if one was mentioned.' },
       deal_ref: { type: 'string', description: 'Deal nickname/reference if mentioned (e.g. "the Johnson deal").' },

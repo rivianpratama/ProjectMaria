@@ -65,6 +65,15 @@ test('a two-token company name grounds when either token appears in the corpus',
   assert.ok(!checkGrounding('chase Bright Lending on the letter', corpus, '').ungrounded.some(f => f.family === 'name'));
 });
 
+test('a fabricated NMLS/file identifier is suppressed; the real one grounds (live-test gap)', () => {
+  const corpus = 'TOOL search RESULT:\nRachel Ortiz, First National Mortgage, NMLS #778201; escrow file LS-24418';
+  // The live test caught "NMLS #2123456" shipping — a labeled id fits no other family.
+  const bad = checkGrounding('her NMLS #2123456', corpus, '');
+  assert.ok(bad.ungrounded.some(f => f.family === 'identifier'), 'fabricated NMLS id must be flagged');
+  assert.equal(checkGrounding('her NMLS #778201 checks out', corpus, '').ok, true);
+  assert.equal(checkGrounding('escrow file #LS-24418', corpus, '').ok, true);
+});
+
 test('THE PATEL BUG: a dollar amount absent from the corpus is suppressed', () => {
   // Asked about Patel's earnest; corpus only has $7,500. A summary that says $5,000 (123 Main's
   // number) must be flagged — that fact is nowhere in the tool output.

@@ -22,7 +22,7 @@ function buildTaskPrompt(task: OpsTask): string {
   const meta = task.metaPrompt
     ? `\nBrief from the front-line assistant (your primary instruction):\n${task.metaPrompt}\n`
     : '';
-  return `User handle: ${task.agentHandle}\nTask kind: ${task.kind}${emphasis}\n${hints}${meta}\nThe user asked: "${task.request}"\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
+  return `User handle: ${task.agentHandle}\nTask kind: ${task.kind}${emphasis}\n${hints}${meta}\nThe user asked: "${task.request}"\n\nSource discipline: if this property/person matches one of the user's OWN deals (list_all_deals / get_deal_facts / their Gmail), their deal file is the authoritative source for its facts — never let public property data override their own documents.\n\nGather what you need with the tools (if any), persist anything durable, then write the ANSWER/SOURCE/FLAGS summary.`;
 }
 
 // Human-facing progress phrases per tool, for the "still working" pings. Only tools worth a beat;
