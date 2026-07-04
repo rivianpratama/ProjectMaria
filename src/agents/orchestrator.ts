@@ -278,21 +278,36 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
  * Never rejects: all errors are handled so the floating promise is safe.
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
-  // Progressive "still working" pings so a long cross-deal / multi-PDF run never goes silent (the
-  // user's "don't leave me hanging"). ONE heartbeat at 8s, then milestone pings from runTask
-  // (checking deals, reading a thread, extracting a contract), rate-limited to ≥15s apart and
-  // suppressed the instant the run settles. Sent on the unpaced 'critical' path so they don't queue
-  // behind the eventual answer.
+  // Progress pings are for a GENUINELY long wait ONLY — the holding text ("one sec, pulling that
+  // fresh") already covers short and normal runs. Without this restraint, runTask fires an onProgress
+  // for EVERY tool call, so a multi-tool run (a cross-deal query: party map → inbox → read → inbox)
+  // spilled its whole play-by-play into the chat, duplicates and all ("searching your inbox" ×2).
+  // So: stay silent for the first stretch, then send at most a couple of SPARSE, DEDUPED reassurances.
+  // Milestone phrases (runTask) and the fallback heartbeat share this one gate. Sent on the unpaced
+  // 'critical' path so they don't queue behind the eventual answer; suppressed the instant it settles.
   let settled = false;
+  const taskStart = Date.now();
+  const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 25_000); // silence until it's truly long
+  const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 18_000);
+  const MAX_PROGRESS_PINGS = 2; // a reassurance or two, never a running log of every tool
   let lastPingAt = 0;
+  let pingCount = 0;
+  const sentPings = new Set<string>();
   const ping = (msg: string): void => {
     if (settled) return;
     const now = Date.now();
-    if (now - lastPingAt < 15_000) return;
+    if (now - taskStart < PROGRESS_QUIET_MS) return;   // not long enough yet — the holding text stands
+    if (pingCount >= MAX_PROGRESS_PINGS) return;        // cap the total, never narrate the whole run
+    if (now - lastPingAt < PROGRESS_GAP_MS) return;     // space them out
+    if (sentPings.has(msg)) return;                     // never repeat a phrase (kills the duplicate)
+    sentPings.add(msg);
     lastPingAt = now;
+    pingCount++;
     void sendFollowUp(task.chatId, msg, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
   };
-  const heartbeat = setTimeout(() => ping('still digging on that — hang tight'), 8_000);
+  // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
+  // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate above.
+  const heartbeat = setTimeout(() => ping("still on it — this one's a bigger pull"), PROGRESS_QUIET_MS);
   (heartbeat as { unref?: () => void }).unref?.();
   const stopPings = () => { settled = true; clearTimeout(heartbeat); };
 
