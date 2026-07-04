@@ -17,20 +17,65 @@ function rowToDeadline(r: any): Deadline {
   };
 }
 
-export async function upsertDeadline(dealId: string, d: NewDeadline): Promise<Deadline> {
+export interface UpsertDeadlineResult {
+  deadline: Deadline;
+  /** The row's prior due date if it already existed — lets callers detect a MOVED deadline
+   *  (an amended contract) and reschedule its reminder. Null on the first insert. */
+  previousDueAt: string | null;
+}
+
+/**
+ * Upsert a deal's deadline keyed on (deal_id, kind) — a deal's inspection/financing/closing/etc.
+ * is singular, so the same logical deadline keeps a STABLE id across re-promotions. That stability
+ * is load-bearing: promoteDeadlines derives the 48h-reminder dedupe key from `deadline.id`, so a
+ * fresh id every call (the old plain-INSERT behavior) minted a NEW reminder for the same deadline
+ * each time a second contract document re-stated it — the duplicate-reminder burst. The
+ * uq_deadlines_deal_kind unique index (migration 0007) is the race backstop; the read-then-write
+ * below works with or without it (and self-heals a lost insert race).
+ * `completed` is intentionally never touched on update: re-indexing an old email must not resurrect
+ * a deadline the user already marked done.
+ */
+export async function upsertDeadline(dealId: string, d: NewDeadline): Promise<UpsertDeadlineResult> {
   const supabase = getSupabase();
   if (supabase) {
     try {
-      const { data, error } = await supabase.from('deadlines').insert({
-        deal_id: dealId, kind: d.kind, due_at: d.dueAt,
-        is_all_day: d.isAllDay ?? true, label: d.label ?? null,
+      const patch = {
+        due_at: d.dueAt, is_all_day: d.isAllDay ?? true, label: d.label ?? null,
         source: d.source ?? null, source_ref: d.sourceRef ?? null,
-      }).select().single();
-      if (error) throw error;
-      return rowToDeadline(data);
+      };
+      const { data: existing } = await supabase.from('deadlines').select('id, due_at')
+        .eq('deal_id', dealId).eq('kind', d.kind).maybeSingle();
+      if (existing) {
+        const { data, error } = await supabase.from('deadlines').update(patch).eq('id', existing.id).select().single();
+        if (error) throw error;
+        return { deadline: rowToDeadline(data), previousDueAt: existing.due_at };
+      }
+      const ins = await supabase.from('deadlines').insert({ deal_id: dealId, kind: d.kind, ...patch }).select().single();
+      if (!ins.error) return { deadline: rowToDeadline(ins.data), previousDueAt: null };
+      // Lost the insert race (a concurrent promotion created the row first, tripping the unique
+      // index): re-read the now-present row and update it instead of duplicating.
+      const { data: raced } = await supabase.from('deadlines').select('id, due_at')
+        .eq('deal_id', dealId).eq('kind', d.kind).maybeSingle();
+      if (raced) {
+        const { data, error } = await supabase.from('deadlines').update(patch).eq('id', raced.id).select().single();
+        if (error) throw error;
+        return { deadline: rowToDeadline(data), previousDueAt: raced.due_at };
+      }
+      throw ins.error;
     } catch (error) {
       logDbError('upsertDeadline', error);
     }
+  }
+  // In-memory (no Supabase / tests / dev): mirror the (deal_id, kind) idempotency so memory mode
+  // doesn't keep minting duplicate deadlines (and therefore duplicate reminders).
+  const existing = [...mem.deadlines.values()].find(x => x.dealId === dealId && x.kind === d.kind);
+  if (existing) {
+    const updated: Deadline = {
+      ...existing, dueAt: d.dueAt, isAllDay: d.isAllDay ?? existing.isAllDay,
+      label: d.label ?? existing.label, source: d.source ?? existing.source, sourceRef: d.sourceRef ?? existing.sourceRef,
+    };
+    mem.deadlines.set(existing.id, updated);
+    return { deadline: updated, previousDueAt: existing.dueAt };
   }
   const deadline: Deadline = {
     id: randomUUID(), dealId, kind: d.kind, dueAt: d.dueAt,
@@ -38,7 +83,7 @@ export async function upsertDeadline(dealId: string, d: NewDeadline): Promise<De
     source: d.source ?? null, sourceRef: d.sourceRef ?? null,
   };
   mem.deadlines.set(deadline.id, deadline);
-  return deadline;
+  return { deadline, previousDueAt: null };
 }
 
 export async function getDeadlinesForDeal(dealId: string): Promise<Deadline[]> {

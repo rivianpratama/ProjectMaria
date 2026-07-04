@@ -228,6 +228,74 @@ export async function completeAutomation(a: Automation): Promise<void> {
 }
 
 /**
+ * Re-point a deadline's 48h reminder at a NEW fire time and re-arm it. Called by promoteDeadlines
+ * ONLY when the deadline's date actually moved (an amended contract), so the reminder tracks the
+ * corrected date instead of firing at — or having already fired at — the stale one. This is the one
+ * path that deliberately mutates an existing reminder; the normal re-promotion path relies on
+ * createAutomation's dedupe to be a no-op, so an unchanged re-index never reaches here and never
+ * re-fires a reminder the user already got. Re-activates a row that had already fired ('done') so
+ * the new date gets a fresh reminder, and clears the lease + backoff. Matched by the stable
+ * (agent_handle, dedupe_key) — the same unique key createAutomation dedupes on. A 'cancelled' or
+ * 'failed' row is left alone: a moved date must not resurrect a reminder the user opted out of
+ * (mirrors createAutomation, which won't recreate a cancelled row).
+ */
+const REARMABLE = ['active', 'paused', 'done'] as const;
+export async function rearmDeadlineReminder(agentHandle: string, dedupeKey: string, nextRunAt: string, instruction: string): Promise<void> {
+  const patch = {
+    next_run_at: nextRunAt, instruction, status: 'active' as const,
+    claimed_at: null, attempts: 0, last_error: null,
+  };
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('automations').update(patch)
+        .eq('agent_handle', agentHandle).eq('dedupe_key', dedupeKey)
+        .in('status', REARMABLE as unknown as string[]);
+      if (error) throw error;
+      return;
+    } catch (error) {
+      logDbError('rearmDeadlineReminder', error);
+    }
+  }
+  for (const [id, a] of mem.automations) {
+    if (a.agentHandle === agentHandle && a.dedupeKey === dedupeKey
+      && (REARMABLE as readonly string[]).includes(a.status)) {
+      mem.automations.set(id, {
+        ...a, nextRunAt, instruction, status: 'active', claimedAt: null, attempts: 0, lastError: null,
+      });
+    }
+  }
+}
+
+/**
+ * Retire a deadline's still-pending 48h reminder without firing it. Called by promoteDeadlines
+ * when an amended contract moved a deadline's date such that the new 48h mark is ALREADY PAST —
+ * the armed reminder now carries a stale date and firing it would tell the user wrong information.
+ * Only 'active'/'paused' rows are touched: a fired ('done') or user-cancelled row needs nothing.
+ */
+export async function retireDeadlineReminder(agentHandle: string, dedupeKey: string): Promise<void> {
+  const patch = { status: 'done' as const, claimed_at: null };
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('automations').update(patch)
+        .eq('agent_handle', agentHandle).eq('dedupe_key', dedupeKey)
+        .in('status', ['active', 'paused']);
+      if (error) throw error;
+      return;
+    } catch (error) {
+      logDbError('retireDeadlineReminder', error);
+    }
+  }
+  for (const [id, a] of mem.automations) {
+    if (a.agentHandle === agentHandle && a.dedupeKey === dedupeKey
+      && (a.status === 'active' || a.status === 'paused')) {
+      mem.automations.set(id, { ...a, status: 'done', claimedAt: null });
+    }
+  }
+}
+
+/**
  * Record a failed run. With nextRetryAt the row is re-armed (status stays active);
  * without it (a one-time job out of attempts) the row is parked as 'failed'. Pass
  * resetAttempts=true when re-arming a recurring job at its NEXT occurrence so a bad

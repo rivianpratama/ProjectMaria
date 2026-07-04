@@ -7,7 +7,7 @@ import { getDeal } from '../db/repositories/deals.js';
 import { updateDeal } from '../db/repositories/deals.js';
 import { saveContractFacts } from '../db/repositories/contractFacts.js';
 import { upsertDeadline } from '../db/repositories/deadlines.js';
-import { createAutomation } from '../db/repositories/automations.js';
+import { createAutomation, rearmDeadlineReminder, retireDeadlineReminder } from '../db/repositories/automations.js';
 import { dateTimeInZone } from '../pipeline/zonedTime.js';
 import type { DeadlineKind } from '../db/types.js';
 
@@ -160,23 +160,44 @@ export async function promoteDeadlines(dealId: string, facts: ContractFacts): Pr
     const dueMs = dateTimeInZone(d.date, { hour: 17 });
     if (Number.isNaN(dueMs)) { console.warn(`[contracts] skipping unparseable ${d.kind} date: ${d.date}`); continue; }
     const dueIso = new Date(dueMs).toISOString();
-    const deadline = await upsertDeadline(dealId, { kind: d.kind, dueAt: dueIso, label: d.label, source: 'contract' });
+    const { deadline, previousDueAt } = await upsertDeadline(dealId, { kind: d.kind, dueAt: dueIso, label: d.label, source: 'contract' });
     const fireAt = new Date(Date.parse(dueIso) - 48 * 3600_000).toISOString();
+    const dedupeKey = `${deadline.id}|48h`;
+    // Day-granular by construction: the 5pm anchor means due_at differs only when the calendar
+    // date moved. Gates BOTH mutations below so an unchanged re-index is a strict no-op.
+    const dateMoved = previousDueAt != null && Date.parse(previousDueAt) !== Date.parse(dueIso);
     // chat_id is required to deliver; skip if this deal has no chat (the old
     // sweeper likewise failed reminders with no chat_id).
     if (Date.parse(fireAt) > Date.now() && deal.chatId) {
+      const instruction = `${d.label} on ${deal.addressLine1} is in 48h (${d.date})`;
+      // deadline.id is now STABLE across re-promotions (upsertDeadline keys on deal+kind), so this
+      // dedupeKey collapses the same deadline re-stated by a second contract document into ONE
+      // reminder instead of one per document — the fix for the duplicate-reminder burst.
       await createAutomation({
         agentHandle: deal.agentHandle,
         chatId: deal.chatId,
         source: 'ops',
-        instruction: `${d.label} on ${deal.addressLine1} is in 48h (${d.date})`,
+        instruction,
         scheduleKind: 'once',
         nextRunAt: fireAt,
         respectQuietHours: true,
         dealId,
         deadlineId: deadline.id,
-        dedupeKey: `${deadline.id}|48h`,
+        dedupeKey,
       });
+      // If an amended contract MOVED this deadline's date, createAutomation above just deduped on the
+      // stable key and left the reminder at the stale time (or already fired). Re-point it at the new
+      // fire time and re-arm it so the reminder tracks the corrected date. dateMoved gates this, so
+      // an unchanged re-index never re-fires a reminder the user already got.
+      if (dateMoved) {
+        await rearmDeadlineReminder(deal.agentHandle, dedupeKey, fireAt, instruction);
+      }
+    } else if (dateMoved) {
+      // The date moved but the new 48h mark is already past (the deadline was pulled EARLIER, or
+      // is now inside the 48h window). A still-pending reminder is armed at the OLD time with the
+      // OLD date baked into its text — firing it would tell the user wrong information. Retire it
+      // instead. (No-op if it already fired or the user cancelled it.)
+      await retireDeadlineReminder(deal.agentHandle, dedupeKey);
     }
   }
 
