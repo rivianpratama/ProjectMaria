@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, MAX_BUBBLES } from './bubbleJson.js';
+import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, parseReply, MAX_BUBBLES } from './bubbleJson.js';
 import { splitIntoBubbles } from './bubbles.js';
 import { resolveOutboundBubbles } from '../state/replyThreading.js';
 
@@ -140,6 +140,52 @@ test('bridge re prefixes resolve to native reply targets downstream', () => {
   const { bubbles, targets } = resolveOutboundBubbles(segments, ['id-one', 'id-two'], { isBurst: true });
   assert.deepEqual(bubbles, ['owner is the trust', 'want more?']);
   assert.deepEqual(targets, [{ message_id: 'id-two' }, undefined]);
+});
+
+// ── confidence_level (the AICommenter convinced_level field) ─────────────────────────────────
+
+test('parseReply extracts bubbles AND confidence_level', () => {
+  const r = parseReply('{"bubbles":[{"text":"clear to close"}],"confidence_level":90}');
+  assert.equal(r.legacyText, 'clear to close');
+  assert.equal(r.confidenceLevel, 90);
+});
+
+test('confidence_level FIRST (above bubbles, the Convo contract order) parses identically', () => {
+  const r = parseReply('{"confidence_level":25,"bubbles":[{"text":"which deal do you mean?"}]}');
+  assert.equal(r.confidenceLevel, 25);
+  assert.equal(r.legacyText, 'which deal do you mean?');
+  // and an empty tool-only envelope with leading confidence still yields null text + the number
+  const t = parseReply('{"confidence_level":85,"bubbles":[]}');
+  assert.equal(t.legacyText, null);
+  assert.equal(t.confidenceLevel, 85);
+});
+
+test('confidence_level 0 is kept (not treated as absent)', () => {
+  assert.equal(parseReply('{"bubbles":[{"text":"no idea honestly"}],"confidence_level":0}').confidenceLevel, 0);
+});
+
+test('confidence_level is rounded and clamped to 0..100', () => {
+  assert.equal(parseReply('{"bubbles":[{"text":"a"}],"confidence_level":150}').confidenceLevel, 100);
+  assert.equal(parseReply('{"bubbles":[{"text":"a"}],"confidence_level":-5}').confidenceLevel, 0);
+  assert.equal(parseReply('{"bubbles":[{"text":"a"}],"confidence_level":72.6}').confidenceLevel, 73);
+  assert.equal(parseReply('{"bubbles":[{"text":"a"}],"confidence_level":"80"}').confidenceLevel, 80);
+});
+
+test('a missing or non-numeric confidence_level is undefined but the bubbles still parse', () => {
+  assert.equal(parseReply('{"bubbles":[{"text":"a"}]}').confidenceLevel, undefined);
+  const bad = parseReply('{"bubbles":[{"text":"a"}],"confidence_level":"high"}');
+  assert.equal(bad.confidenceLevel, undefined);
+  assert.equal(bad.legacyText, 'a');
+});
+
+test('confidence_level does not leak into the bubble text or the bridged output', () => {
+  assert.equal(normalizeLlmText('{"bubbles":[{"text":"done"}],"confidence_level":88}'), 'done');
+});
+
+test('parseReply on non-JSON prose yields no confidence, raw text passthrough', () => {
+  const r = parseReply('just a normal reply');
+  assert.equal(r.legacyText, 'just a normal reply');
+  assert.equal(r.confidenceLevel, undefined);
 });
 
 // ── bracketed-prose false positives (the critical bugs Fable caught) ──────────────────────────

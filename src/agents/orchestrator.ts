@@ -10,7 +10,7 @@ import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
-import { normalizeLlmText } from '../pipeline/bubbleJson.js';
+import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
@@ -162,6 +162,14 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // answers that, and holds the rest as one offer. "exactly as written" scopes fidelity to the
     // facts it relays — without the question here, a rich Ops pull reads as "relay all of this".
     instruction = `here's what you came back with. what they asked: "${task.request}". answer THAT and lead with it — a couple of bubbles, not a report. anything in here that's true but beside their question, hold it and close with one short offer instead (like "want the full picture?"). whatever you do relay — every number, date, name, ~ and maybe — stays exactly as written:\n\n${result.summary}`;
+
+    // The read behind this look was shaky: Convo scored its comprehension of the ask below the
+    // clean-delegation band when it launched. The answer is still real — but it answers Convo's
+    // READING of the question, so the user deserves one light "here's what i looked at" caveat and
+    // an open door to re-aim. In-flight signal only (task field), never from memory.
+    if (typeof task.originConfidence === 'number' && task.originConfidence < 60) {
+      instruction += `\n\none more thing about this one: when you started this look you were only partly sure what they meant (you read it as "${task.request}"). so as you answer, make WHICH thing you looked at unmistakable — name the deal/property/document in your first or second bubble, the way a person says "so for the maple st contract..." — and leave one short, natural opening to re-aim if you guessed wrong ("if you meant a different one, say the word"). one light touch, not an apology tour: never say you were unsure, never mention scores, checks, or anything behind the curtain. the facts themselves stay exact as always.`;
+    }
   }
 
   // Continue straight from the exact holding line Maria last sent, so the late reply reads as one
@@ -197,7 +205,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so the
     // message ends on the JSON bubble contract — AFTER the <prompt> block — not on the facts/holding
     // line inside it. This is what holds the split rule when a long Ops summary sits far back.
-    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}]}\`. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one offer for the rest, stop.`;
+    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one offer for the rest, stop. always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
 
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
@@ -219,16 +227,16 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
           messages,
           trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
         });
-        // Normalize the JSON bubble envelope back to legacy `---` text FIRST — task.holdingText is in
-        // that format, so stripEchoedHolding must compare against normalized text (ordering matters:
-        // an echo hidden inside JSON string syntax would never match). A null here means an empty/
-        // unparseable reply → treat as "no text" and retry/degrade.
-        const composed0 = normalizeLlmText(res.text);
+        // Parse the JSON bubble envelope FIRST — task.holdingText is in the legacy `---` format, so
+        // stripEchoedHolding must compare against the bridged text (ordering matters: an echo hidden
+        // inside JSON string syntax would never match). A null text here means an empty/unparseable
+        // reply → treat as "no text" and retry/degrade.
+        const reply = parseReply(res.text);
         // A composer follow-up is a single out-of-band reply, not a burst response, so a `[[re:N]]`
         // tag is meaningless here — strip any stray one up front so it can't defeat the echo match
-        // below (a leading tag would make the normalized prefix diverge and ship a doubled holding
+        // below (a leading tag would make the bridged prefix diverge and ship a doubled holding
         // line). sendBubbles strips it again on the way out regardless, so nothing leaks either way.
-        const composed = composed0 ? stripReplyTag(composed0) : composed0;
+        const composed = reply.legacyText ? stripReplyTag(reply.legacyText) : reply.legacyText;
         // Tripwire for the fused-bubble failure: if the model retyped the holding line at the head
         // of its reply (glued to the answer), cut the echo — that line is already on their screen.
         if (composed) return stripEchoedHolding(composed, task.holdingText);

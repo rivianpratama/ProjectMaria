@@ -161,6 +161,11 @@ export async function addImportantNote(handle: string, note: string): Promise<st
   return clean;
 }
 
+// NOTE on confidence_level: it is deliberately NOT stored here. It's a per-turn, fast-fluctuating
+// self-signal (it can swing 20→90 between two texts), so persisting it to any memory tier would be
+// stale the moment it's read. It flows IN-FLIGHT only: Convo's turn score rides on the delegated
+// OpsTask (originConfidence) into the Composer's prompt, then evaporates.
+
 // --- Directives (free-form learned preferences) ---------------------------------
 // Thin wrappers over setPreference that maintain prefs.directives as an ordered list.
 // Validation/sanitization of directive TEXT lives in src/memory/preferences.ts; these

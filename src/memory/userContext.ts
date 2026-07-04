@@ -33,6 +33,10 @@ export function stripScopeSections(md: string): string {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// NOTE: confidence_level is deliberately NOT rendered here — it's a per-turn signal that fluctuates
+// text to text, so any stored copy is stale on arrival. It travels in-flight on the OpsTask
+// (originConfidence → Composer's brief) instead of through memory.
+
 /** Structured facts the user told us about themselves (not operational flags). Plain context. */
 function renderStructuredPrefs(prefs: Record<string, unknown>): string {
   const lines: string[] = [];

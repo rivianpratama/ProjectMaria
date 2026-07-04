@@ -15,7 +15,7 @@ import { needsGrounding } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
-import { normalizeLlmText } from '../../pipeline/bubbleJson.js';
+import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import type { LlmResult, LlmMessage } from '../../llm/types.js';
 import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
@@ -306,7 +306,7 @@ export function buildSystemPrompt(
   // assembled prompt ends on the persona's #1 rule — the JSON bubble contract — AFTER the <prompt>
   // block. This static anchor is the byte-identical bookend that holds the split rule when a long
   // dossier/burst has pushed the persona's own format section far back in context.
-  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"bubbles":[{"text":"..."}]}\`. Each item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, add \`"re": N\` to that item. If you're only reacting or calling a tool and saying nothing, reply \`{"bubbles":[]}\`.`;
+  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"bubbles":[{"text":"..."}]}\`. Your entire reply must be valid JSON — one object, nothing before or after it.\n\nSet \`"confidence_level"\` FIRST, before you write a single bubble: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegate_to_ops; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, add \`"re": N\` to that item. If you're only reacting or calling a tool and saying nothing, reply \`{"confidence_level":85,"bubbles":[]}\`.`;
 
   return `${persona}\n\n${wrapPrompt(dyn.join('\n\n'))}\n\n${anchor}`;
 }
@@ -336,11 +336,13 @@ export async function processConvoResult(args: {
 }): Promise<ChatResponse> {
   const { res, chatId, handle, chatContext, textToSend, history, imageUrls } = args;
 
-  // The model now replies with a JSON bubble envelope; normalizeLlmText turns it back into the legacy
-  // `[[re:N]]…\n---\n…` wire format the rest of this function (and the send path) already speak. A
-  // not-yet-flipped persona (plain `---` prose) or a garbled reply passes through unchanged; an
-  // empty/tool-only envelope yields null, so the never-go-silent fallbacks below take over.
-  const normalizedText = normalizeLlmText(res.text);
+  // The model now replies with a JSON bubble envelope; parseReply turns it back into the legacy
+  // `[[re:N]]…\n---\n…` wire format the rest of this function (and the send path) already speak, and
+  // surfaces the self-reported confidence_level. A not-yet-flipped persona (plain `---` prose) or a
+  // garbled reply passes through unchanged; an empty/tool-only envelope yields null text, so the
+  // never-go-silent fallbacks below take over.
+  const reply = parseReply(res.text);
+  const normalizedText = reply.legacyText;
   const textParts: string[] = normalizedText ? [normalizedText] : [];
   let reaction: Reaction | null = null;
   let effect: MessageEffect | null = null;
@@ -460,6 +462,9 @@ export async function processConvoResult(args: {
         imageUrls: imageUrls.length ? imageUrls : undefined,
         replyToMessageId: chatContext?.incomingMessageId,
         attempt,
+        // This turn's comprehension score rides the task (in-flight, never persisted) so the
+        // composer can caveat a look launched from a shaky read.
+        originConfidence: reply.confidenceLevel,
         createdAt: Date.now(),
       };
     } else if (call.name === 'request_gmail_access' && chatContext?.senderHandle) {
@@ -521,7 +526,9 @@ export async function processConvoResult(args: {
           // pushed-in DATA question must stay honest — this keeps the fidelity backstop ON for it.
           forceGrounding: true,
           metaPrompt: `The user asked: "${lastUser}". This needs their real data (their Gmail, property/public records, or their deals) — do NOT answer from general knowledge. Use the right tools and return only grounded facts; if you can't find it, say so.`,
-          replyToMessageId: chatContext?.incomingMessageId, attempt: 1, createdAt: Date.now(),
+          replyToMessageId: chatContext?.incomingMessageId, attempt: 1,
+          originConfidence: reply.confidenceLevel,
+          createdAt: Date.now(),
         };
         textParts.length = 0; // drop the un-delegated direct draft; the holding line below replaces it
         console.log('[convo] routing gate forced delegation for a grounded query');

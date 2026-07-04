@@ -16,7 +16,7 @@ import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
 import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
-import { normalizeLlmText } from '../../pipeline/bubbleJson.js';
+import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -152,7 +152,7 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
   const dynamic = [brief, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
   // JSON bubble contract last (recency, charter §11.3). A reach-out always says something, so never
   // an empty envelope here.
-  const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}]}\`. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something.`;
+  const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something. always include \`"confidence_level"\`: 0-100, how sure you are of what you're relaying (a verified result is high, a \`~\`/hedged one is mid); never put the number in a bubble's text.`;
   const system = loadContext('autonome');
 
   try {
@@ -163,7 +163,10 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
       messages: [...formatHistory(history), { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
       trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },
     });
-    return redactInternalTools(normalizeLlmText(res.text) || fallbackText(a, result));
+    // confidence_level is per-turn signal only — parsed off, never stored (it fluctuates too fast
+    // for any memory tier to stay truthful).
+    const reply = parseReply(res.text);
+    return redactInternalTools(reply.legacyText || fallbackText(a, result));
   } catch (err) {
     console.error('[autonome] voicing failed', err);
     // The data step (if any) already succeeded; don't lose the reach-out.

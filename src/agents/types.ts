@@ -26,6 +26,11 @@ export interface OpsTask {
   // agent answered a steering question. Drives the composer's two-strike miss behavior (first
   // miss = invisible re-aim; second miss = soft "couldn't find it" + an adjacent offer).
   attempt?: number;
+  // Convo's confidence_level (0–100) on the TURN that launched this task — how sure it was of what
+  // the user meant when it delegated. In-flight only, never persisted (the score fluctuates turn by
+  // turn, so no memory tier could hold it truthfully). The composer reads it to decide whether to
+  // weave a light "i read that as X — say the word if you meant another" caveat into the answer.
+  originConfidence?: number;
   // The exact holding line Convo just sent the agent ("pulling that up, one sec"). The composer
   // continues straight from it so the follow-up reads as one seamless thread, not a fresh reply.
   holdingText?: string;

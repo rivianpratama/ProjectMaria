@@ -10,7 +10,7 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
 import { redactInternalTools } from '../guardrails.js';
-import { normalizeLlmText } from '../../pipeline/bubbleJson.js';
+import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { buildUserContextBlock } from '../../memory/userContext.js';
 import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
@@ -132,7 +132,7 @@ export async function judgeEmail(
   // rides in one <prompt> block, with the JSON bubble contract as the recency anchor after it.
   const system = loadContext('judge');
   const dynamic = [buildBrief(email, timezone, opts.recentHistory), dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
-  const formatAnchor = `if the email is important, your surfacing text is ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}]}\`. each item is one text you send, in order; orient first, one sentence or one question each, never past 20 words, no markdown, no \`---\`. if it's not important, write no text at all — just the flag_email call.`;
+  const formatAnchor = `if the email is important, your surfacing text is ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. the entire text reply must be valid JSON, one object, nothing around it. each item is one text you send, in order; orient first, one sentence or one question each, never past 20 words, no markdown, no \`---\`. include \`"confidence_level"\`: 0-100, how sure you are of your read of the email (a clearly-stated deadline is high, an inferred one is lower); never put the number in a bubble's text. if it's not important, write no text at all — just the flag_email call.`;
 
   let res;
   try {
@@ -155,9 +155,11 @@ export async function judgeEmail(
 
   // Important: prefer the model's voiced text; fall back to a minimal honest surfacing so an
   // important email is never silently dropped just because the model forgot to write bubbles.
-  // normalizeLlmText turns the JSON bubble envelope into legacy `---` text (or passes plain prose
-  // through); null means no surfacing text, so we build the honest fallback.
-  const text = (normalizeLlmText(res.text) ?? '').trim();
+  // parseReply turns the JSON bubble envelope into legacy `---` text (or passes plain prose through)
+  // and surfaces the confidence in the email read; null text means no surfacing, so we build the
+  // honest fallback.
+  const reply = parseReply(res.text);
+  const text = (reply.legacyText ?? '').trim();
   const message = text
     ? redactInternalTools(text)
     : redactInternalTools(buildFallbackMessage(verdict));

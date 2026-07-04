@@ -21,6 +21,20 @@ export interface BubbleJson {
   re?: number;
 }
 
+/** The full parsed reply: bridged text plus the optional per-turn self-reported confidence.
+ *  `confidenceLevel` is the AICommenter `convinced_level` analog (0–100) — how confident the model
+ *  is in the facts/answer this turn. undefined when the model omitted it or it was out of range. */
+export interface ParsedReply {
+  legacyText: string | null;
+  confidenceLevel?: number;
+}
+
+/** Internal: a validated envelope — bubbles + optional confidence — before it's bridged to text. */
+interface Envelope {
+  bubbles: BubbleJson[];
+  confidenceLevel?: number;
+}
+
 // A reply over this many bubbles is a persona failure, not a real text — cap it so a runaway model
 // can't fan out hundreds of sends. Generous: no genuine reply (even a multi-part Judge surfacing)
 // approaches it, so hitting the cap is logged as a slip rather than silently swallowed.
@@ -71,6 +85,19 @@ function firstBracketIndex(s: string): number {
 function isBubblesObject(v: unknown): v is { bubbles: unknown[] } {
   return !!v && typeof v === 'object' && !Array.isArray(v)
     && Array.isArray((v as { bubbles?: unknown }).bubbles);
+}
+
+// Pull the envelope-level confidence (0–100) off a canonical object, or undefined. Tolerant of a
+// couple of key/format variants a model might emit; a numeric value is rounded and CLAMPED into
+// [0,100] (so "150" → 100, "-5" → 0), a non-numeric ("high") is dropped. Never fails the envelope —
+// the bubbles ship regardless, this is a side signal (charter §4.1 calibration).
+function extractConfidence(v: Record<string, unknown>): number | undefined {
+  const raw = v.confidence_level ?? v.confidenceLevel ?? v.confidence;
+  let n: number | undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw)) n = raw;
+  else if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) n = parseFloat(raw);
+  if (n == null) return undefined;
+  return Math.min(100, Math.max(0, Math.round(n)));
 }
 
 // Extract one bubble from a raw item — an object with a `text` field, or a bare string. Returns null
@@ -127,16 +154,22 @@ function collectBubbles(items: unknown[]): BubbleJson[] {
  * ("[1]" citations, "[done]", "[$1,800 - $2,000]" ranges, a legacy "[[re:N]]" tag) — all of which can
  * only ever produce a bare array, which is rejected here and falls through to raw passthrough.
  */
-function validateEnvelope(v: unknown, allowBareArray: boolean): BubbleJson[] | null {
-  if (isBubblesObject(v)) return collectBubbles(v.bubbles);
+function validateEnvelope(v: unknown, allowBareArray: boolean): Envelope | null {
+  if (isBubblesObject(v)) {
+    return { bubbles: collectBubbles(v.bubbles), confidenceLevel: extractConfidence(v as Record<string, unknown>) };
+  }
   if (Array.isArray(v) && v.length > 0 && v.every(isBubblesObject)) {
     const merged: unknown[] = [];
-    for (const o of v) merged.push(...(o as { bubbles: unknown[] }).bubbles);
-    return collectBubbles(merged);
+    let confidenceLevel: number | undefined;
+    for (const o of v) {
+      merged.push(...(o as { bubbles: unknown[] }).bubbles);
+      if (confidenceLevel == null) confidenceLevel = extractConfidence(o as Record<string, unknown>);
+    }
+    return { bubbles: collectBubbles(merged), confidenceLevel };
   }
   if (allowBareArray && Array.isArray(v)) {
     const out = collectBubbles(v);
-    return out.length ? out : null;   // a bare array that yields no bubble is not a meaningful envelope
+    return out.length ? { bubbles: out } : null;   // a bare array that yields no bubble is not a meaningful envelope
   }
   return null;
 }
@@ -149,9 +182,10 @@ function validateEnvelope(v: unknown, allowBareArray: boolean): BubbleJson[] | n
  *   2. extract the outermost {…}/[…] → JSON.parse   (prose-wrapped JSON)
  *   3. jsonrepair that candidate                     (trailing commas, single quotes, unquoted keys)
  *   4. jsonrepair the whole string                   (rescues a max_tokens-truncated envelope)
- * Returns `[]` for a valid empty envelope (tool-only turn); null when nothing validates.
+ * Returns the {bubbles, confidenceLevel?} envelope (bubbles may be `[]` for a tool-only turn), or
+ * null when nothing validates.
  */
-export function parseBubblesJson(raw: string | null | undefined): BubbleJson[] | null {
+function parseEnvelope(raw: string | null | undefined): Envelope | null {
   if (!raw || !raw.trim()) return null;
 
   const stripped = raw
@@ -209,6 +243,15 @@ export function parseBubblesJson(raw: string | null | undefined): BubbleJson[] |
 }
 
 /**
+ * Back-compatible bubbles-only parse: the {bubbles} of a valid envelope (possibly `[]` for a
+ * tool-only turn), or null when the reply isn't a JSON envelope. `parseReply` exposes the confidence.
+ */
+export function parseBubblesJson(raw: string | null | undefined): BubbleJson[] | null {
+  const e = parseEnvelope(raw);
+  return e ? e.bubbles : null;
+}
+
+/**
  * Render parsed bubbles into the legacy internal wire format the send path already consumes:
  * `[[re:2]]first\n---\nsecond`. Returns null for an empty list (a tool-only turn → the caller's
  * never-go-silent fallbacks take over). The `\n---\n` join and `[[re:N]]` prefix are exactly what
@@ -230,18 +273,28 @@ export function bubblesToLegacyText(bubbles: BubbleJson[]): string | null {
  *     garbled reply) → the raw text UNCHANGED, so the legacy splitter handles it and no turn is lost
  */
 export function normalizeLlmText(raw: string | null | undefined): string | null {
-  if (raw == null) return null;
-  const parsed = parseBubblesJson(raw);
-  // not JSON → legacy fallback: hand back real prose unchanged (raw flows to splitIntoBubbles), but
-  // collapse an empty/whitespace-only reply to null so the caller's never-go-silent fallback fires.
-  if (parsed == null) {
-    if (!raw.trim()) return null;
+  return parseReply(raw).legacyText;
+}
+
+/**
+ * The full parse every user-facing producer needs: bridged `legacyText` (for the send path) PLUS the
+ * self-reported `confidenceLevel` (0–100, for the calibration loop). Same format-agnostic fallback as
+ * normalizeLlmText:
+ *   - a JSON envelope → { legacyText: bridged `---` text (or null if empty/tool-only), confidenceLevel }
+ *   - non-envelope prose (not-yet-flipped persona or garble) → { legacyText: raw } (no confidence)
+ *   - empty/whitespace/null → { legacyText: null }
+ */
+export function parseReply(raw: string | null | undefined): ParsedReply {
+  if (raw == null) return { legacyText: null };
+  const env = parseEnvelope(raw);
+  if (env == null) {
+    if (!raw.trim()) return { legacyText: null };
     // Every user-facing persona is on the JSON envelope now, so a non-JSON reply reaching here is a
     // persona slip (not a routine legacy passthrough). Log it — the legacy splitter still ships the
     // reply, so nothing breaks, but this is the flip-week telemetry signal (charter §13). One line,
-    // never throws (mirrors the guardrail tripwire logs).
+    // never throws (mirrors the guardrail tripwire logs). No confidence is available from prose.
     console.warn('[bubbles] reply did not parse as a JSON envelope — using the legacy splitter');
-    return raw;
+    return { legacyText: raw };
   }
-  return bubblesToLegacyText(parsed);   // null when the envelope was empty (tool-only turn)
+  return { legacyText: bubblesToLegacyText(env.bubbles), confidenceLevel: env.confidenceLevel };
 }
