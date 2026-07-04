@@ -12,6 +12,8 @@ import { loadContext } from '../loadContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { voiceOutcome } from '../fallfirm/client.js';
+import { fallfirmFloor, type Outcome } from '../fallfirm/floor.js';
 import { buildUserContextBlock } from '../../memory/userContext.js';
 import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
 import { FLAG_EMAIL_TOOL } from './tools.js';
@@ -120,7 +122,7 @@ function buildBrief(email: DealEmail, timezone: string, recentHistory?: StoredMe
 export async function judgeEmail(
   email: DealEmail,
   handle: string,
-  opts: { userContextBlock?: string; timezone?: string; recentHistory?: StoredMessage[] } = {},
+  opts: { userContextBlock?: string; timezone?: string; recentHistory?: StoredMessage[]; chatId?: string } = {},
 ): Promise<JudgeOutcome> {
   // The caller (emailJudge) already loaded memory, so it passes the rendered user-context block
   // (who they are / how to address them + preferences) and the user's timezone — avoiding a
@@ -160,18 +162,25 @@ export async function judgeEmail(
   // honest fallback.
   const reply = parseReply(res.text);
   const text = (reply.legacyText ?? '').trim();
-  const message = text
-    ? redactInternalTools(text)
-    : redactInternalTools(buildFallbackMessage(verdict));
-  return { verdict, message };
-}
+  if (text) return { verdict, message: redactInternalTools(text) };
 
-function buildFallbackMessage(v: JudgeVerdict): string {
-  const head = v.suspectedFraud
-    ? 'heads up, something just came in that looks off'
-    : 'something just landed in your inbox worth a look';
-  const due = v.deadlineDate ? `\n---\n${v.deadlineLabel ? `${v.deadlineLabel}: ` : ''}due ${v.deadlineDate}` : '';
-  const fraud = v.suspectedFraud ? '\n---\nverify anything about money or wiring by phone first, just to be safe' : '';
-  const offer = v.suggestReminder ? '\n---\nwant me to remind you about it?' : '';
-  return `${head}\n---\n${v.summary}${due}${fraud}${offer}`;
+  // The model flagged it important but wrote no surfacing text. Hand the verdict facts to Fallfirm to
+  // voice in Maria's tone (floor underneath); an important email is never silently dropped. The email
+  // FACTS (summary/deadline/fraud) ride in the outcome so they survive into the voiced surfacing.
+  const factBits = [
+    verdict.deadlineDate ? `${verdict.deadlineLabel ? `${verdict.deadlineLabel}: ` : ''}due ${verdict.deadlineDate}` : '',
+    verdict.suspectedFraud ? 'this looks like a possible scam — they should verify anything about money or wiring by phone first' : '',
+  ].filter(Boolean).join('; ');
+  const outcome: Outcome = {
+    kind: 'confirmed',
+    summary: `an important email just landed in their inbox worth flagging: ${verdict.summary}`,
+    facts: factBits || undefined,
+    nextStep: verdict.suggestReminder ? 'mention you can have a reminder set on it' : undefined,
+  };
+  // voiceOutcome needs a chatId (for the voice-continuity window); standalone/test callers omit it, so
+  // fall straight to the floor there.
+  const message = opts.chatId
+    ? await voiceOutcome(outcome, opts.chatId, handle)
+    : redactInternalTools(fallfirmFloor(outcome));
+  return { verdict, message };
 }

@@ -159,7 +159,7 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       continue;
     }
 
-    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz, recentHistory });
+    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz, recentHistory, chatId: targetChat });
     if (!verdict.important || !message) {
       // Nothing to deliver — safe to mark done so we don't re-judge it.
       seen.add(email.id);

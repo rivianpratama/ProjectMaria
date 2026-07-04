@@ -3,6 +3,7 @@ import { addMessage, getConversation } from '../../state/conversation.js';
 import * as convo from '../convo/client.js';
 import * as convomm from '../convomm/client.js';
 import { emptyExtras } from '../convo/shared.js';
+import { voiceOutcome } from '../fallfirm/client.js';
 import type { ChatContext, ChatResponse } from '../convo/shared.js';
 import {
   MEDIA_RECALL_TTL_MS, DEICTIC_RECALL_MS, mightReferencePriorMedia, rememberMedia, recallMedia, needsMediaReanalysis,
@@ -63,8 +64,9 @@ export async function chat(
             // a fresh send. `at` is NOT refreshed — the recall window runs from the original send.
             return convomm.chat(chatId, userMessage, recalled.media, chatContext, { ageMs });
           }
-          // Referenced, but older than the recall window — be honest instead of guessing at it.
-          const apology = 'sorry, i cant pull that one back up anymore\n---\nmind sending it again?';
+          // Referenced, but older than the recall window — Fallfirm voices the honest miss (floor
+          // underneath), instead of guessing at the attachment or shipping dev copy.
+          const apology = await voiceOutcome({ kind: 'failed', summary: "the attachment they're pointing back to is older than you can pull up again", nextStep: 'ask them to send it again' }, chatId, handle);
           await addMessage(chatId, 'user', userMessage, handle);
           await addMessage(chatId, 'assistant', apology.split(/(?:---|[\r\n]+)/).map(s => s.trim()).filter(Boolean).join(' '));
           return { text: apology, ...emptyExtras() };

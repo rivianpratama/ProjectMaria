@@ -17,6 +17,8 @@ import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
+import { holdingFloor, STILL_ON_IT, GMAIL_CONNECT_PROMPT } from '../fallfirm/floor.js';
 import type { LlmResult, LlmMessage } from '../../llm/types.js';
 import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
 
@@ -71,26 +73,11 @@ export function emptyExtras() {
   };
 }
 
-// True last-resort fallback — fires only if the model delegated without writing any text.
-// The model is expected to generate its own contextual holding text every time (per Context.md).
-// This is a safety net, not a menu.
 // Mirror of dossier's recent-research TTL: if Convo answered a data question from a still-fresh
 // cached result, the routing gate must NOT re-force a delegation for it.
 const ROUTING_RECENT_TTL_MS = 45 * 60 * 1000;
-
-function holdingTextFor(kind: TaskKind): string {
-  const fallback: Partial<Record<TaskKind, string>> = {
-    dealmachine: 'checking property records, one sec',
-    contract_intel: 'finding that contract, one sec',
-    pipeline_view: 'pulling your pipeline, one sec',
-    party_map: "checking who's on the deal, one sec",
-    contact_enrich: 'looking that up, one sec',
-    email_draft: 'drafting that now',
-    client_history: 'pulling their history, one sec',
-    vision_escalation: 'taking a closer look at that photo',
-  };
-  return fallback[kind] ?? 'on it, give me a sec';
-}
+// The delegation holding line moved to fallfirm/floor.ts (holdingFloor): it must be INSTANT — it
+// precedes a background Ops run — so it stays a centralized instant floor, never a Fallfirm call.
 
 // Default timezone for scheduling until per-agent tz is stored (mirrors the runner).
 const DEFAULT_TZ = 'America/Chicago';
@@ -105,9 +92,9 @@ function formatWhen(iso: string, tz: string): string {
   }
 }
 
-// Persist an automation the agent asked for. Returns a `confirmation` (used as a
-// fallback only if the model wrote no text of its own) or an `error` note to append.
-type ScheduleResult = { confirmation?: string; error?: string };
+// Persist an automation the agent asked for. Returns an OUTCOME (voiced by Fallfirm downstream):
+// a `confirmation` (used only as a fallback if the model wrote no text of its own) or an `error`.
+type ScheduleResult = { confirmation?: Outcome; error?: Outcome };
 
 async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<ScheduleResult> {
   const instruction = String(input.instruction ?? '').trim();
@@ -116,24 +103,24 @@ async function handleScheduleAutomation(input: Record<string, unknown>, handle: 
   const title = input.title ? String(input.title) : null;
   const needsOps = input.needs_ops === true;
   const opsKind = input.ops_kind ? String(input.ops_kind) : null;
-  const snag = "ran into a snag setting that reminder\n---\nmind trying again?";
+  const snag: Outcome = { kind: 'failed', summary: 'saving that reminder hit a snag', nextStep: 'ask them to try again' };
   try {
     let created;
-    let confirmation: string;
+    let confirmation: Outcome;
     if (input.schedule_kind === 'cron') {
       const cron = String(input.cron ?? '');
       if (!cron || !isValidCron(cron, timezone)) {
-        return { error: "hmm, couldn't lock in that repeat schedule\n---\nmind telling me the timing again?" };
+        return { error: { kind: 'failed', summary: "that repeat schedule didn't parse", nextStep: 'ask them for the timing again' } };
       }
       created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'cron', cron, timezone, needsOps, opsKind, respectQuietHours: false, dedupeKey: deriveDedupeKey('convo', instruction, cron) });
-      confirmation = "all set 👍\n---\ni'll keep reminding you on that schedule";
+      confirmation = { kind: 'confirmed', summary: 'a recurring reminder is now set — it repeats on their schedule' };
     } else {
       const ts = Date.parse(String(input.fire_at ?? ''));
-      if (Number.isNaN(ts)) return { error: "i didn't catch when you want that\n---\nwhat time should i remind you?" };
-      if (ts <= Date.now()) return { error: "that time's already passed\n---\nwant me to set it for later instead?" };
+      if (Number.isNaN(ts)) return { error: { kind: 'failed', summary: "couldn't tell when they want the reminder", nextStep: 'ask what time to remind them' } };
+      if (ts <= Date.now()) return { error: { kind: 'failed', summary: 'the time they gave has already passed', nextStep: 'mention you can set it for a later time instead' } };
       const fireAtIso = new Date(ts).toISOString();
       created = await createAutomation({ agentHandle: handle, chatId, source: 'convo', title, instruction, scheduleKind: 'once', nextRunAt: fireAtIso, timezone, needsOps, opsKind, respectQuietHours: false, dedupeKey: deriveDedupeKey('convo', instruction, fireAtIso) });
-      confirmation = `all set 👍\n---\ni'll remind you ${formatWhen(fireAtIso, timezone).toLowerCase()}`;
+      confirmation = { kind: 'confirmed', summary: 'a one-time reminder is set', facts: formatWhen(fireAtIso, timezone).toLowerCase() };
     }
     // null = the write failed (e.g. Supabase error); surface that, don't falsely confirm.
     return created ? { confirmation } : { error: snag };
@@ -143,36 +130,38 @@ async function handleScheduleAutomation(input: Record<string, unknown>, handle: 
   }
 }
 
-// Render the agent's active automations as --- bubbles (data Convo can't author itself).
-async function renderAutomationsList(handle: string): Promise<string> {
+// The agent's active automations, as an outcome Fallfirm voices (the list content is DATA it can't
+// author itself, so it's carried in `facts` for exact relay).
+async function renderAutomationsList(handle: string): Promise<Outcome> {
   const items = await listAutomations(handle);
-  if (!items.length) return "you don't have any reminders set up right now";
-  return items.slice(0, 10).map((a, i) => {
+  if (!items.length) return { kind: 'nothing_found', summary: 'they have no reminders set up right now' };
+  const list = items.slice(0, 10).map((a, i) => {
     const label = a.title || a.instruction.slice(0, 60);
     const when = a.scheduleKind === 'cron' ? `repeats (${a.cron})` : `on ${formatWhen(a.nextRunAt, a.timezone)}`;
     return `${i + 1}. ${label} — ${when}`;
-  }).join('\n---\n');
+  }).join('\n');
+  return { kind: 'confirmed', summary: 'these are their current reminders', facts: list };
 }
 
-// Cancel by fuzzy match on title/instruction. Returns null on a clean cancel
-// (Convo's confirmation stands) or a note to append when 0 / many / failed.
-async function handleCancelAutomation(match: string, handle: string): Promise<string | null> {
+// Cancel by fuzzy match on title/instruction. Returns null on a clean cancel (Convo's own
+// confirmation stands) or an OUTCOME to voice when 0 / many / failed.
+async function handleCancelAutomation(match: string, handle: string): Promise<Outcome | null> {
   const m = match.trim().toLowerCase();
   const items = await listAutomations(handle);
-  if (!items.length) return "you don't have any reminders set up to cancel";
+  if (!items.length) return { kind: 'nothing_found', summary: 'they have no reminders set up to cancel' };
   const matches = m
     ? items.filter(a => (a.title || '').toLowerCase().includes(m) || a.instruction.toLowerCase().includes(m))
     : items;
-  if (matches.length === 0) return "couldn't find a reminder matching that\n---\nwant me to list what you've got?";
-  if (matches.length > 1) return "you've got a few that match\n---\nwant me to list them so you can pick?";
+  if (matches.length === 0) return { kind: 'nothing_found', summary: "couldn't find a reminder matching that", nextStep: 'mention you can list what they have' };
+  if (matches.length > 1) return { kind: 'failed', summary: 'several of their reminders match that', nextStep: 'mention you can list them so they can pick' };
   const ok = await cancelAutomation(matches[0].id, handle);
-  return ok ? null : "hmm, couldn't cancel that one, try again?";
+  return ok ? null : { kind: 'failed', summary: 'canceling that reminder hit a snag', nextStep: 'ask them to try again' };
 }
 
-// Save/change/remove a free-form user preference ("directive"). Returns null on a clean
-// success (Convo's own confirmation stands) or a short note to append when it can't be done.
+// Save/change/remove a free-form user preference ("directive"). Returns null on a clean success
+// (Convo's own confirmation stands) or an OUTCOME to voice when it can't be done.
 // Validation is the write-time guard from the charter's data-vs-instructions boundary.
-async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<string | null> {
+async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<Outcome | null> {
   const op = String(input.op ?? '').toLowerCase();
   const text = String(input.text ?? '').trim();
   const match = String(input.match ?? '').trim().toLowerCase();
@@ -180,27 +169,27 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
   if (op === 'add') {
     if (!text) return null;
     const v = await validateDirective(text);
-    if (!v.ok) return `i can't make that one a preference, it ${v.reason}\n---\nbut i can tweak how i talk or what i flag, just say the word`;
+    if (!v.ok) return { kind: 'failed', summary: `that can't be saved as a preference because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
     await addDirective(handle, text); // dedupes a restated pref silently; Convo's own confirmation stands
     return null;
   }
 
   const directives = await listDirectives(handle);
-  if (!directives.length) return "you haven't set any preferences with me yet";
+  if (!directives.length) return { kind: 'nothing_found', summary: "they haven't set any preferences with you yet" };
   const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
-  if (hits.length === 0) return "couldn't find a preference matching that\n---\nwant me to list what you've told me?";
-  if (hits.length > 1) return "a few of your preferences match that\n---\nwhich one did you mean?";
+  if (hits.length === 0) return { kind: 'nothing_found', summary: "couldn't find a preference matching that", nextStep: 'mention you can list what they told you' };
+  if (hits.length > 1) return { kind: 'failed', summary: 'several of their preferences match that', nextStep: 'ask which one they mean' };
 
   if (op === 'remove') {
     const ok = await removeDirective(handle, hits[0].id);
-    return ok ? null : "hmm, couldn't drop that one, try again?";
+    return ok ? null : { kind: 'failed', summary: 'dropping that preference hit a snag', nextStep: 'ask them to try again' };
   }
   if (op === 'update') {
     if (!text) return null;
     const v = await validateDirective(text);
-    if (!v.ok) return `i can't change it to that, it ${v.reason}`;
+    if (!v.ok) return { kind: 'failed', summary: `that change can't be made because it ${v.reason}` };
     const ok = await updateDirective(handle, hits[0].id, text);
-    return ok ? null : "hmm, couldn't update that one, try again?";
+    return ok ? null : { kind: 'failed', summary: 'updating that preference hit a snag', nextStep: 'ask them to try again' };
   }
   return null;
 }
@@ -355,17 +344,18 @@ export async function processConvoResult(args: {
   // already running / just answered, so we skipped building the task. Used as a last-resort
   // fallback so the turn is never silent if the model also wrote no text.
   let suppressedDuplicate = false;
-  // Extra bubbles appended after the model's text: an automations list, or a
-  // correction note when a schedule/cancel couldn't be carried out.
-  const appendParts: string[] = [];
-  // A guaranteed confirmation for a successful schedule, used ONLY as a fallback
-  // when the model called schedule_automation but wrote no text of its own.
-  let scheduleConfirmation: string | null = null;
-  // Same idea for disconnect: a guaranteed line so the turn is never silent if the model
-  // called disconnect_gmail (or asked to confirm) but wrote no text of its own.
-  let disconnectConfirmation: string | null = null;
+  // Tool OUTCOMES appended after the model's text (an automations list, or a correction note when a
+  // schedule/cancel/directive couldn't be carried out) — the model couldn't foresee these (it's
+  // single-shot), so Fallfirm voices each in Maria's tone at assembly time.
+  const outcomeParts: Outcome[] = [];
+  // A guaranteed confirmation for a successful schedule, voiced by Fallfirm ONLY as a fallback when
+  // the model called schedule_automation but wrote no text of its own.
+  let scheduleConfirmation: Outcome | null = null;
+  // Same idea for disconnect: a guaranteed outcome so the turn is never silent if the model called
+  // disconnect_gmail (or asked to confirm) but wrote no text of its own.
+  let disconnectConfirmation: Outcome | null = null;
   // And for "remember this": a saved important note must never be met with silence.
-  let noteConfirmation: string | null = null;
+  let noteConfirmation: Outcome | null = null;
 
   for (const call of res.toolCalls) {
     const input = call.input;
@@ -397,7 +387,7 @@ export async function processConvoResult(args: {
       // user-facing prompt by userContext.ts); every other key is a plain overwrite.
       if (String(input.key) === 'important_note' && input.value != null) {
         const saved = await addImportantNote(handle, String(input.value));
-        if (saved) noteConfirmation = 'got it, locked in 👍';
+        if (saved) noteConfirmation = { kind: 'confirmed', summary: "their note is saved — you'll keep it in mind" };
       } else if (input.key) await setPreference(handle, String(input.key), input.value);
     } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
       // If a recent look came up thin and Maria asked a steering question, this delegation is
@@ -478,24 +468,24 @@ export async function processConvoResult(args: {
       if (input.confirmed === true) {
         const { wasConnected } = await disconnectGmail(handle);
         disconnectConfirmation = wasConnected
-          ? "all set, your gmail's unlinked — reconnect whenever you want"
-          : "looks like your gmail isn't connected right now";
+          ? { kind: 'confirmed', summary: 'their gmail is now unlinked', nextStep: 'reassure them they can reconnect anytime' }
+          : { kind: 'nothing_found', summary: "their gmail isn't connected right now" };
       } else {
         // First ask: confirm before disconnecting (the model is told to ask, not act, here).
-        disconnectConfirmation = "you sure you want me to disconnect your gmail?";
+        disconnectConfirmation = { kind: 'confirmed', summary: 'you need them to confirm before you disconnect their gmail — ask if they’re sure, noting they’ll lose inbox flagging' };
       }
     } else if (call.name === 'schedule_automation' && handle) {
       const r = await handleScheduleAutomation(input, handle, chatId);
-      if (r.error) appendParts.push(r.error);
+      if (r.error) outcomeParts.push(r.error);
       else if (r.confirmation) scheduleConfirmation = r.confirmation;
     } else if (call.name === 'list_automations' && handle) {
-      appendParts.push(await renderAutomationsList(handle));
+      outcomeParts.push(await renderAutomationsList(handle));
     } else if (call.name === 'cancel_automation' && handle) {
       const note = await handleCancelAutomation(String(input.match ?? ''), handle);
-      if (note) appendParts.push(note);
+      if (note) outcomeParts.push(note);
     } else if (call.name === 'update_directives' && handle) {
       const note = await handleUpdateDirectives(input, handle);
-      if (note) appendParts.push(note);
+      if (note) outcomeParts.push(note);
     }
   }
 
@@ -508,7 +498,7 @@ export async function processConvoResult(args: {
   // Skips: any turn that already did real work — delegated, consent link, schedule/note/disconnect
   // action — must not be clobbered with a forced delegation + holding line.
   if (process.env.ROUTING_GATE !== 'off' && !delegatedTask && !suppressedDuplicate && !gmailConsentUrl
-      && !scheduleConfirmation && !disconnectConfirmation && !noteConfirmation && appendParts.length === 0
+      && !scheduleConfirmation && !disconnectConfirmation && !noteConfirmation && outcomeParts.length === 0
       && handle && chatContext?.senderHandle) {
     const lastUser = textToSend ?? '';
     // In-flight dedup must be KIND-AGNOSTIC: the running task may have been delegated under any
@@ -538,17 +528,20 @@ export async function processConvoResult(args: {
 
   // Never leave the user hanging when we delegated, scheduled, or generated a consent link.
   let textResponse = textParts.length ? textParts.join('\n') : null;
-  if (!textResponse && delegatedTask) textResponse = holdingTextFor(delegatedTask.kind);
-  // We suppressed a duplicate delegation; if the model wrote nothing else, reassure rather than
-  // go silent (and never emit a fresh holding line — nothing new is actually being pulled).
-  if (!textResponse && suppressedDuplicate) textResponse = "still on that, hang tight";
-  if (!textResponse && gmailConsentUrl) textResponse = 'tap the link to connect your gmail (read-only) and i can dig in';
-  if (!textResponse && scheduleConfirmation) textResponse = scheduleConfirmation;
-  if (!textResponse && disconnectConfirmation) textResponse = disconnectConfirmation;
-  if (!textResponse && noteConfirmation) textResponse = noteConfirmation;
-  // Fold in any automations list / schedule-cancel notes as extra bubbles.
-  if (appendParts.length) {
-    const block = appendParts.join('\n---\n');
+  // Instant reassurances (a delegation/dup holding line, the consent prompt) precede a background run
+  // and must go out immediately — they stay the centralized instant floor, never a Fallfirm call.
+  if (!textResponse && delegatedTask) textResponse = holdingFloor(delegatedTask.kind);
+  if (!textResponse && suppressedDuplicate) textResponse = STILL_ON_IT;
+  if (!textResponse && gmailConsentUrl) textResponse = GMAIL_CONNECT_PROMPT;
+  // Tool-outcome confirmations the model didn't voice itself: Fallfirm voices them in Maria's tone.
+  if (!textResponse && scheduleConfirmation) textResponse = await voiceOutcome(scheduleConfirmation, chatId, handle);
+  if (!textResponse && disconnectConfirmation) textResponse = await voiceOutcome(disconnectConfirmation, chatId, handle);
+  if (!textResponse && noteConfirmation) textResponse = await voiceOutcome(noteConfirmation, chatId, handle);
+  // Fold in any tool-outcome notes (list / schedule-cancel / directive), each voiced by Fallfirm.
+  if (outcomeParts.length) {
+    const voiced: string[] = [];
+    for (const o of outcomeParts) voiced.push(await voiceOutcome(o, chatId, handle));
+    const block = voiced.join('\n---\n');
     textResponse = textResponse ? `${textResponse}\n---\n${block}` : block;
   }
   // Guardrail: scrub internal tool names (e.g. DealMachine) before this text is recorded to

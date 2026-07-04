@@ -1,6 +1,6 @@
 // Provider-neutral LLM shapes so agents never import SDK types directly.
 
-export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge' | 'convo_mm' | 'reanalyze';
+export type LlmRole = 'convo' | 'ops' | 'classify' | 'autonome' | 'judge' | 'convo_mm' | 'reanalyze' | 'fallfirm';
 export type LlmProvider = 'anthropic' | 'openrouter';
 
 export interface LlmTextBlock { type: 'text'; text: string }

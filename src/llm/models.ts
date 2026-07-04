@@ -47,6 +47,15 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.REANALYZE_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.REANALYZE_MODEL_OPENROUTER || 'deepseek/deepseek-v4-flash',
   },
+  // Fallfirm: the fallback+confirm voicer. When a primary agent couldn't voice a failure or a
+  // confirmation itself (Convo is single-shot and never sees a tool result; or the composer/autonome/
+  // judge model call failed), Fallfirm re-voices the outcome in Maria's tone, seamlessly continuing
+  // the thread — so the user never sees hardcoded dev copy. Haiku-tier like Convo/Composer: it only
+  // transforms a known outcome into voice, no reasoning.
+  fallfirm: {
+    anthropic: process.env.FALLFIRM_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.FALLFIRM_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
@@ -60,6 +69,7 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
   convo_mm: 1280, // same tier as convo — short chat replies
   reanalyze: 8, // one word: YES / NO
+  fallfirm: 512, // a short voiced failure/confirmation envelope — a handful of bubbles at most
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
@@ -91,6 +101,8 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   convo_mm: parseProvider('CONVO_MM_PROVIDER', 'openrouter'),
   // Reanalyze runs on DeepSeek (OpenRouter) — default to openrouter even if the env line is missing.
   reanalyze: parseProvider('REANALYZE_PROVIDER', 'openrouter'),
+  // Fallfirm: Anthropic primary like the other Haiku voicers, OpenRouter as transient fallback.
+  fallfirm: parseProvider('FALLFIRM_PROVIDER'),
 };
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to

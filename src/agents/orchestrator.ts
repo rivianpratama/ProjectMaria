@@ -12,6 +12,8 @@ import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
 import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
+import { voiceOutcome } from './fallfirm/client.js';
+import { LONG_WAIT_HEARTBEAT, type Outcome } from './fallfirm/floor.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
@@ -161,7 +163,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // Selection framing, not inventory framing: the composer gets THE QUESTION next to the result,
     // answers that, and holds the rest as one offer. "exactly as written" scopes fidelity to the
     // facts it relays — without the question here, a rich Ops pull reads as "relay all of this".
-    instruction = `here's what you came back with. what they asked: "${task.request}". answer THAT and lead with it — a couple of bubbles, not a report. anything in here that's true but beside their question, hold it and close with one short offer instead (like "want the full picture?"). whatever you do relay — every number, date, name, ~ and maybe — stays exactly as written:\n\n${result.summary}`;
+    instruction = `here's what you came back with. what they asked: "${task.request}". answer THAT and lead with it — a couple of bubbles, not a report. anything in here that's true but beside their question, hold it and close with one short passing mention instead (like "got the full picture here too" — a statement of what's in reach, never a "want me to?" question). whatever you do relay — every number, date, name, ~ and maybe — stays exactly as written:\n\n${result.summary}`;
 
     // The read behind this look was shaky: Convo scored its comprehension of the ask below the
     // clean-delegation band when it launched. The answer is still real — but it answers Convo's
@@ -205,7 +207,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so the
     // message ends on the JSON bubble contract — AFTER the <prompt> block — not on the facts/holding
     // line inside it. This is what holds the split rule when a long Ops summary sits far back.
-    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one offer for the rest, stop. always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
+    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one passing mention of the rest (a statement of what's in reach, never a "want me to?" question), stop. always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
 
     const messages: LlmMessage[] = [
       ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
@@ -249,27 +251,25 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     // Both attempts came back empty / threw: hand off to the degraded path below.
     throw lastErr;
   } catch (err) {
-    console.error('[orchestrator] composeFollowUp failed', err);
-    // Degraded path (no model in the loop): still reach the user, leak nothing, invent nothing
-    // (charter §9.5). For a miss we send a safe in-character line, NOT the raw summary.
-    if (moment === 'auth' && result.authUrl) {
-      return `that one lives in your gmail\n---\ntap to connect, read-only:\n${result.authUrl}`;
+    console.error('[orchestrator] composeFollowUp failed — handing to Fallfirm', err);
+    // The composer's own attempts failed. Fallfirm is the second-chance voicer: it re-voices the
+    // outcome in Maria's tone (a fresh, simpler call often succeeds where the composer's did not),
+    // and if IT fails too, voiceOutcome drops to the hardcoded floor. We never relay result.summary
+    // here (raw ANSWER/SOURCE/FLAGS); Fallfirm gets a description of the SITUATION, not the facts —
+    // for 'answer' the real facts are already stashed in recent_research and answered on the re-ask.
+    let outcome: Outcome;
+    if (moment === 'auth') {
+      outcome = { kind: 'needs_auth', summary: 'this one lives in their own gmail, which isn’t hooked up yet', consentUrl: result.authUrl, originalRequest: task.request };
+    } else if (moment === 'miss') {
+      outcome = attempt >= 2
+        ? { kind: 'nothing_found', summary: "couldn't track that one down after a couple looks", nextStep: 'mention you can come at it another way', originalRequest: task.request }
+        : { kind: 'nothing_found', summary: 'you need them to narrow down which one they mean', nextStep: 'ask a short steering question (which deal/property)', originalRequest: task.request };
+    } else if (moment === 'transient') {
+      outcome = { kind: 'failed', summary: 'you hit a snag pulling this up on your end (not their fault)', nextStep: "tell them to nudge you in a bit and you'll grab it" };
+    } else {
+      outcome = { kind: 'failed', summary: 'you have their answer but sending it glitched on your end', nextStep: "tell them to ping again and you'll fire it right over" };
     }
-    if (moment === 'miss') {
-      return attempt >= 2
-        ? "couldn't track that one down\n---\nwant me to try it another way?"
-        : "which one did you want me to look at?";
-    }
-    if (moment === 'transient') {
-      return "hit a snag pulling that up just now\n---\ngive me a nudge in a bit and i'll grab it";
-    }
-    // 'answer' with no model left in the loop. We must NOT relay result.summary: it's the raw Ops
-    // block (ANSWER:/SOURCE:/FLAGS: labels, machine-shaped prose) and re-voicing it is the ONE thing
-    // the composer exists to do (charter §9.5: reach the user, invent nothing, leak nothing). The
-    // real answer is already stashed in recent_research above, so a re-ask is answered from cache in
-    // Maria's own voice — this line just keeps the seam intact until then. (sendBubbles' stripOps-
-    // Scaffolding tripwire is the final backstop if any raw text ever reaches the pipe anyway.)
-    return "i've got that for you\n---\nmy end glitched sending it though\n---\nping me again and i'll fire it right over";
+    return voiceOutcome(outcome, chatId, handle);
   }
 }
 
@@ -307,7 +307,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   };
   // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
   // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate above.
-  const heartbeat = setTimeout(() => ping("still on it — this one's a bigger pull"), PROGRESS_QUIET_MS);
+  const heartbeat = setTimeout(() => ping(LONG_WAIT_HEARTBEAT), PROGRESS_QUIET_MS);
   (heartbeat as { unref?: () => void }).unref?.();
   const stopPings = () => { settled = true; clearTimeout(heartbeat); };
 
@@ -367,11 +367,15 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {
-    // Includes the timeout from withDeadline: the ASK was fine, the run didn't finish. Honest snag
-    // line (never asks them to rephrase), matching the 'transient' compose beat.
+    // Includes the timeout from withDeadline: the ASK was fine, the run didn't finish. Fallfirm voices
+    // the transient snag in-character (never asks them to rephrase); floor underneath if it fails too.
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
-      await sendFollowUp(task.chatId, "hit a snag pulling that up just now\n---\ngive me a nudge in a bit and i'll grab it");
+      const text = await voiceOutcome(
+        { kind: 'failed', summary: 'you hit a snag pulling this up on your end (not their fault)', nextStep: "tell them to nudge you in a bit and you'll grab it", originalRequest: task.request },
+        task.chatId, task.agentHandle,
+      );
+      await sendFollowUp(task.chatId, text);
     } catch { /* give up silently */ }
   } finally {
     stopPings(); // safety: kill the heartbeat on every exit path (error/timeout included)

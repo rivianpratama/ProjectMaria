@@ -20,7 +20,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 interface Cached { body: string; mtimeMs: number }
 const cache = new Map<string, Cached>();
 
-export function loadContext(agent: 'convo' | 'ops' | 'composer' | 'autonome' | 'judge' | 'convomm'): string {
+export function loadContext(agent: 'convo' | 'ops' | 'composer' | 'autonome' | 'judge' | 'convomm' | 'fallfirm'): string {
   const path = join(__dirname, agent, 'Context.md');
   const cached = cache.get(agent);
 

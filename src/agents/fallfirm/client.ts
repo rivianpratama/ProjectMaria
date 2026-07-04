@@ -1,0 +1,78 @@
+// Fallfirm — the fallback+confirm voicer. When a primary agent couldn't voice a FAILURE or a
+// CONFIRMATION itself — Convo is single-shot and never sees a tool result (a scheduled time, an
+// invalid cron, a no-match cancel), or the composer/autonome/judge model call failed — the code used
+// to ship a hardcoded string. Instead it now hands the OUTCOME to Fallfirm, which re-voices it in
+// Maria's tone, reading the recent thread so it lands as the next natural text. Same shape as the
+// Composer relay (static persona + <prompt> dynamic block + JSON anchor + a short voice-only history
+// window), and the SAME never-go-silent floor sits under it: if Fallfirm's own call fails, we drop to
+// fallfirmFloor() — the only hardcoded user-facing copy left.
+import { callLLM } from '../../llm/callLLM.js';
+import { loadContext } from '../loadContext.js';
+import { getConversation, StoredMessage } from '../../state/conversation.js';
+import { buildUserContextBlock } from '../../memory/userContext.js';
+import { redactInternalTools } from '../guardrails.js';
+import { parseReply } from '../../pipeline/bubbleJson.js';
+import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import type { LlmMessage } from '../../llm/types.js';
+import { fallfirmFloor, type Outcome } from './floor.js';
+
+export type { Outcome, OutcomeKind } from './floor.js';
+
+// Recent turns prepended for voice/continuity ONLY — never a fact source (facts come from the
+// outcome). Mirrors the composer/autonome window.
+const HISTORY_WINDOW = 8;
+
+function formatHistory(messages: StoredMessage[]): LlmMessage[] {
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+}
+
+// The dynamic block: who they are, the recent ask for continuity, and the outcome to voice. Hard
+// facts (a time, the consent URL) are labeled "relay exactly" — fidelity, same as the Composer.
+function buildOutcomeBrief(o: Outcome, userCtx: string): string {
+  const lines: string[] = [
+    `## What just happened — voice THIS as the next text in the thread (kind: ${o.kind})`,
+    o.summary,
+  ];
+  if (o.facts) lines.push(`Exact details to relay word-for-word (never round or reword these): ${o.facts}`);
+  if (o.consentUrl) lines.push(`Read-only consent link — put it on its OWN line, exactly as-is: ${o.consentUrl}`);
+  if (o.nextStep) lines.push(`A next move to leave in their hands — say it as something you can do or that's within reach, never as a "want me to?" question: ${o.nextStep}`);
+  if (o.originalRequest) lines.push(`What they asked, for continuity: "${o.originalRequest}"`);
+
+  const block = [
+    dataTag('user_context', userCtx),
+    dataTag('outcome', lines.join('\n')),
+  ].filter(Boolean).join('\n\n');
+
+  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"bubbles":[{"text":"..."}]}\`. Each item is one short text you send, in order — one sentence or question each, 5-12 words, hard ceiling 20, no markdown, nothing outside the JSON. Voice the outcome above as the next natural text in the thread: a confirmation lands light and done; a failure stays honest and hands them the next step. Never name a tool, a system, or an error code; never say you were unsure or that their ask was unclear; relay any exact detail above word-for-word.`;
+
+  return `${wrapPrompt(block)}\n\n${anchor}`;
+}
+
+/**
+ * Re-voice a failure/confirmation in Maria's tone, or fall to the hardcoded floor if the model call
+ * itself fails. Returns legacy bubble text (`\n---\n`) ready for the unchanged send path. Never throws,
+ * never delegates, never calls another agent (it IS the backstop — no recursion).
+ */
+export async function voiceOutcome(o: Outcome, chatId: string, handle?: string): Promise<string> {
+  try {
+    const [history, userCtx] = await Promise.all([
+      getConversation(chatId),
+      buildUserContextBlock(handle),
+    ]);
+    const res = await callLLM({
+      role: 'fallfirm',
+      system: loadContext('fallfirm'),
+      messages: [
+        ...formatHistory(history),
+        { role: 'user', content: buildOutcomeBrief(o, userCtx) },
+      ],
+      trace: { chatId, handle, label: `fallfirm:${o.kind}` },
+    });
+    const reply = parseReply(res.text);
+    if (reply.legacyText) return redactInternalTools(reply.legacyText);
+    console.warn('[fallfirm] empty reply — using the floor');
+  } catch (err) {
+    console.error('[fallfirm] voicing failed — using the floor', err);
+  }
+  return fallfirmFloor(o);
+}

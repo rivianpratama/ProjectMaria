@@ -16,6 +16,7 @@ import { getConversation, addMessage } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { IncomingMedia } from '../../webhook/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras } from '../convo/shared.js';
+import { voiceOutcome } from '../fallfirm/client.js';
 import type { ChatContext, ChatResponse } from '../convo/shared.js';
 
 // Convo-MM: the multimodal chat surface. Same persona, tools, and tool-result handling as Convo
@@ -140,7 +141,8 @@ export async function chat(
       }
     }
 
-    // Nothing worked — don't go silent, ask them to resend as text.
-    return { text: "cant open that one right now\n---\nmind resending it or describing it in a text?", ...emptyExtras() };
+    // Nothing worked — Fallfirm voices the miss in-character (floor underneath), never silent.
+    const text = await voiceOutcome({ kind: 'failed', summary: "you can't open that attachment right now", nextStep: 'ask them to resend it or describe it in a text' }, chatId, handle);
+    return { text, ...emptyExtras() };
   }
 }

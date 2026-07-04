@@ -7,6 +7,7 @@ import * as routerClient from './agents/router/client.js';
 import * as deepseekClient from './deepseek/client.js';
 import { getUserProfile, addMessage } from './state/conversation.js';
 import { runOpsAndFollowUp } from './agents/orchestrator.js';
+import { voiceOutcome } from './agents/fallfirm/client.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
 import { startAutonome } from './pipeline/automations.js';
@@ -510,10 +511,10 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[timing] effect text followup: ${Date.now() - start}ms`);
   }
 
-  // If agent renamed chat but didn't send text, add a simple acknowledgment (group chats only)
+  // If agent renamed chat but didn't send text, Fallfirm voices the confirmation (group chats only)
   if (!finalText && renameChat && isGroupChat) {
-    console.log(`[main] Agent renamed chat without text, adding acknowledgment`);
-    finalText = `renamed the chat to "${renameChat}" 😎`;
+    console.log(`[main] Agent renamed chat without text, voicing acknowledgment`);
+    finalText = await voiceOutcome({ kind: 'confirmed', summary: 'you renamed the group chat', facts: `the new name is "${renameChat}"` }, chatId, from);
   }
 
   // If agent used remember_user without text, just log it - no automatic acknowledgments
@@ -567,7 +568,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
         await addMessage(chatId, 'assistant', `[generated an image: ${generatedImage.prompt.substring(0, 50)}...]`);
         console.log(`[timing] generateImage + sendImage: ${Date.now() - start}ms`);
       } else {
-        await sendMessage(chatId, 'sorry the image didnt work, try again?');
+        await sendMessage(chatId, await voiceOutcome({ kind: 'failed', summary: "generating that image didn't work", nextStep: 'ask them to try again' }, chatId, from));
         console.log(`[main] Image generation failed`);
       }
     }
@@ -582,7 +583,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
         await addMessage(chatId, 'assistant', `[set group chat icon]`);
         console.log(`[timing] generateIcon + setIcon: ${Date.now() - start}ms`);
       } else {
-        await sendMessage(chatId, 'sorry couldnt set the icon, try again?');
+        await sendMessage(chatId, await voiceOutcome({ kind: 'failed', summary: "setting the group chat icon didn't work", nextStep: 'ask them to try again' }, chatId, from));
         console.log(`[main] Group icon generation failed`);
       }
     }

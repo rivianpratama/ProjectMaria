@@ -28,7 +28,7 @@ export const FLAG_EMAIL_TOOL: LlmToolDef = {
       deadline_date: { type: 'string', description: 'ISO date YYYY-MM-DD if a concrete time-bound deadline is stated or clearly implied, else null. NEVER invent one.' },
       deadline_label: { type: 'string', description: 'Short label for the deadline/action if any (e.g. "inspection deadline", "wire funds", "sign closing disclosure"), else null.' },
       summary: { type: 'string', description: 'One short line of what the user needs to know — facts only, drawn from the email, no invention.' },
-      suggest_reminder: { type: 'boolean', description: 'true if a reminder would genuinely help (there is a future deadline/obligation). If true, your message should offer to set one.' },
+      suggest_reminder: { type: 'boolean', description: 'true if a reminder would genuinely help (there is a future deadline/obligation). If true, your message should mention a reminder is within reach (a statement, never a "want me to?" question).' },
     },
     required: ['important', 'severity', 'category', 'suspected_fraud', 'summary', 'suggest_reminder'],
   },

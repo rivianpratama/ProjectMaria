@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { consumeOAuthState } from '../db/repositories/oauth.js';
 import { exchangeCodeForTokens, DeferredTask } from './google.js';
+import { voiceOutcome } from '../agents/fallfirm/client.js';
 
 export interface OAuthRouterDeps {
   sendFollowUp: (chatId: string, text: string) => Promise<void>;
@@ -15,13 +16,6 @@ const PAGE = (title: string, body: string) =>
 
 const SUCCESS = PAGE('Gmail connected', '<h1>✅ Gmail connected</h1><p>You can close this tab and head back to iMessage — Maria can read your deal emails now (read-only).</p>');
 
-// Post-connect follow-up text, rotated so it doesn't read like a fixed template.
-const CONNECTED_LINES = [
-  'gmail connected ✅ digging into that now',
-  'gmail hooked up ✅ pulling that up for you',
-  'all connected ✅ looking into it now',
-  'gmail linked ✅ on it now 👍',
-];
 const EXPIRED = PAGE('Link expired', '<h1>This link expired</h1><p>Text Maria again and she\'ll send a fresh connect link.</p>');
 const DENIED = PAGE('Not connected', '<h1>No problem</h1><p>You can connect Gmail later — just ask Maria.</p>');
 
@@ -52,9 +46,19 @@ export function createOAuthRouter(deps: OAuthRouterDeps): Router {
     // Fire-and-forget: backfill their inbox, post-connect follow-up, deferred task.
     const deferred = consumed.deferredTask as unknown as DeferredTask | null;
     deps.onConnected?.(consumed.handle, consumed.chatId);
+    const originalRequest = (deferred as { request?: string } | null)?.request;
     void (async () => {
       try {
-        await deps.sendFollowUp(consumed.chatId, CONNECTED_LINES[Math.floor(Math.random() * CONNECTED_LINES.length)]);
+        // No conversational turn happened here (this is an OAuth callback), so Fallfirm voices the
+        // connect confirmation in Maria's tone — seamlessly picking up whatever they were connecting for.
+        const line = await voiceOutcome({
+          kind: 'confirmed',
+          summary: deferred?.kind === 'reply_in_chat'
+            ? "their gmail is now connected and you're about to dig into what they asked"
+            : 'their gmail is now connected',
+          originalRequest,
+        }, consumed.chatId, consumed.handle);
+        await deps.sendFollowUp(consumed.chatId, line);
         if (deferred?.kind === 'reply_in_chat') await deps.runDeferredTask(deferred);
       } catch (e) {
         console.error('[oauth] post-connect follow-up failed', e);

@@ -18,6 +18,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { voiceOutcome } from '../fallfirm/client.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
 import type { Automation } from '../../db/types.js';
@@ -90,21 +91,22 @@ function buildBrief(a: Automation, result: OpsResult | null): string {
   ].join('\n');
 }
 
-/** Plain-text fallback if the model returns nothing, so the user still hears back. */
-function fallbackText(a: Automation, result: OpsResult | null): string {
+/** Fallback when Autonome's own voicing model returns nothing — Fallfirm re-voices the outcome in
+ *  Maria's tone (floor underneath it), so the user still hears back and never sees dev copy. A plain
+ *  reminder (branch A, no Ops result) echoes the user's OWN stored instruction — their words, not
+ *  hardcoded copy — so it needs no voicing. */
+async function fallbackText(a: Automation, result: OpsResult | null): Promise<string> {
   if (result?.status === 'needs_auth' && result.authUrl) {
-    return `quick heads up on something you set up\n---\nthat one needs your gmail connected\n---\ntap to connect (read-only):\n${result.authUrl}`;
+    return voiceOutcome({ kind: 'needs_auth', summary: 'something they set up needs their gmail connected', consentUrl: result.authUrl, originalRequest: a.instruction }, a.chatId, a.agentHandle);
   }
   if (result && result.status !== 'ok') {
-    return `tried to run something you set up\n---\ncouldnt finish it just now\n---\nwant me to try again in a bit?`;
+    return voiceOutcome({ kind: 'failed', summary: 'you tried to run something they set up but couldn’t finish it just now', nextStep: "say you'll take another run at it in a bit", originalRequest: a.instruction }, a.chatId, a.agentHandle);
   }
   // Branch B (fresh-data automation, Ops succeeded) but the voicing model failed/returned empty:
-  // NEVER relay result.summary here — it's the raw Ops block (ANSWER:/SOURCE:/FLAGS: labels) and
-  // nothing re-voices it on this path. Send a safe, in-character heads-up instead; the sendBubbles
-  // stripOpsScaffolding tripwire is the final backstop. (A plain reminder has no Ops result, so it
-  // still voices its own stored instruction, which is user/Maria-authored text and safe to relay.)
+  // NEVER relay result.summary here — it's the raw Ops block (ANSWER:/SOURCE:/FLAGS: labels). Fallfirm
+  // gets the SITUATION, not the facts (which stay unspoken until the re-ask); floor is the final net.
   if (result?.status === 'ok') {
-    return `had an update for you on something you set up\n---\nmy end glitched sending it\n---\nping me and i'll pull it right back up`;
+    return voiceOutcome({ kind: 'failed', summary: 'you had an update for them on something they set up, but sending it glitched on your end', nextStep: "tell them to ping and you'll pull it right back up" }, a.chatId, a.agentHandle);
   }
   return a.instruction;
 }
@@ -166,10 +168,10 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
     // confidence_level is per-turn signal only — parsed off, never stored (it fluctuates too fast
     // for any memory tier to stay truthful).
     const reply = parseReply(res.text);
-    return redactInternalTools(reply.legacyText || fallbackText(a, result));
+    return redactInternalTools(reply.legacyText || await fallbackText(a, result));
   } catch (err) {
     console.error('[autonome] voicing failed', err);
     // The data step (if any) already succeeded; don't lose the reach-out.
-    return redactInternalTools(fallbackText(a, result));
+    return redactInternalTools(await fallbackText(a, result));
   }
 }

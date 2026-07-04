@@ -12,6 +12,8 @@ import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras } from './shared.js';
+import { voiceOutcome } from '../fallfirm/client.js';
+import { effectLabelFloor } from '../fallfirm/floor.js';
 import type { ChatContext, ImageInput, AudioInput, ChatResponse, Reaction } from './shared.js';
 
 // Shared front-line types/helpers live in ./shared.js (used by both Convo and the Convo-MM
@@ -35,14 +37,15 @@ export async function chat(
   }
   if (cmd === '/clear') {
     await clearConversation(chatId);
-    return { text: "all cleared, fresh start 🧹", ...emptyExtras() };
+    // Voiced AFTER the wipe, so no stale history leaks into it — a clean confirmation.
+    return { text: await voiceOutcome({ kind: 'confirmed', summary: 'their conversation with you is cleared — fresh start' }, chatId, chatContext?.senderHandle), ...emptyExtras() };
   }
   if (cmd === '/forget me' || cmd === '/forgetme') {
     if (chatContext?.senderHandle) {
       await Promise.all([clearUserProfile(chatContext.senderHandle), clearDossier(chatContext.senderHandle)]);
-      return { text: "done, forgot everything i had on you 👋", ...emptyExtras() };
+      return { text: await voiceOutcome({ kind: 'confirmed', summary: 'you forgot everything you knew about them' }, chatId, chatContext.senderHandle), ...emptyExtras() };
     }
-    return { text: "couldnt figure out who you are to forget", ...emptyExtras() };
+    return { text: await voiceOutcome({ kind: 'failed', summary: "couldn't figure out who they are to forget" }, chatId), ...emptyExtras() };
   }
 
   const history = await getConversation(chatId);
@@ -142,9 +145,9 @@ export async function getTextForEffect(effectName: string): Promise<string> {
       messages: [{ role: 'user', content: `Write a very short, warm message (under 10 words) to send with a ${effectName} iMessage effect. Just the message.` }],
       trace: { label: 'classify:effect' },
     });
-    return res.text || `${effectName}!`;
+    return res.text || effectLabelFloor(effectName);
   } catch {
-    return `${effectName}!`;
+    return effectLabelFloor(effectName);
   }
 }
 
