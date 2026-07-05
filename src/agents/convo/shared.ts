@@ -426,6 +426,11 @@ export async function processConvoResult(args: {
   let removeMember: string | null = null;
   let delegatedTask: OpsTask | null = null;
   let gmailConsentUrl: string | null = null;
+  // True when the MODEL (not the routing gate below) built delegatedTask, so the salvage after the
+  // loop knows to discard its un-grounded answer tail. Convo is single-shot — it never sees Ops'
+  // result — so any substantive claim it wrote alongside a delegation is un-grounded, and the
+  // composer re-answers the same facts from the real result, doubling them on the user's screen.
+  let modelDelegated = false;
   // True when the model called delegate_to_ops but it was a deterministic duplicate of work
   // already running / just answered, so we skipped building the task. Used as a last-resort
   // fallback so the turn is never silent if the model also wrote no text.
@@ -528,6 +533,7 @@ export async function processConvoResult(args: {
       }
       if (suppressedDuplicate) continue;
 
+      modelDelegated = true;
       delegatedTask = {
         id: randomUUID(),
         chatId,
@@ -575,6 +581,22 @@ export async function processConvoResult(args: {
       const note = await handleUpdateDirectives(input, handle);
       if (note) outcomeParts.push(note);
     }
+  }
+
+  // Composer-paraphrase floor: when the MODEL delegated, any substantive answer it wrote in the same
+  // turn is un-grounded (Convo is single-shot, never sees the tool result) AND the composer re-answers
+  // the same facts from the real result — stripEchoedHolding only cuts a VERBATIM echo, so a paraphrase
+  // survives and the user hears the fact twice. Same salvage discipline as the routing gate below: keep
+  // ONLY the safe holding-style opener as both the shipped text and (via cleanForRecord) holdingText,
+  // discard the un-grounded tail. A pure-holding reply ("lemme check, one sec") salvages whole, so it
+  // ships unchanged. Tradeoff: on a multi-intent turn ("thanks, also pull comps") the leading pleasantry
+  // is lost when it isn't holding-shaped — losing "you're welcome!" is acceptable; shipping an
+  // un-grounded data claim next to the composer's grounded one is not. If salvage yields nothing, the
+  // !textResponse voiceInstant holding line below fires as before.
+  if (modelDelegated && delegatedTask) {
+    const salvaged = salvageHoldingText(normalizedText);
+    textParts.length = 0;
+    if (salvaged) textParts.push(salvaged);
   }
 
   // Routing floor: a data question Convo tried to answer ITSELF (no delegation) is the one
@@ -631,12 +653,22 @@ export async function processConvoResult(args: {
   if (!textResponse && scheduleConfirmation) textResponse = await voiceOutcome(scheduleConfirmation, chatId, handle);
   if (!textResponse && disconnectConfirmation) textResponse = await voiceOutcome(disconnectConfirmation, chatId, handle);
   if (!textResponse && noteConfirmation) textResponse = await voiceOutcome(noteConfirmation, chatId, handle);
-  // Fold in any tool-outcome notes (list / schedule-cancel / directive), each voiced by Fallfirm.
+  // Tool-outcome notes (list / schedule-cancel / directive). Fallfirm is fallback-only here too:
+  // - Correction outcomes (failed / nothing_found / needs_auth) mean the model's optimistic text
+  //   ("got it, cancelled") is WRONG — the voiced correction REPLACES it, never sits next to it.
+  // - When the model already spoke and nothing went wrong, only raw `facts` (data the model can't
+  //   author, e.g. the automations list) are appended verbatim — no Fallfirm re-voicing on top.
+  // - Only when the model wrote no text at all does Fallfirm voice the outcomes in full.
   if (outcomeParts.length) {
-    const voiced: string[] = [];
-    for (const o of outcomeParts) voiced.push(await voiceOutcome(o, chatId, handle));
-    const block = voiced.join('\n---\n');
-    textResponse = textResponse ? `${textResponse}\n---\n${block}` : block;
+    const hasCorrection = outcomeParts.some(o => o.kind !== 'confirmed');
+    if (!textResponse || hasCorrection) {
+      const voiced: string[] = [];
+      for (const o of outcomeParts) voiced.push(await voiceOutcome(o, chatId, handle));
+      textResponse = voiced.join('\n---\n');
+    } else {
+      const facts = outcomeParts.map(o => o.facts).filter((f): f is string => !!f);
+      if (facts.length) textResponse = `${textResponse}\n---\n${facts.join('\n---\n')}`;
+    }
   }
   // Guardrail: scrub internal tool names (e.g. DealMachine) before this text is recorded to
   // history or returned, so the transcript the model reads next turn stays clean too. The

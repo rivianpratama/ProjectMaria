@@ -5,8 +5,42 @@ import { voiceOutcome } from '../agents/fallfirm/client.js';
 
 export interface OAuthRouterDeps {
   sendFollowUp: (chatId: string, text: string) => Promise<void>;
-  runDeferredTask: (task: DeferredTask) => Promise<void>;
+  // Returns true when the re-run itself put an outbound message in chat.
+  runDeferredTask: (task: DeferredTask) => Promise<boolean>;
   onConnected?: (handle: string, chatId: string) => void; // first-connect backfill hook
+}
+
+/**
+ * Post-connect follow-up. A reply_in_chat deferred re-run replies for itself and implicitly confirms
+ * the connection, so the standalone connect line is the FALLBACK — sent only when there is no deferred
+ * re-run or when the re-run delivered nothing (INV-oauth-single-say: OAuth must never end in silence,
+ * and the user must never hear the same thing twice).
+ */
+export async function runPostConnect(
+  deps: OAuthRouterDeps,
+  deferred: DeferredTask | null,
+  chatId: string,
+  handle: string,
+): Promise<void> {
+  try {
+    // A reply_in_chat re-run speaks for itself; let it be the single message when it delivers one.
+    // A false return (or a throw the contract shouldn't produce) means it said nothing — fall through.
+    if (deferred?.kind === 'reply_in_chat') {
+      let delivered = false;
+      try { delivered = await deps.runDeferredTask(deferred); }
+      catch (e) { console.error('[oauth] deferred re-run failed', e); }
+      if (delivered) return;
+    }
+    // No re-run, or the re-run said nothing — Fallfirm voices the connect confirmation in Maria's tone.
+    const line = await voiceOutcome({
+      kind: 'confirmed',
+      summary: 'their gmail is now connected',
+      originalRequest: deferred?.request,
+    }, chatId, handle);
+    await deps.sendFollowUp(chatId, line);
+  } catch (e) {
+    console.error('[oauth] post-connect follow-up failed', e);
+  }
 }
 
 const PAGE = (title: string, body: string) =>
@@ -43,27 +77,10 @@ export function createOAuthRouter(deps: OAuthRouterDeps): Router {
 
     res.status(200).send(SUCCESS);
 
-    // Fire-and-forget: backfill their inbox, post-connect follow-up, deferred task.
+    // Fire-and-forget: backfill their inbox, then the post-connect follow-up.
     const deferred = consumed.deferredTask as unknown as DeferredTask | null;
     deps.onConnected?.(consumed.handle, consumed.chatId);
-    const originalRequest = (deferred as { request?: string } | null)?.request;
-    void (async () => {
-      try {
-        // No conversational turn happened here (this is an OAuth callback), so Fallfirm voices the
-        // connect confirmation in Maria's tone — seamlessly picking up whatever they were connecting for.
-        const line = await voiceOutcome({
-          kind: 'confirmed',
-          summary: deferred?.kind === 'reply_in_chat'
-            ? "their gmail is now connected and you're about to dig into what they asked"
-            : 'their gmail is now connected',
-          originalRequest,
-        }, consumed.chatId, consumed.handle);
-        await deps.sendFollowUp(consumed.chatId, line);
-        if (deferred?.kind === 'reply_in_chat') await deps.runDeferredTask(deferred);
-      } catch (e) {
-        console.error('[oauth] post-connect follow-up failed', e);
-      }
-    })();
+    void runPostConnect(deps, deferred, consumed.chatId, consumed.handle);
   });
 
   return router;

@@ -372,8 +372,13 @@ async function sendFollowUp(chatId: string, text: string, opts: { record?: boole
   await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo }));
 }
 
-/** Re-run a request after Gmail connects (the OAuth callback fires this). */
-async function runDeferredTask(task: DeferredTask): Promise<void> {
+/**
+ * Re-run a request after Gmail connects (the OAuth callback fires this). Returns true only when the
+ * re-run put an outbound message ON SCREEN this instant (its inline reply, or the holding line that
+ * precedes a delegated Ops run) — the connect callback relies on this to avoid double-saying the same
+ * thing while never leaving OAuth in silence (INV-oauth-single-say).
+ */
+async function runDeferredTask(task: DeferredTask): Promise<boolean> {
   try {
     const profile = await getUserProfile(task.agentHandle);
     const result = await convoClient.chat(task.chatId, task.request, [], [], {
@@ -381,14 +386,22 @@ async function runDeferredTask(task: DeferredTask): Promise<void> {
       senderHandle: task.agentHandle, senderProfile: profile,
     });
     if (result.delegatedTask) {
+      // Delegating stays quiet for PROGRESS_QUIET_MS before Ops speaks, so the holding line MUST land
+      // now — it is the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
+      if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
       // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1).
       markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request });
       void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
-    } else if (result.text) {
-      await sendFollowUp(task.chatId, result.text, { record: false });
+      return !!result.text;
     }
+    if (result.text) {
+      await sendFollowUp(task.chatId, result.text, { record: false });
+      return true;
+    }
+    return false;
   } catch (err) {
     console.error('[main] runDeferredTask failed', err);
+    return false;
   }
 }
 
