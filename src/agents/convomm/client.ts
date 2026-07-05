@@ -14,7 +14,7 @@ import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { IncomingMedia } from '../../webhook/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM } from '../convo/shared.js';
+import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from '../convo/shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import type { ChatContext, ChatResponse } from '../convo/shared.js';
 
@@ -60,8 +60,10 @@ export async function chat(
   // What we STORE in history (human-readable) vs. what we SEND the model as the text block. When there's
   // no caption, store a placeholder so the transcript stays coherent, and nudge the model to react to
   // the attached media.
-  const historyText = userText || mediaPlaceholder(media);
-  let promptText = userText || '(no caption — respond to the attached media, real-estate read if relevant)';
+  // A tapped-reply quote is folded into both (history AND the model's text block) so the reply
+  // context persists past this turn instead of living only in the system prompt.
+  const historyText = annotateReply(userText || mediaPlaceholder(media), chatContext?.repliedToText);
+  let promptText = annotateReply(userText || '(no caption — respond to the attached media, real-estate read if relevant)', chatContext?.repliedToText);
   if (recalled) {
     // Recall framing: the attachment is OLD, re-attached only so the model can look again. Answer
     // the question from it; if it doesn't actually help, ignore it — never greet it as a new send

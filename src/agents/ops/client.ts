@@ -5,7 +5,6 @@ import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, en
 import { groundOrDowngrade } from './fidelity.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import type { OpsTask, OpsResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 
@@ -54,10 +53,10 @@ const PROGRESS_PHRASE_TOOLS = new Set([
 ]);
 
 /** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic.
- *  @param onProgress optional milestone callback ("checking your deals…") for long-run "still working" pings.
- *  The second arg is a stable dedupe key (the tool name) so the caller can suppress a repeat of the
- *  SAME milestone even though the picked phrase varies each time. */
-export async function runTask(task: OpsTask, onProgress?: (msg: string, key?: string) => void): Promise<OpsResult> {
+ *  @param onProgress optional milestone SIGNAL, fired when a user-noticeable tool starts. The arg is
+ *  the tool name — a stable dedupe key. The caller (orchestrator) owns the throttle AND the voicing:
+ *  Ops just reports that a milestone happened; whether it becomes a "still on it" text is not Ops's call. */
+export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void): Promise<OpsResult> {
   // Vision escalation: no tools, just re-examine the image(s) with Opus.
   if (task.kind === 'vision_escalation') {
     // Inline the images up front. Messaging-CDN URLs (Linq) expire quickly and aren't reliably
@@ -158,11 +157,7 @@ export async function runTask(task: OpsTask, onProgress?: (msg: string, key?: st
       const lines: string[] = [];
       for (const call of res.toolCalls) {
         if (ENUM_TOOLS.has(call.name)) enumerated = true;
-        if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) {
-          const cb = onProgress;
-          void voiceInstant({ kind: 'progress', toolName: call.name, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle)
-            .then(phrase => cb(phrase, call.name));
-        }
+        if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);
         const outcome = await runOpsTool(call.name, call.input, task);
         if (outcome.needsAuth) {
           return { taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' };

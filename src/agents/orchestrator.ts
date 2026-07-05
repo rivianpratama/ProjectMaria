@@ -14,7 +14,8 @@ import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
 import { voiceOutcome } from './fallfirm/client.js';
 import { type Outcome } from './fallfirm/floor.js';
-import { voiceInstant } from './fallfirm/voiceInstant.js';
+import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js';
+import { ProgressGate } from './progressGate.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
@@ -283,51 +284,47 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
  * Never rejects: all errors are handled so the floating promise is safe.
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
-  // Progress pings are for a GENUINELY long wait ONLY — the holding text ("one sec, pulling that
-  // fresh") already covers short and normal runs. Without this restraint, runTask fires an onProgress
-  // for EVERY tool call, so a multi-tool run (a cross-deal query: party map → inbox → read → inbox)
-  // spilled its whole play-by-play into the chat, duplicates and all ("searching your inbox" ×2).
-  // So: stay silent for the first stretch, then send at most a couple of SPARSE, DEDUPED reassurances.
-  // Milestone phrases (runTask) and the fallback heartbeat share this one gate. Sent on the unpaced
-  // 'critical' path so they don't queue behind the eventual answer; suppressed the instant it settles.
-  let settled = false;
-  const taskStart = Date.now();
-  const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 25_000); // silence until it's truly long
-  const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 18_000);
+  // "Waiting on Ops" reassurances are for a GENUINELY long wait ONLY — the holding text ("one sec,
+  // pulling that fresh") already covers short and normal runs. User directive: fire AT MOST once every
+  // 2 minutes, and only once the wait itself has crossed 2 minutes. Without this restraint runTask
+  // fires an onProgress for EVERY tool call, so a multi-tool run spilled its whole play-by-play into
+  // the chat, duplicates and all. The ProgressGate is the one throttle both the tool milestones and
+  // the fallback heartbeat pass through; sends go on the unpaced 'critical' path so they don't queue
+  // behind the eventual answer, and the gate freezes the instant Ops settles.
+  const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 120_000); // silence for the first 2 min
+  const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 120_000);     // then once every 2 min
   const MAX_PROGRESS_PINGS = 2; // a reassurance or two, never a running log of every tool
-  let lastPingAt = 0;
-  let pingCount = 0;
-  // Dedup key defaults to the rendered text, but callers with a varied phrase pool (runTask's milestone
-  // pings) pass the stable underlying key (the tool name) so picking a different-sounding variant each
-  // time still suppresses a genuine repeat of the SAME milestone within one run.
-  const sentPings = new Set<string>();
-  const ping = (msg: string, key: string = msg): void => {
-    if (settled) return;
-    const now = Date.now();
-    if (now - taskStart < PROGRESS_QUIET_MS) return;   // not long enough yet — the holding text stands
-    if (pingCount >= MAX_PROGRESS_PINGS) return;        // cap the total, never narrate the whole run
-    if (now - lastPingAt < PROGRESS_GAP_MS) return;     // space them out
-    if (sentPings.has(key)) return;                     // never repeat a milestone (kills the duplicate)
-    sentPings.add(key);
-    lastPingAt = now;
-    pingCount++;
-    void sendFollowUp(task.chatId, msg, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
+  const gate = new ProgressGate({ quietMs: PROGRESS_QUIET_MS, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS });
+
+  // Throttle FIRST (synchronous, reserves the slot), THEN voice — so a ping we'd suppress never spends
+  // a model call, and two milestones landing together can't both slip through in the voice window. The
+  // voice reads the recent thread, so it blends in and won't repeat a reassurance already on screen.
+  const voiceAndPing = async (kind: VoiceInstantOpts['kind'], key: string, toolName?: string): Promise<void> => {
+    if (!gate.allow(key)) return;
+    const text = await voiceInstant(
+      { kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint, toolName },
+      task.chatId, task.agentHandle,
+    );
+    if (gate.isStopped) return; // Ops settled while we were voicing — the real answer is coming, drop the stale ping
+    void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
   };
   // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
-  // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate above.
-  const heartbeat = setTimeout(() => {
-    void voiceInstant({ kind: 'heartbeat', request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle)
-      .then(text => ping(text, 'heartbeat'));
-  }, PROGRESS_QUIET_MS);
+  // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate.
+  const heartbeat = setTimeout(() => { void voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
   (heartbeat as { unref?: () => void }).unref?.();
-  const stopPings = () => { settled = true; clearTimeout(heartbeat); };
+  const stopPings = () => { gate.stop(); clearTimeout(heartbeat); };
 
   try {
     record({
       type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
       label: `delegate:${task.kind}`, detail: { request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint },
     });
-    const result = await withDeadline(runTask(task, ping), OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
+    // Ops signals a milestone by tool name (its stable dedupe key); the gate decides whether this one
+    // is worth voicing, and voiceAndPing does the re-voicing only if it passes.
+    const result = await withDeadline(
+      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey, milestoneKey); }),
+      OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
+    );
     stopPings(); // no more "still digging" once we have the answer, before the (slower) compose+send
 
     if (result.status === 'needs_auth' && !result.authUrl) {

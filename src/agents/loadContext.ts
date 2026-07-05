@@ -20,9 +20,16 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 interface Cached { body: string; mtimeMs: number }
 const cache = new Map<string, Cached>();
 
-export function loadContext(agent: 'convo' | 'ops' | 'composer' | 'autonome' | 'judge' | 'convomm' | 'fallfirm'): string {
-  const path = join(__dirname, agent, 'Context.md');
-  const cached = cache.get(agent);
+export function loadContext(
+  agent: 'convo' | 'ops' | 'composer' | 'autonome' | 'judge' | 'convomm' | 'fallfirm',
+  // A second persona can live beside Context.md in the same folder (e.g. fallfirm's Progress.md — the
+  // waiting-on-Ops voice, a distinct persona from its outcome voice). The build copies every .md under
+  // src/agents, so a sibling file is picked up with no extra wiring. Cache is keyed per file.
+  file: string = 'Context.md',
+): string {
+  const key = file === 'Context.md' ? agent : `${agent}/${file}`;
+  const path = join(__dirname, agent, file);
+  const cached = cache.get(key);
 
   // In production, once loaded, always serve the cache (no further fs calls).
   if (cached && IS_PROD) return cached.body;
@@ -47,10 +54,10 @@ export function loadContext(agent: 'convo' | 'ops' | 'composer' | 'autonome' | '
     if (!body) throw new Error('empty');
   } catch {
     if (cached) return cached.body; // never go persona-less after a good load
-    throw new Error(`[agents] Missing Context.md for "${agent}" at ${path}. Did the build copy step run (npm run build / copy:context)?`);
+    throw new Error(`[agents] Missing ${file} for "${agent}" at ${path}. Did the build copy step run (npm run build / copy:context)?`);
   }
 
-  cache.set(agent, { body, mtimeMs });
-  console.log(`[agents] loaded ${agent} persona (${body.length} chars, mtime ${new Date(mtimeMs).toISOString()})`);
+  cache.set(key, { body, mtimeMs });
+  console.log(`[agents] loaded ${key} persona (${body.length} chars, mtime ${new Date(mtimeMs).toISOString()})`);
   return body;
 }

@@ -1,11 +1,32 @@
+// The waiting voice — Maria's "still on it" / "on it" / "that's in your gmail" reassurance while a
+// delegated Ops look is still running. Built EXACTLY like the Composer relay (composeFollowUp) and
+// the outcome voicer (voiceOutcome): a static persona (fallfirm/Progress.md) + a <prompt> dynamic
+// block + a JSON bubble anchor + a voice-only window of the recent thread. The one thing it re-voices
+// is different: not an Ops RESULT, but the wait itself — the hardcoded progress/holding beats that
+// used to be one-shot canned lines. Injecting the thread is what lets it BLEND with the surrounding
+// conversation and, above all, NEVER repeat a reassurance that's already on the user's screen.
+//
+// If this LLM call fails or comes back empty, we drop to floor.ts — the same zero-latency pooled
+// phrases as before, now truly last-resort. Never throws.
 import { callLLM } from '../../llm/callLLM.js';
-import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from './floor.js';
+import { loadContext } from '../loadContext.js';
+import { getConversation, StoredMessage } from '../../state/conversation.js';
+import { buildUserContextBlock } from '../../memory/userContext.js';
+import { redactInternalTools } from '../guardrails.js';
+import { parseReply } from '../../pipeline/bubbleJson.js';
+import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import type { LlmMessage } from '../../llm/types.js';
 import type { TaskKind } from '../types.js';
+import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from './floor.js';
 
-// One-shot, no-history LLM call for in-progress phrases (holding lines, heartbeats, progress beats).
-// The floor functions in floor.ts are the fallback if this call fails — they're now truly last-resort,
-// not primary. maxTokens is intentionally tight: we want 5-12 words, not a paragraph.
-const SYSTEM = `you are maria — a real estate assistant who communicates over text like a real person. output exactly one short phrase: all lowercase, 5-15 words, no punctuation at the very end. reply with only the phrase itself — no quotes, no explanation, nothing else around it.`;
+// Recent turns prepended for VOICE/continuity ONLY — never a fact source (this voice carries no
+// facts). This is the window that lets it see its own last holding line / ping so it never repeats.
+// Mirrors the composer/fallfirm windows; a touch wider so a prior ping stays in view on a busy thread.
+const HISTORY_WINDOW = 10;
+
+function formatHistory(messages: StoredMessage[]): LlmMessage[] {
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+}
 
 export interface VoiceInstantOpts {
   kind: 'holding' | 'still_on_it' | 'heartbeat' | 'progress' | 'gmail_connect';
@@ -16,53 +37,53 @@ export interface VoiceInstantOpts {
   toolName?: string;
 }
 
-/** Generate one short in-character holding/progress phrase via LLM.
- *  Falls back to the floor.ts static pools when the LLM call fails. */
-export async function voiceInstant(opts: VoiceInstantOpts, chatId: string, handle: string): Promise<string> {
+// The dynamic block: where the look is right now, the ask (for continuity), the hint (so it names the
+// real thing), and — every time — the hard "don't repeat what's already on screen" steer. No facts,
+// no url ever. Mirrors buildOutcomeBrief in client.ts. Exported for unit testing.
+export function buildProgressBrief(opts: VoiceInstantOpts, userCtx: string): string {
   const hint = opts.addressHint || opts.dealHint;
-  const taskLabel = opts.taskKind ? opts.taskKind.replace(/_/g, ' ') : '';
-  const toolLabel = opts.toolName ? opts.toolName.replace(/_/g, ' ') : '';
+  const req = opts.request?.trim();
+  const lines: string[] = [];
 
-  let userMsg: string;
   switch (opts.kind) {
     case 'holding':
-      userMsg = hint
-        ? `write a short "on it" holding line — you just started looking into "${opts.request || taskLabel}" specifically about ${hint}`
-        : `write a short "on it" holding line — you just started looking into "${opts.request || taskLabel}"`;
+      lines.push('## Where the look is: you JUST started — this is your first "on it" line');
+      lines.push(req ? `they asked you to look into: "${req}"` : 'they just asked you to look into something');
+      if (hint) lines.push(`it's about: ${hint} — name the actual thing, not a generic "it"`);
+      lines.push('keep it light and specific; match the weight of the ask (one bubble for a quick pull, up to two or three for a heavier dig).');
       break;
     case 'still_on_it':
-      userMsg = `they texted again while you're still mid-research on "${opts.request || 'their request'}" — write a quick natural reassurance that you're still on it`;
+      lines.push('## Where the look is: STILL running — and they just texted you again while you work');
+      if (req) lines.push(`what you're still pulling: "${req}"`);
+      lines.push('you already told them you were on it (the thread above shows it). do NOT repeat that line. give their new text one light nod if it needs one, then one fresh "still on it" beat.');
       break;
     case 'heartbeat':
-      userMsg = hint
-        ? `you've been looking into ${hint} ("${opts.request || taskLabel}") for longer than expected — write a short "still on it" reassurance that mentions what you're working on`
-        : `you've been working on "${opts.request || 'their request'}" for a while now — write a short "still on it" reassurance`;
-      break;
     case 'progress':
-      userMsg = hint
-        ? `write a short mid-run progress beat — you just started "${toolLabel}" while working on ${hint} ("${opts.request || ''}")`
-        : `write a short mid-run progress beat — you just started "${toolLabel}" for "${opts.request || 'their request'}"`;
+      lines.push('## Where the look is: STILL running — it has crossed into "taking a while"');
+      if (req) lines.push(`what's taking longer than usual: "${req}"`);
+      if (hint) lines.push(`it's about: ${hint} — name it if it reads natural`);
+      lines.push('you already told them you were on it (see the thread). do NOT repeat that line. name what is slow in fresh words, or add one small warm beat. one short bubble.');
       break;
     case 'gmail_connect':
-      userMsg = `they need to tap a link (shown separately below your text) to connect their gmail with read-only access before you can look into "${opts.request || 'this'}" — write a short natural phrase pointing them to it`;
+      lines.push("## Where the look is: it's in their own gmail, which isn't connected yet");
+      if (req) lines.push(`what they wanted: "${req}"`);
+      lines.push('a read-only connect link is sent as its OWN bubble right after your text — you never type the url. point them to it warmly, like a 10-second favor to themselves.');
       break;
   }
+  lines.push('carry NO facts, NO findings, and NO url — this is only a reassurance while you work.');
 
-  try {
-    const res = await callLLM({
-      role: 'convo',
-      system: SYSTEM,
-      maxTokens: 50,
-      messages: [{ role: 'user', content: userMsg }],
-      trace: { chatId, handle, label: 'voiceInstant' },
-    });
-    const text = (res.text ?? '').trim().replace(/^["'`]|["'`]$/g, '').replace(/[.!?]$/, '').trim();
-    if (text.length >= 3) return text;
-  } catch (err) {
-    console.warn('[voiceInstant] LLM call failed, using floor fallback', err);
-  }
+  const block = [
+    dataTag('user_context', userCtx),
+    dataTag('progress', lines.join('\n')),
+  ].filter(Boolean).join('\n\n');
 
-  // Floor fallbacks — now truly last-resort (LLM call failed or returned empty)
+  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"bubbles":[{"text":"..."}]}\`. Each item is one short text you send, in order — one thought each, 5-12 words, hard ceiling 20, no markdown, nothing outside the JSON. This is a WAIT line, not an answer: no facts, no url, no "want me to?" question. Above all, never repeat a line already on their screen — read the thread and say something fresh.`;
+
+  return `${wrapPrompt(block)}\n\n${anchor}`;
+}
+
+// The floor when the LLM call fails/empties — the same pooled, zero-latency phrases as before.
+function floorFor(opts: VoiceInstantOpts): string {
   switch (opts.kind) {
     case 'holding': return opts.taskKind ? holdingFloor(opts.taskKind) : 'on it, one sec';
     case 'still_on_it': return stillOnItText();
@@ -70,4 +91,34 @@ export async function voiceInstant(opts: VoiceInstantOpts, chatId: string, handl
     case 'gmail_connect': return gmailConnectPrompt();
     case 'progress': return stillOnItText();
   }
+}
+
+/**
+ * Voice one in-character waiting/progress beat, blended into the recent thread so it never repeats a
+ * line already on screen. Returns legacy bubble text (`\n---\n`) ready for the unchanged send path.
+ * Falls to the floor.ts pools when the model call fails or comes back empty. Never throws.
+ */
+export async function voiceInstant(opts: VoiceInstantOpts, chatId: string, handle: string): Promise<string> {
+  try {
+    const [history, userCtx] = await Promise.all([
+      getConversation(chatId),
+      buildUserContextBlock(handle || undefined),
+    ]);
+    const res = await callLLM({
+      role: 'fallfirm',
+      system: loadContext('fallfirm', 'Progress.md'),
+      jsonBubbles: true, // tool-less; structured outputs guarantee the envelope
+      messages: [
+        ...formatHistory(history),
+        { role: 'user', content: buildProgressBrief(opts, userCtx) },
+      ],
+      trace: { chatId, handle, label: `fallfirm:progress:${opts.kind}` },
+    });
+    const reply = parseReply(res.text);
+    if (reply.legacyText) return redactInternalTools(reply.legacyText);
+    console.warn(`[voiceInstant] empty reply (${opts.kind}) — using floor`);
+  } catch (err) {
+    console.warn(`[voiceInstant] LLM call failed (${opts.kind}) — using floor`, err);
+  }
+  return floorFor(opts);
 }

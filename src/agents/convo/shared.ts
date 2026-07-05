@@ -304,7 +304,7 @@ export function buildSystemPrompt(
 
   if (chatContext?.repliedToText) {
     const snippet = chatContext.repliedToText.length > 200 ? `${chatContext.repliedToText.slice(0, 200)}…` : chatContext.repliedToText;
-    dyn.push(`## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.`);
+    dyn.push(`## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nTheir message also carries an app-added \`[replying to your earlier text: "…"]\` tag marking this — that tag is metadata, not something they typed; never echo or mention it.\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.`);
   }
 
   // Burst: hand the model the numbered incoming messages so it can quote the SPECIFIC one a bubble
@@ -343,6 +343,20 @@ export function buildSystemPrompt(
   const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"tool_calls":null,"bubbles":[{"text":"...","re":null}]}\`. Your entire reply must be valid JSON — one object, in that field order, nothing before or after it. EVERY reply has all three fields, no exceptions.\n\nSet \`"confidence_level"\` FIRST, before anything else: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegating; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nThen \`"tool_calls"\` — how you ACT (see "Your tools" above). Writing "let me pull that up" in a bubble runs NOTHING: if a bubble promises a look-up, the matching \`delegate_to_ops\` entry MUST be in \`tool_calls\` in this same reply, e.g. \`{"confidence_level":70,"tool_calls":[{"name":"delegate_to_ops","args":{"kind":"dealmachine","request":"owner of 412 maple","meta_prompt":"...","address":"412 Maple",...every unused field null}}],"bubbles":[{"text":"pulling the owner on 412 maple now","re":null}]}\`. A holding bubble with no tool_calls entry is a broken promise — the worst failure you can make. No action this turn → \`"tool_calls": null\`.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, set \`"re": N\` on that item, else \`"re": null\`. If you're only reacting or calling a tool and saying nothing, reply with \`"bubbles":[]\`.`;
 
   return `${persona}\n\n${wrapPrompt(dyn.join('\n\n'))}\n\n${anchor}`;
+}
+
+/**
+ * Fold the tapped-reply quote INTO the user message text itself, so the reply context rides the
+ * message everywhere it goes: the API messages array this turn, stored history for every future
+ * turn, and any Ops delegation request built from it. The API rejects unknown fields on content
+ * blocks, so the quote is an inline bracket annotation rather than a structured field. The system
+ * prompt's "they tapped reply" section stays as the behavioral instruction for the current turn;
+ * this is the durable record.
+ */
+export function annotateReply(text: string, repliedToText?: string): string {
+  if (!repliedToText) return text;
+  const snippet = repliedToText.length > 200 ? `${repliedToText.slice(0, 200)}…` : repliedToText;
+  return `[replying to your earlier text: "${snippet}"]\n${text}`;
 }
 
 export function formatHistory(messages: StoredMessage[], isGroupChat: boolean): LlmMessage[] {

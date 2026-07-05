@@ -11,7 +11,7 @@ import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM } from './shared.js';
+import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { effectLabelFloor } from '../fallfirm/floor.js';
 import type { ChatContext, ImageInput, AudioInput, ChatResponse, Reaction } from './shared.js';
@@ -73,6 +73,10 @@ export async function chat(
   } else if (!textToSend && images.length) {
     textToSend = "what's in this photo? (real-estate read if relevant)";
   }
+
+  // If they tapped reply on an earlier Maria bubble, fold that quote into the message itself so
+  // it persists in history and reaches the API — not just this turn's system prompt.
+  if (textToSend) textToSend = annotateReply(textToSend, chatContext?.repliedToText);
 
   if (textToSend) await addMessage(chatId, 'user', textToSend, chatContext?.senderHandle);
 
