@@ -83,4 +83,8 @@ export interface LlmResult {
   provider: LlmProvider;
   model: string;
   usage?: LlmUsage;          // optional: not every provider path reports usage
+  /** The provider's UNPARSED wire response body, for diagnostics only (never used by agents).
+   *  Anthropic: the Message object (an array of them when pause_turn continuations occurred).
+   *  OpenRouter: the full chat.completion object. */
+  raw?: unknown;
 }

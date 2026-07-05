@@ -1,6 +1,7 @@
 // In-memory diagnostics ring buffer. Records prompts/responses flowing between
 // agents so the /debug dashboard can show exactly what was sent/received.
-// No-op when DIAGNOSTICS_ENABLED=false. Strings are capped so memory stays bounded.
+// No-op when DIAGNOSTICS_ENABLED=false. Payloads are stored VERBATIM by default
+// (DIAGNOSTICS_STR_CAP=0); set a positive cap only if memory becomes a concern.
 //
 // Every event ALSO flows into the turn store (./turns.js), which groups the stream
 // into per-chat / per-user turns for the /dashboard orchestration graph, and the
@@ -11,7 +12,11 @@ import { saveLatestTurn } from '../db/repositories/diagnosticTurns.js';
 
 const ENABLED = process.env.DIAGNOSTICS_ENABLED !== 'false';
 const CAP = Number(process.env.DIAGNOSTICS_BUFFER || 500);
-const STR_CAP = 8000;
+// Per-string cap on recorded payloads (system prompts, messages, responses, raw wire bodies).
+// 0 (the default) = UNLIMITED — the dashboard shows every payload verbatim, byte for byte.
+// This only ever affected the diagnostics COPY: the API always receives the full prompt.
+// Set a positive value only if the ring buffer's memory footprint becomes a concern.
+const STR_CAP = Number(process.env.DIAGNOSTICS_STR_CAP || 0);
 
 export type TraceType = 'llm' | 'delegation' | 'tool' | 'followup' | 'event';
 
@@ -32,13 +37,16 @@ export interface TraceEvent {
   response?: string | null;
   toolCalls?: Array<{ name: string; input: unknown }>;
   detail?: Record<string, unknown>;
+  /** The provider's UNPARSED wire response (Anthropic Message / OpenRouter completion object),
+   *  before any text extraction or bubble parsing. Strings inside are capped like everything else. */
+  raw?: unknown;
 }
 
 let seq = 0;
 const buffer: TraceEvent[] = [];
 
 function trunc(v: unknown): unknown {
-  if (typeof v === 'string') return v.length > STR_CAP ? v.slice(0, STR_CAP) + `…[+${v.length - STR_CAP}]` : v;
+  if (typeof v === 'string') return STR_CAP > 0 && v.length > STR_CAP ? v.slice(0, STR_CAP) + `…[+${v.length - STR_CAP}]` : v;
   if (Array.isArray(v)) return v.map(trunc);
   if (v && typeof v === 'object') {
     const out: Record<string, unknown> = {};
@@ -46,6 +54,17 @@ function trunc(v: unknown): unknown {
     return out;
   }
   return v;
+}
+
+// Raw wire responses come straight from SDK objects: JSON-round-trip first so class
+// instances/circular refs can never blow up a reply path, THEN cap the strings.
+function safeRaw(v: unknown): unknown {
+  if (v == null) return undefined;
+  try {
+    return trunc(JSON.parse(JSON.stringify(v)));
+  } catch {
+    return '[unserializable raw response]';
+  }
 }
 
 export function record(ev: Omit<TraceEvent, 'id' | 'ts'>): void {
@@ -58,6 +77,7 @@ export function record(ev: Omit<TraceEvent, 'id' | 'ts'>): void {
     messages: ev.messages ? trunc(ev.messages) : undefined,
     response: ev.response != null ? (trunc(ev.response) as string) : ev.response,
     detail: ev.detail ? (trunc(ev.detail) as Record<string, unknown>) : undefined,
+    raw: safeRaw(ev.raw),
   };
   buffer.push(event);
   if (buffer.length > CAP) buffer.splice(0, buffer.length - CAP);

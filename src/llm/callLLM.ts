@@ -123,8 +123,11 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   let toolCalls: LlmResult['toolCalls'] = [];
   // Accumulate usage across pause_turn continuations (web_search), each leg billed separately.
   const usage = { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 };
+  // Every wire response leg, verbatim — diagnostics-only (the /dashboard "raw" view).
+  const rawLegs: unknown[] = [];
 
   for (let i = 0; ; i++) {
+    rawLegs.push(resp);
     const u = resp.usage;
     if (u) {
       usage.inputTokens += u.input_tokens ?? 0;
@@ -158,6 +161,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     provider: 'anthropic',
     model,
     usage,
+    raw: rawLegs.length === 1 ? rawLegs[0] : rawLegs,
   };
 }
 
@@ -193,6 +197,7 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
     usage: u
       ? { inputTokens: u.prompt_tokens ?? 0, outputTokens: u.completion_tokens ?? 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
       : undefined,
+    raw: resp,
   };
 }
 
@@ -242,6 +247,7 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
     provider: result.provider, model: result.model,
     system: req.system, messages: req.messages,
     response: result.text, toolCalls: result.toolCalls.map(t => ({ name: t.name, input: t.input })),
+    raw: result.raw,
     latencyMs: Date.now() - start,
   });
   // Persist token usage for analytics (per-call, bound to the phone number via trace.handle).

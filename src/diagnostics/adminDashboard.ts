@@ -538,10 +538,11 @@ function renderDetail(){
     + (ev.taskId?'<span>task <b>'+esc(String(ev.taskId).slice(0,12))+'</b></span>':'')
     + '</div>';
   var body = kv
-    + section('response (received)', ev.response, true)
+    + (ev.raw!=null?section('RAW response (wire, unparsed)', ev.raw, true):'')
+    + section(ev.raw!=null?'response text (extracted from raw)':'response (received)', ev.response, ev.raw==null)
     + section('messages (sent)', ev.messages, false)
     + section('system prompt', ev.system, false)
-    + (ev.toolCalls&&ev.toolCalls.length?section('tool calls', ev.toolCalls, true):'')
+    + (ev.toolCalls&&ev.toolCalls.length?section('tool calls (parsed)', ev.toolCalls, false):'')
     + (ev.detail?section('detail', ev.detail, true):'');
   var el = document.getElementById('dbody');
   el.innerHTML = body || '<div class="kv">no payload</div>';
