@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAtomicFacts, checkGrounding } from './fidelity.js';
+import { extractAtomicFacts, checkGrounding, groundOrDowngrade } from './fidelity.js';
 
 // checkGrounding is the deterministic Layer 1; groundOrDowngrade's Layer 2 needs the LLM, so the
 // unit tests target Layer 1 (the always-on guarantee). FIDELITY_ENFORCE defaults to 'all'.
@@ -123,6 +123,63 @@ test('phone number not in corpus is suppressed; matching one grounds', () => {
 test('a summary with no hard facts is never suppressed', () => {
   const r = checkGrounding('ANSWER: the inspection contingency lets the buyer walk after the inspection.', '', '');
   assert.equal(r.ok, true);
+});
+
+test('day-first RFC-2822 corpus dates ground a month-first summary date', () => {
+  // Gmail headers are day-first ("Mon, 28 Jun 2026") — before the day-first branch existed the
+  // corpus contributed ZERO dates and every date Ops stated was ungroundable.
+  const corpus = 'TOOL read_email RESULT:\nDate: Mon, 28 Jun 2026 09:14:22 -0500';
+  assert.equal(checkGrounding('ANSWER: he wrote on Jun 28, 2026.', corpus, '').ok, true);
+  // No-year variant matches on month-day.
+  assert.equal(checkGrounding('ANSWER: he wrote on Jun 28.', corpus, '').ok, true);
+});
+
+test('day-first corpus dates are not mis-parsed month-first ("28 Jun 2026" is not June 20)', () => {
+  const corpus = 'TOOL read_email RESULT:\nDate: Sun, 28 Jun 2026 09:14:22 -0500';
+  const r = checkGrounding('ANSWER: he wrote on Jun 20, 2026.', corpus, '');
+  assert.ok(r.ungrounded.some(f => f.family === 'date'), '"28 Jun 2026" must not ground June 20');
+});
+
+test('THE TOM REYNOLDS BUG: grounded answer with citation dates in SOURCE is not suppressed', async () => {
+  // Production incident: the SOURCE line's dates ("Jun 28, 2026") could not ground against the
+  // Gmail corpus's RFC-2822 headers, and grounding ran over the WHOLE scaffolded text — so a fully
+  // grounded phone/email answer was downgraded to NO RESULT and the Composer asked a steering
+  // question instead of relaying the number.
+  const summary = [
+    "ANSWER: Tom Reynolds's phone number is (512) 555-7788.",
+    'His email is puzzlyvault@gmail.com.',
+    'Found in his signature on the Pine St inspection thread.',
+    'SOURCE: Gmail thread "the Pine St inspection" — Tom Reynolds emails dated Jun 28, 2026 and Jul 1, 2026',
+    "FLAGS: Phone appears twice in Tom's email signature.",
+    'No separate saved contact card surfaced in the results.',
+    'Confidence high on the phone number.',
+  ].join('\n');
+  const corpus = [
+    'TOOL search_deal_emails RESULT:',
+    'thread: the Pine St inspection',
+    'From: Tom Reynolds <puzzlyvault@gmail.com>',
+    'Date: Sun, 28 Jun 2026 09:14:22 -0500',
+    'Date: Wed, 1 Jul 2026 16:03:11 -0500',
+    'Tom Reynolds | (512) 555-7788',
+  ].join('\n');
+  const g = await groundOrDowngrade(summary, corpus, "what's Tom's phone number", { enforce: true, useLayer2: false });
+  assert.equal(g.downgraded, false, `wrongly suppressed: ${JSON.stringify(g.report.ungrounded)}`);
+  assert.equal(g.summary, summary);
+});
+
+test('an ungroundable date in SOURCE/FLAGS never vetoes a grounded ANSWER', async () => {
+  const summary = 'ANSWER: earnest money is $7,500.\nSOURCE: contract addendum dated Feb 14, 2026\nFLAGS: none';
+  const corpus = 'TOOL get_deal_facts RESULT:\n{"earnest_money_amount":7500}';
+  const g = await groundOrDowngrade(summary, corpus, '', { enforce: true, useLayer2: false });
+  assert.equal(g.downgraded, false, `citation metadata suppressed the answer: ${JSON.stringify(g.report.ungrounded)}`);
+});
+
+test('a fabricated phone in the ANSWER section still suppresses (scoping did not weaken the backstop)', async () => {
+  const summary = 'ANSWER: call him at (512) 555-0000.\nSOURCE: Gmail\nFLAGS: none';
+  const corpus = 'TOOL search_deal_emails RESULT:\nTom Reynolds | (512) 555-7788';
+  const g = await groundOrDowngrade(summary, corpus, '', { enforce: true, useLayer2: false });
+  assert.equal(g.downgraded, true);
+  assert.ok(g.summary.startsWith('NO RESULT:'));
 });
 
 test('FIDELITY_ENFORCE=hard excludes names from suppression', () => {

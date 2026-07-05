@@ -58,8 +58,10 @@ const MONTHS: Record<string, string> = {
 // the word branch constrained to REAL month names — a generic [A-Za-z]{3,9} branch listed first
 // used to swallow the word before a slash date ("closing 7/4/2026" matched as "closing 7"), so
 // numeric dates were never extracted at all (fabrications unchecked AND real dates ungroundable).
+// Day-first branch covers RFC-2822 email headers ("Mon, 28 Jun 2026") — without it Gmail tool
+// output contributed ZERO corpus dates, so any date Ops stated was ungroundable by Layer 1.
 const MONTH_ALT = Object.keys(MONTHS).sort((a, b) => b.length - a.length).join('|');
-const DATE_RE_SRC = `\\b(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}|(?:${MONTH_ALT})\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?)\\b`;
+const DATE_RE_SRC = `\\b(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}|\\d{1,2}(?:st|nd|rd|th)?\\s+(?:${MONTH_ALT})\\.?(?:,?\\s+\\d{4})?|(?:${MONTH_ALT})\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?)\\b`;
 
 const STREET_TYPES = 'St|Street|Ave|Avenue|Blvd|Boulevard|Rd|Road|Ln|Lane|Dr|Drive|Ct|Court|Pl|Place|Way|Cir|Circle|Ter|Terrace|Hwy|Highway|Pkwy|Parkway|Trl|Trail|Loop|Pike|Row';
 
@@ -124,8 +126,16 @@ function corpusPhoneSet(text: string): Set<string> {
 
 /** Parse a date token to { iso: 'YYYY-MM-DD'|null, md: 'MM-DD'|null }. Handles month-name and numeric. */
 function parseDate(raw: string): { iso: string | null; md: string | null } | null {
+  // Day-first form: "28 Jun 2026" / "1 July" (RFC-2822 email headers). MUST run before the
+  // month-first branch: on "28 Jun 2026" that branch matches at "Jun 2026" and reads June 20.
+  let m = raw.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?/);
+  if (m && MONTHS[m[2].toLowerCase()]) {
+    const mm = MONTHS[m[2].toLowerCase()];
+    const dd = m[1].padStart(2, '0');
+    return { iso: m[3] ? `${m[3]}-${mm}-${dd}` : null, md: `${mm}-${dd}` };
+  }
   // Month-name form: "July 21, 2026" / "Jul 21 2026" / "July 21"
-  let m = raw.match(/\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?/);
+  m = raw.match(/\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?/);
   if (m && MONTHS[m[1].toLowerCase()]) {
     const mm = MONTHS[m[1].toLowerCase()];
     const dd = m[2].padStart(2, '0');
@@ -318,6 +328,15 @@ export interface GroundResult {
   report: GroundingReport;
 }
 
+/** The ANSWER section of an Ops summary — everything before the first SOURCE:/FLAGS: line.
+ *  Hard grounding gates only what the Composer is asked to relay; SOURCE/FLAGS are Ops's own
+ *  citation metadata (stripped on the send path by stripOpsScaffolding), and a citation date the
+ *  corpus states in another format must not veto a fully grounded answer. */
+function answerSection(summary: string): string {
+  const head = summary.split(/^\s*(?:SOURCE|FLAGS)\s*:/im)[0];
+  return head.trim().length >= 3 ? head : summary;
+}
+
 /**
  * Verify the summary against the tool corpus and, if an enforced fact is ungrounded, downgrade the
  * whole answer to a NO RESULT: (classifyResult in the orchestrator routes that to the honest miss
@@ -338,7 +357,16 @@ export async function groundOrDowngrade(
     return { summary, downgraded: false, report: { ok: true, ungrounded: [], softUngrounded: [], checkedFamilies: { currency: 0, date: 0, phone: 0, email: 0, address: 0, name: 0, identifier: 0 } } };
   }
 
-  const report = checkGrounding(summary, corpus, softGround);
+  // Enforce on the ANSWER section only; SOURCE/FLAGS facts are checked but can never suppress.
+  const answer = answerSection(trimmed);
+  const report = checkGrounding(answer, corpus, softGround);
+  if (answer !== trimmed) {
+    const meta = checkGrounding(trimmed.slice(answer.length), corpus, softGround);
+    const metaMisses = [...meta.ungrounded, ...meta.softUngrounded];
+    if (metaMisses.length) {
+      console.warn(`[fidelity]${opts.label ? ` ${opts.label}` : ''} citation-ungrounded (SOURCE/FLAGS, logged only): ${metaMisses.map(f => `${f.family}:${f.raw}`).join(', ')}`);
+    }
+  }
 
   // Log soft (non-enforced) misses always — telemetry for tuning the name family especially.
   if (report.softUngrounded.length) {

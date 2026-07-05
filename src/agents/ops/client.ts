@@ -3,6 +3,7 @@ import { fetchImageAsDataUrl } from '../../llm/inlineImages.js';
 import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
+import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import type { OpsTask, OpsResult } from '../types.js';
@@ -107,6 +108,20 @@ export async function runTask(task: OpsTask, onProgress?: (msg: string, key?: st
       enforce: enforceGroundingForKind(task.kind) || task.forceGrounding === true,
       label: `${task.kind}:${task.id}`,
     });
+    // A suppressed answer routes to the Composer's miss beat, which reads as "found nothing" —
+    // record WHY in the turn trace so the dashboard doesn't show a silent, inexplicable miss.
+    if (g.report.ungrounded.length) {
+      record({
+        type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+        label: g.downgraded ? 'ops:fidelity-suppressed' : 'ops:fidelity-flagged',
+        detail: {
+          downgraded: g.downgraded,
+          ungrounded: g.report.ungrounded.map(f => `${f.family}: ${f.raw}`),
+          softUngrounded: g.report.softUngrounded.map(f => `${f.family}: ${f.raw}`),
+          withheldSummary: text,
+        },
+      });
+    }
     return { taskId: task.id, kind: task.kind, status: 'ok', summary: g.summary };
   };
 
