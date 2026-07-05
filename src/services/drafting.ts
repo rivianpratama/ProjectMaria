@@ -57,7 +57,6 @@ Return the draft as: first line "Subject: <subject>", then a blank line, then th
   try {
     const res = await callLLM({
       role: 'ops',
-      maxTokens: 1024,
       system,
       messages: [{ role: 'user', content: `Instructions from the user: ${args.instructions}${contextBlock ? `\n\nDeal context:${contextBlock}` : ''}` }],
     });

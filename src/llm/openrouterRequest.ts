@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
-import { MODELS, MAX_TOKENS } from './models.js';
+import { MODELS, MAX_TOKENS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
+import type { EffortLevel } from './models.js';
 import type { LlmRequest, LlmContentBlock, LlmToolDef } from './types.js';
 
 // Pure OpenRouter request-shaping — no SDK client, no I/O, so it's unit-testable without keys.
@@ -66,13 +67,25 @@ export function hasNativeMedia(req: LlmRequest): boolean {
     Array.isArray(m.content) && m.content.some(b => b.type === 'audio' || b.type === 'video'));
 }
 
-/** OpenRouter create-params plus the non-SDK body field `plugins` (file-parser). */
+/** OpenRouter create-params plus the non-SDK body fields `plugins` (file-parser) + `reasoning`. */
 export type OpenRouterParams =
-  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[] };
+  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[]; reasoning?: unknown };
+
+// OpenRouter's unified `reasoning` param caps at effort 'high' (no xhigh/max/adaptive) — map down.
+function toOpenRouterEffort(effort: EffortLevel | null): 'low' | 'medium' | 'high' | null {
+  if (!effort) return null;
+  return effort === 'low' ? 'low' : effort === 'medium' ? 'medium' : 'high';
+}
 
 export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
-  if (req.system) messages.push({ role: 'system', content: req.system });
+  if (req.system) {
+    // Cache the stable system prefix for opted-in roles via Anthropic-through-OpenRouter cache_control
+    // passthrough (harmlessly ignored by non-Anthropic experiment models). Others send a plain string.
+    messages.push(CACHE_SYSTEM[req.role]
+      ? { role: 'system', content: [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } }] } as unknown as OpenAI.Chat.Completions.ChatCompletionMessageParam
+      : { role: 'system', content: req.system });
+  }
   for (const m of req.messages) {
     messages.push({ role: m.role, content: toOpenRouterContent(m.content) } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
   }
@@ -91,7 +104,14 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
     messages,
   };
-  if (req.temperature !== undefined) params.temperature = req.temperature;
+  const temp = req.temperature ?? TEMPERATURE[req.role] ?? undefined;
+  if (temp !== undefined) params.temperature = temp;
+  // Reasoning (adaptive thinking / effort) for opted-in roles. OpenRouter is the experiment lane, so
+  // send it whenever configured and let the chosen model honor it (effort capped to 'high' above).
+  const orEffort = toOpenRouterEffort(EFFORT[req.role]);
+  if (THINKING[req.role] || orEffort) {
+    params.reasoning = { enabled: true, ...(orEffort ? { effort: orEffort } : {}) };
+  }
   if (tools.length) params.tools = tools;
   // Only attach the parser when a PDF is actually present, so plain-text calls stay unaffected.
   if (hasDocument(req)) params.plugins = [{ id: 'file-parser', pdf: { engine: OPENROUTER_PDF_ENGINE } }];

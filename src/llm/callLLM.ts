@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { MODELS, MAX_TOKENS, PROVIDERS } from './models.js';
+import { MODELS, MAX_TOKENS, PROVIDERS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import { buildOpenRouterParams, hasDocument, hasNativeMedia } from './openrouterRequest.js';
 import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
@@ -61,14 +61,37 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     content: toAnthropicContent(m.content),
   }));
 
+  // Per-role tuning (Ops opts in; see models.ts). Adaptive thinking + effort raise accuracy on the
+  // multi-step tool loop; caching the stable system prefix cuts the repeated cost across steps.
+  const thinking = THINKING[req.role];
+  const effort = EFFORT[req.role];
+  const temp = req.temperature ?? TEMPERATURE[req.role] ?? undefined;
+  // temperature and extended thinking are mutually exclusive on Claude 4.x (the API 400s). When
+  // thinking is on, drop temperature and warn so a misconfig is visible.
+  const sendTemp = temp !== undefined && !thinking;
+  if (temp !== undefined && thinking) {
+    console.warn(`[llm] ${req.role}: temperature ignored — mutually exclusive with adaptive thinking on Claude 4.x (set thinking off to use it)`);
+  }
+  // Cache the large, stable system prefix for opted-in roles: pass system as a text block carrying
+  // cache_control instead of a bare string. Sub-4096-token prefixes silently won't cache (no error).
+  const systemParam = req.system
+    ? (CACHE_SYSTEM[req.role]
+        ? [{ type: 'text' as const, text: req.system, cache_control: { type: 'ephemeral' as const } }]
+        : req.system)
+    : undefined;
+
+  // SDK 0.39 doesn't type adaptive thinking or output_config; cast the whole params bag (same
+  // precedent as the web_search tool + pause_turn casts elsewhere in this file).
   const create = () => anthropic.messages.create({
     model,
     max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
-    ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-    ...(req.system ? { system: req.system } : {}),
+    ...(sendTemp ? { temperature: temp } : {}),
+    ...(systemParam !== undefined ? { system: systemParam } : {}),
+    ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
+    ...(effort ? { output_config: { effort } } : {}),
     ...(tools.length ? { tools } : {}),
     messages,
-  });
+  } as unknown as Anthropic.MessageCreateParamsNonStreaming);
 
   let resp = await create();
   const textParts: string[] = [];

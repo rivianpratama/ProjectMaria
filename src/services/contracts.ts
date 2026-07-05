@@ -93,7 +93,6 @@ export async function extractContractFacts(args: {
   try {
     const res = await callLLM({
       role: 'ops',
-      maxTokens: 2048,
       messages: [{
         role: 'user',
         content: [

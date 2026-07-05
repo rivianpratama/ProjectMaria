@@ -78,7 +78,7 @@ export async function runTask(task: OpsTask, onProgress?: (msg: string, key?: st
       ...imageBlocks,
     ];
     try {
-      const res = await callLLM({ role: 'ops', system: loadContext('ops'), maxTokens: 1024, messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
+      const res = await callLLM({ role: 'ops', system: loadContext('ops'), messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
       return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'could not read the photo' };
     } catch (err) {
       console.error('[ops] vision_escalation failed', err);

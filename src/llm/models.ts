@@ -11,7 +11,7 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   },
   ops: {
     anthropic: process.env.OPS_MODEL || 'claude-opus-4-8',
-    openrouter: process.env.OPS_MODEL_OPENROUTER || 'anthropic/claude-opus-4',
+    openrouter: process.env.OPS_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
   },
   classify: {
     anthropic: process.env.CLASSIFY_MODEL || 'claude-haiku-4-5',
@@ -63,13 +63,74 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // ~10–20 tokens per bubble over the old plain-`---` format. jsonrepair rescues a truncated reply,
   // but budget headroom is cheaper than relying on the repair path.
   convo: 1280,
-  ops: 4096, // unchanged — Ops stays plain-text ANSWER/SOURCE/FLAGS (agent-to-agent), not JSON bubbles
+  ops: Number(process.env.OPS_MAX_TOKENS) || 16000, // budgets adaptive thinking + the plain-text ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS)
   classify: 20,
   autonome: 512,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
   convo_mm: 1280, // same tier as convo — short chat replies
   reanalyze: 8, // one word: YES / NO
   fallfirm: 512, // a short voiced failure/confirmation envelope — a handful of bubbles at most
+};
+
+// ── Per-role reasoning / caching / sampling tuning ──────────────────────────
+// Only the Ops research tier opts in: it's the accuracy-first, multi-step tool loop where adaptive
+// thinking + reasoning effort + a cached system prefix actually pay off. Every other role runs a
+// Haiku/Sonnet voicer or a micro-classifier where `effort` would 400 (Haiku 4.5) or just add latency,
+// so they stay hard-off. Only the `ops` slots read env — a stray <ROLE>_* var can't arm another role.
+// All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+function parseThinking(raw: string | undefined, fallback: boolean): boolean {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === '') return fallback;
+  if (['adaptive', 'on', 'true', '1', 'enabled', 'yes'].includes(v)) return true;
+  if (['off', 'false', '0', 'disabled', 'no'].includes(v)) return false;
+  console.warn(`[llm] OPS_THINKING="${raw}" invalid — using ${fallback ? 'adaptive' : 'off'}`);
+  return fallback;
+}
+function parseEffort(raw: string | undefined, fallback: EffortLevel | null): EffortLevel | null {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === '') return fallback;
+  if (v === 'none' || v === 'off') return null;
+  if (['low', 'medium', 'high', 'xhigh', 'max'].includes(v)) return v as EffortLevel;
+  console.warn(`[llm] OPS_EFFORT="${raw}" invalid — using ${fallback ?? 'none'}`);
+  return fallback;
+}
+function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  const v = (raw || '').trim().toLowerCase();
+  if (v === '') return fallback;
+  return ['true', '1', 'on', 'yes'].includes(v);
+}
+function parseTemp(raw: string | undefined, fallback: number | null): number | null {
+  const v = (raw || '').trim();
+  if (v === '') return fallback;
+  const n = Number(v);
+  if (Number.isFinite(n)) return n;
+  console.warn(`[llm] OPS_TEMPERATURE="${raw}" is not a number — ignoring`);
+  return fallback;
+}
+
+/** Adaptive extended thinking, per role. Ops only (env: OPS_THINKING). */
+export const THINKING: Record<LlmRole, boolean> = {
+  convo: false, ops: parseThinking(process.env.OPS_THINKING, true), classify: false,
+  autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
+};
+/** Reasoning effort, per role. Ops only (env: OPS_EFFORT). null = don't send the param. */
+export const EFFORT: Record<LlmRole, EffortLevel | null> = {
+  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'), classify: null,
+  autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
+};
+/** Cache the large, stable system prefix, per role. Ops only (env: OPS_CACHE_SYSTEM). */
+export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
+  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true), classify: false,
+  autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
+};
+/** Sampling temperature, per role. Ops only (env: OPS_TEMPERATURE). null = don't send it.
+ *  NOTE: temperature and extended thinking are mutually exclusive on Claude 4.x — the Anthropic path
+ *  drops temperature when thinking is on (set OPS_THINKING=off to use it there). */
+export const TEMPERATURE: Record<LlmRole, number | null> = {
+  convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null), classify: null,
+  autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing

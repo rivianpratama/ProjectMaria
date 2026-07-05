@@ -117,3 +117,38 @@ test('reanalyze role resolves to its OpenRouter (DeepSeek) model + tiny max_toke
   assert.equal(params.max_tokens, MAX_TOKENS.reanalyze);
   assert.equal(MAX_TOKENS.reanalyze, 8);
 });
+
+// ── Ops tuning on the OpenRouter path (assumes default env: thinking on, effort xhigh, cache on) ──
+
+test('ops system prompt is sent as a cache_control content block (prompt caching)', () => {
+  const req: LlmRequest = { role: 'ops', system: 'ops ctx', messages: [{ role: 'user', content: 'hi' }] };
+  const msgs = buildOpenRouterParams(req).messages as Any[];
+  assert.equal(msgs[0].role, 'system');
+  assert.ok(Array.isArray(msgs[0].content), 'system content is a block array, not a bare string');
+  assert.equal(msgs[0].content[0].type, 'text');
+  assert.equal(msgs[0].content[0].text, 'ops ctx');
+  assert.equal(msgs[0].content[0].cache_control.type, 'ephemeral');
+});
+
+test('ops params carry reasoning; effort is capped to OpenRouter high (xhigh default maps down)', () => {
+  const params = buildOpenRouterParams({ role: 'ops', messages: [{ role: 'user', content: 'x' }] }) as Any;
+  assert.ok(params.reasoning, 'reasoning is set for the ops role');
+  assert.equal(params.reasoning.enabled, true);
+  assert.equal(params.reasoning.effort, 'high');
+});
+
+test('ops max_tokens defaults from the role table (env-overridable via OPS_MAX_TOKENS)', () => {
+  const params = buildOpenRouterParams({ role: 'ops', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.max_tokens, MAX_TOKENS.ops);
+});
+
+test('temperature passes through on the OpenRouter path when set', () => {
+  const params = buildOpenRouterParams({ role: 'ops', temperature: 0.4, messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.temperature, 0.4);
+});
+
+test('non-opted-in roles carry no reasoning and keep a plain-string system', () => {
+  const params = buildOpenRouterParams({ role: 'convo', system: 'sys', messages: [{ role: 'user', content: 'x' }] }) as Any;
+  assert.equal(params.reasoning, undefined);
+  assert.equal(params.messages[0].content, 'sys');
+});
