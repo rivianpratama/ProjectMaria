@@ -18,7 +18,7 @@ import { stripReplyTag } from '../../state/replyThreading.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
-import { holdingFloor, STILL_ON_IT, GMAIL_CONNECT_PROMPT } from '../fallfirm/floor.js';
+import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import type { LlmResult, LlmMessage } from '../../llm/types.js';
 import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
 
@@ -530,9 +530,9 @@ export async function processConvoResult(args: {
   let textResponse = textParts.length ? textParts.join('\n') : null;
   // Instant reassurances (a delegation/dup holding line, the consent prompt) precede a background run
   // and must go out immediately — they stay the centralized instant floor, never a Fallfirm call.
-  if (!textResponse && delegatedTask) textResponse = holdingFloor(delegatedTask.kind);
-  if (!textResponse && suppressedDuplicate) textResponse = STILL_ON_IT;
-  if (!textResponse && gmailConsentUrl) textResponse = GMAIL_CONNECT_PROMPT;
+  if (!textResponse && delegatedTask) textResponse = await voiceInstant({ kind: 'holding', taskKind: delegatedTask.kind, request: delegatedTask.request, addressHint: delegatedTask.addressHint, dealHint: delegatedTask.dealHint }, chatId, handle ?? '');
+  if (!textResponse && suppressedDuplicate) textResponse = await voiceInstant({ kind: 'still_on_it', request: textToSend }, chatId, handle ?? '');
+  if (!textResponse && gmailConsentUrl) textResponse = await voiceInstant({ kind: 'gmail_connect', request: textToSend }, chatId, handle ?? '');
   // Tool-outcome confirmations the model didn't voice itself: Fallfirm voices them in Maria's tone.
   if (!textResponse && scheduleConfirmation) textResponse = await voiceOutcome(scheduleConfirmation, chatId, handle);
   if (!textResponse && disconnectConfirmation) textResponse = await voiceOutcome(disconnectConfirmation, chatId, handle);

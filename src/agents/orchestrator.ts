@@ -13,7 +13,8 @@ import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
 import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
 import { voiceOutcome } from './fallfirm/client.js';
-import { LONG_WAIT_HEARTBEAT, type Outcome } from './fallfirm/floor.js';
+import { type Outcome } from './fallfirm/floor.js';
+import { voiceInstant } from './fallfirm/voiceInstant.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
@@ -292,22 +293,28 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   const MAX_PROGRESS_PINGS = 2; // a reassurance or two, never a running log of every tool
   let lastPingAt = 0;
   let pingCount = 0;
+  // Dedup key defaults to the rendered text, but callers with a varied phrase pool (runTask's milestone
+  // pings) pass the stable underlying key (the tool name) so picking a different-sounding variant each
+  // time still suppresses a genuine repeat of the SAME milestone within one run.
   const sentPings = new Set<string>();
-  const ping = (msg: string): void => {
+  const ping = (msg: string, key: string = msg): void => {
     if (settled) return;
     const now = Date.now();
     if (now - taskStart < PROGRESS_QUIET_MS) return;   // not long enough yet — the holding text stands
     if (pingCount >= MAX_PROGRESS_PINGS) return;        // cap the total, never narrate the whole run
     if (now - lastPingAt < PROGRESS_GAP_MS) return;     // space them out
-    if (sentPings.has(msg)) return;                     // never repeat a phrase (kills the duplicate)
-    sentPings.add(msg);
+    if (sentPings.has(key)) return;                     // never repeat a milestone (kills the duplicate)
+    sentPings.add(key);
     lastPingAt = now;
     pingCount++;
     void sendFollowUp(task.chatId, msg, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
   };
   // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
   // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate above.
-  const heartbeat = setTimeout(() => ping(LONG_WAIT_HEARTBEAT), PROGRESS_QUIET_MS);
+  const heartbeat = setTimeout(() => {
+    void voiceInstant({ kind: 'heartbeat', request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle)
+      .then(text => ping(text, 'heartbeat'));
+  }, PROGRESS_QUIET_MS);
   (heartbeat as { unref?: () => void }).unref?.();
   const stopPings = () => { settled = true; clearTimeout(heartbeat); };
 

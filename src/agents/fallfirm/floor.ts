@@ -8,6 +8,7 @@
 // through voiceOutcome() instead. Output is the legacy `\n---\n` bubble wire format the send path
 // consumes; the per-bubble guardrails (redactInternalTools / stripOpsScaffolding) still run downstream.
 
+import { pick } from '../textVariants.js';
 import type { TaskKind } from '../types.js';
 
 /** What happened, from the user's point of view — the thing Fallfirm (or this floor) must relay. */
@@ -52,31 +53,78 @@ export function fallfirmFloor(o: Outcome): string {
 // writes one), or mid-run. Unlike a failure/confirmation, they precede a background Ops run and must
 // go out immediately, so — like the long-wait heartbeat — they are NOT routed through Fallfirm's model
 // call (that latency would defeat the reassurance). Centralized here so no instant copy is scattered.
+//
+// Every line below is a small POOL, not a single string — one hardcoded phrase repeated verbatim
+// across a conversation reads like a bot. `pick()` (textVariants.ts) picks a variant at random each
+// call; nobody awaits or persists which ones already fired, so this stays a synchronous, zero-latency
+// lookup, same as before.
 
-const HOLDING: Partial<Record<TaskKind, string>> = {
-  dealmachine: 'checking property records, one sec',
-  contract_intel: 'finding that contract, one sec',
-  pipeline_view: 'pulling your pipeline, one sec',
-  party_map: "checking who's on the deal, one sec",
-  contact_enrich: 'looking that up, one sec',
-  email_draft: 'drafting that now',
-  client_history: 'pulling their history, one sec',
-  vision_escalation: 'taking a closer look at that photo',
+const HOLDING: Partial<Record<TaskKind, readonly string[]>> = {
+  dealmachine: ['checking property records, one sec', 'pulling property records now', 'digging into the records, hang on'],
+  contract_intel: ['finding that contract, one sec', 'pulling up the contract now', 'digging through the contract, hang on'],
+  pipeline_view: ['pulling your pipeline, one sec', 'checking your pipeline now', 'running through your deals, hang on'],
+  party_map: ["checking who's on the deal, one sec", "sorting out who's on this, hang on", 'pulling up the parties now'],
+  contact_enrich: ['looking that up, one sec', 'checking into that now', 'digging that up, hang on'],
+  email_draft: ['drafting that now', 'writing that up now', 'putting that draft together'],
+  client_history: ['pulling their history, one sec', 'checking their history now', 'looking back through their file, hang on'],
+  vision_escalation: ['taking a closer look at that photo', 'zooming in on that photo', 'giving that photo a closer look'],
 };
+
+const HOLDING_DEFAULT: readonly string[] = ['on it, give me a sec', 'on it, one sec', 'give me a sec on that'];
 
 /** Instant holding line when the model delegated without writing one. */
 export function holdingFloor(kind: TaskKind): string {
-  return HOLDING[kind] ?? 'on it, give me a sec';
+  return pick(HOLDING[kind] ?? HOLDING_DEFAULT);
 }
 
+const STILL_ON_IT_POOL: readonly string[] = ['still on that, hang tight', 'still working on that one', 'still on it, one sec more'];
+
 /** Instant "still working" reassurance when a duplicate delegation was suppressed (nothing new to pull). */
-export const STILL_ON_IT = 'still on that, hang tight';
+export function stillOnItText(): string {
+  return pick(STILL_ON_IT_POOL);
+}
+
+const GMAIL_CONNECT_POOL: readonly string[] = [
+  'tap the link to connect your gmail (read-only) and i can dig in',
+  'connect your gmail there, read-only, and i can get into it',
+  "that link connects your gmail, read-only — then i'm in",
+];
 
 /** Instant prompt when a consent link was generated but the model wrote no text of its own. */
-export const GMAIL_CONNECT_PROMPT = 'tap the link to connect your gmail (read-only) and i can dig in';
+export function gmailConnectPrompt(): string {
+  return pick(GMAIL_CONNECT_POOL);
+}
 
-/** The one long-wait heartbeat, fired by a timer mid-Ops-run (progress, not a failure/confirmation). */
-export const LONG_WAIT_HEARTBEAT = "still on it — this one's a bigger pull";
+// Plain, no-context heartbeat variants — used when the task carries no address/deal hint, or on the
+// (roughly 40%) rolls that skip the hint even when one's available, so leaning on the hint never
+// becomes its own predictable pattern.
+const HEARTBEAT_GENERIC: readonly string[] = [
+  "still on it — this one's a bigger pull",
+  "still digging, this one's taking a bit longer",
+  "not done yet, there's more to this one than usual",
+  'still working through it, hang tight',
+  "give me a bit more, this one's got some layers",
+];
+
+// Hint-aware variants — used when the task names an address/deal, so the reassurance names the
+// actual thing it's stuck on instead of a generic "it".
+const HEARTBEAT_WITH_HINT: readonly ((hint: string) => string)[] = [
+  hint => `still digging on ${hint} — bigger pull than usual`,
+  hint => `${hint}'s turning out to be a bigger pull`,
+  hint => `still on ${hint}, taking a little longer than usual`,
+  hint => `more to dig through on ${hint} than i expected`,
+];
+
+interface HeartbeatHint { addressHint?: string; dealHint?: string }
+
+/** The one long-wait heartbeat, fired by a timer mid-Ops-run (progress, not a failure/confirmation).
+ *  Picks a fresh variant each call, and leans on the task's address/deal hint when there is one so
+ *  it names what it's actually stuck on instead of reading as one fixed canned line. */
+export function heartbeatText(task?: HeartbeatHint): string {
+  const hint = task?.addressHint || task?.dealHint;
+  if (hint && Math.random() < 0.6) return pick(HEARTBEAT_WITH_HINT)(hint);
+  return pick(HEARTBEAT_GENERIC);
+}
 
 /** Label floor for the whimsical text that accompanies an iMessage effect, when the tiny classifier
  *  that writes it fails. Mostly the effect's own name — no model turn worth spending on the fallback. */

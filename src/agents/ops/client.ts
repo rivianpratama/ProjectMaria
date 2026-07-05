@@ -4,6 +4,7 @@ import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import type { OpsTask, OpsResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 
@@ -43,26 +44,19 @@ function buildTaskPrompt(task: OpsTask): string {
   ].join('\n');
 }
 
-// Human-facing progress phrases per tool, for the "still working" pings. Only tools worth a beat;
-// the caller rate-limits, so listing several is fine. Nothing here ever names internal machinery.
-const PROGRESS_PHRASE: Record<string, string> = {
-  list_all_deals: 'pulling up all your deals',
-  pipeline_deadline_sweep: 'checking deadlines across your deals',
-  pipeline_closing_week: 'seeing what\'s closing',
-  pipeline_open_contingencies: 'checking open contingencies',
-  pipeline_stalled: 'scanning for anything gone quiet',
-  search_deal_emails: 'searching your inbox',
-  read_email: 'reading through the emails',
-  extract_contract_facts: 'reading the contract',
-  assemble_party_map: 'mapping who\'s on the deal',
-  client_history: 'pulling their history',
-  lookup_property: 'looking up the property',
-  dealmachine_request: 'pulling the property records',
-};
+// Tools worth sending a mid-run progress beat for. The caller rate-limits so listing broadly is fine;
+// only tools the user would notice (a real data pull, not a tiny internal lookup) are included.
+const PROGRESS_PHRASE_TOOLS = new Set([
+  'list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies',
+  'pipeline_stalled', 'search_deal_emails', 'read_email', 'extract_contract_facts',
+  'assemble_party_map', 'client_history', 'lookup_property', 'dealmachine_request',
+]);
 
 /** Execute one delegated task end to end. Plain-text tool threading keeps the loop provider-agnostic.
- *  @param onProgress optional milestone callback ("checking your deals…") for long-run "still working" pings. */
-export async function runTask(task: OpsTask, onProgress?: (msg: string) => void): Promise<OpsResult> {
+ *  @param onProgress optional milestone callback ("checking your deals…") for long-run "still working" pings.
+ *  The second arg is a stable dedupe key (the tool name) so the caller can suppress a repeat of the
+ *  SAME milestone even though the picked phrase varies each time. */
+export async function runTask(task: OpsTask, onProgress?: (msg: string, key?: string) => void): Promise<OpsResult> {
   // Vision escalation: no tools, just re-examine the image(s) with Opus.
   if (task.kind === 'vision_escalation') {
     // Inline the images up front. Messaging-CDN URLs (Linq) expire quickly and aren't reliably
@@ -149,8 +143,11 @@ export async function runTask(task: OpsTask, onProgress?: (msg: string) => void)
       const lines: string[] = [];
       for (const call of res.toolCalls) {
         if (ENUM_TOOLS.has(call.name)) enumerated = true;
-        const phrase = PROGRESS_PHRASE[call.name];
-        if (phrase) onProgress?.(phrase);
+        if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) {
+          const cb = onProgress;
+          void voiceInstant({ kind: 'progress', toolName: call.name, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle)
+            .then(phrase => cb(phrase, call.name));
+        }
         const outcome = await runOpsTool(call.name, call.input, task);
         if (outcome.needsAuth) {
           return { taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' };
