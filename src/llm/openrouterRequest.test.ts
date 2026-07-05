@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildOpenRouterParams, toOpenRouterContent, hasDocument, hasNativeMedia } from './openrouterRequest.js';
+import { buildOpenRouterParams, toOpenRouterContent, hasDocument, hasNativeMedia, isLengthStarved } from './openrouterRequest.js';
 import { MODELS, MAX_TOKENS } from './models.js';
 import type { LlmRequest } from './types.js';
 
@@ -108,7 +108,7 @@ test('convo_mm role resolves to its OpenRouter model + max_tokens from the role 
   const params = buildOpenRouterParams({ role: 'convo_mm', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(params.model, MODELS.convo_mm.openrouter);
   assert.equal(params.max_tokens, MAX_TOKENS.convo_mm);
-  assert.equal(MAX_TOKENS.convo_mm, 2560); // budgets the toolsViaJson envelope (bubbles + written tool_calls)
+  assert.equal(MAX_TOKENS.convo_mm, 8192); // high non-binding ceiling — reasoning tokens count against max_tokens on OpenRouter
 });
 
 test('jsonBubbles adds a strict json_schema response_format + require_parameters routing', () => {
@@ -241,4 +241,22 @@ test('non-opted-in roles carry no reasoning and keep a plain-string system', () 
   const params = buildOpenRouterParams({ role: 'convo', system: 'sys', messages: [{ role: 'user', content: 'x' }] }) as Any;
   assert.equal(params.reasoning, undefined);
   assert.equal(params.messages[0].content, 'sys');
+});
+
+test('isLengthStarved: length finish with no content and no tool calls is starvation', () => {
+  assert.equal(isLengthStarved({ finish_reason: 'length', message: { content: null, tool_calls: undefined } }), true);
+  assert.equal(isLengthStarved({ finish_reason: 'length', message: { content: '', tool_calls: [] } }), true);
+});
+
+test('isLengthStarved: length finish with partial content is ordinary truncation, not starvation', () => {
+  assert.equal(isLengthStarved({ finish_reason: 'length', message: { content: 'ANSWER: partial…', tool_calls: [] } }), false);
+});
+
+test('isLengthStarved: a tool-call-only reply cut at the limit is still usable', () => {
+  assert.equal(isLengthStarved({ finish_reason: 'length', message: { content: null, tool_calls: [{ id: 't1' }] } }), false);
+});
+
+test('isLengthStarved: non-length finishes are never starvation, even with empty content', () => {
+  assert.equal(isLengthStarved({ finish_reason: 'stop', message: { content: null, tool_calls: [] } }), false);
+  assert.equal(isLengthStarved({ finish_reason: null, message: { content: null } }), false);
 });

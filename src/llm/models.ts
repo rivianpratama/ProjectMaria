@@ -62,19 +62,20 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
-  // Convo/Convo-MM headroom budgets the FULL toolsViaJson envelope: bubbles scaffolding PLUS
-  // written tool_calls, where a delegate entry carries a paragraph-length meta_prompt and ~26
-  // nullable union args (~150 tokens of key/null scaffolding per call). Worst realistic turn
-  // (12 bubbles + a delegate with a long brief + a second tool call) ≈ 1,250 tokens; output budget
-  // only costs what's generated, and a truncated envelope silently kills the action — so headroom.
-  convo: 2560,
+  // Voicer ceilings are deliberately HIGH and non-binding. On OpenRouter, reasoning models
+  // (deepseek-v4-flash) spend chain-of-thought tokens AGAINST max_tokens before any content —
+  // a "right-sized" budget (the old 512/2560) got fully eaten by reasoning (finish_reason=length,
+  // content=null) and the reply degraded to Fallfirm. Output only costs what's generated, so 8192
+  // is a runaway backstop, not a tuning knob. classify/reanalyze keep tiny caps ON PURPOSE:
+  // they're output constraints (one word), not budgets.
+  convo: 8192,
   ops: Number(process.env.OPS_MAX_TOKENS) || 16000, // budgets adaptive thinking + the plain-text ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS)
   classify: 20,
-  autonome: 512,
+  autonome: 8192,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
-  convo_mm: 2560, // same tier as convo — same tools, same envelope budget
+  convo_mm: 8192, // same tier as convo — same tools, same envelope budget
   reanalyze: 8, // one word: YES / NO
-  fallfirm: 512, // a short voiced failure/confirmation envelope — a handful of bubbles at most
+  fallfirm: 8192,
 };
 
 // ── Per-role reasoning / caching / sampling tuning ──────────────────────────

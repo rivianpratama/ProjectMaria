@@ -226,7 +226,10 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
         const res = await callLLM({
           role: 'convo',
           system,
-          maxTokens: 512, // composer replies are short; a touch over the old 400 for JSON envelope overhead
+          // No per-call token cap: the reply itself is short, but on OpenRouter the convo model is a
+          // reasoning model whose thinking tokens count against max_tokens — a tight cap here (the
+          // old 512) starved the budget on reasoning alone (finish_reason=length, content=null) and
+          // every reply degraded to Fallfirm. The role ceiling in MAX_TOKENS budgets both.
           jsonBubbles: true, // composer is tool-less; structured outputs guarantee the envelope
           messages,
           trace: { chatId, handle, taskId: result.taskId, label: 'composer' },

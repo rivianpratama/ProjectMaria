@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import { BUBBLE_ENVELOPE_SCHEMA, buildEnvelopeSchema, parseReply } from '../pipeline/bubbleJson.js';
-import { buildOpenRouterParams, hasDocument, hasNativeMedia } from './openrouterRequest.js';
+import { buildOpenRouterParams, hasDocument, hasNativeMedia, isLengthStarved } from './openrouterRequest.js';
 import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
@@ -186,6 +186,14 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   const resp = await openrouter.chat.completions.create(params);
 
   const choice = resp.choices[0];
+  // Reasoning starvation: the whole max_tokens budget went to chain-of-thought and the reply carries
+  // no content/tool call at all. Returning it as a normal result would look like an "empty reply"
+  // downstream and callers would retry with identical params (starving identically). Throw instead —
+  // a status-less error is retryable per shouldFallback, so callLLM salvages the turn on the
+  // Anthropic fallback lane, and the message lands in traces via the ERROR record path.
+  if (isLengthStarved(choice)) {
+    throw new Error(`openrouter length-starved: model=${model} max_tokens=${params.max_tokens} spent the completion budget (likely on reasoning) with no content`);
+  }
   const toolCalls: LlmResult['toolCalls'] = [];
   for (const tc of choice.message.tool_calls ?? []) {
     if (tc.type === 'function') {

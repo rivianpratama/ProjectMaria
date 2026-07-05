@@ -144,3 +144,19 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
   if (plugins.length) params.plugins = plugins;
   return params;
 }
+
+/**
+ * True when an OpenRouter reply ran out of max_tokens with NOTHING usable — the reasoning-model
+ * starvation mode: on OpenRouter, chain-of-thought tokens count against max_tokens, so a model
+ * like deepseek-v4-flash can spend the entire completion budget thinking and get cut off
+ * (finish_reason='length') before emitting a single content token or tool call. That reply is not
+ * "empty" — it's a deterministic failure the caller must treat as retryable (cross-provider
+ * fallback), or the identical retry starves identically. A 'length' finish WITH partial content is
+ * NOT starvation: that's an ordinary long-but-usable truncation.
+ */
+export function isLengthStarved(choice: {
+  finish_reason: string | null;
+  message: { content: string | null; tool_calls?: unknown[] | null };
+}): boolean {
+  return choice.finish_reason === 'length' && !choice.message.content && !choice.message.tool_calls?.length;
+}
