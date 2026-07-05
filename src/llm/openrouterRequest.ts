@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import type { EffortLevel } from './models.js';
+import { BUBBLE_ENVELOPE_SCHEMA } from '../pipeline/bubbleJson.js';
 import type { LlmRequest, LlmContentBlock, LlmToolDef } from './types.js';
 
 // Pure OpenRouter request-shaping — no SDK client, no I/O, so it's unit-testable without keys.
@@ -67,9 +68,10 @@ export function hasNativeMedia(req: LlmRequest): boolean {
     Array.isArray(m.content) && m.content.some(b => b.type === 'audio' || b.type === 'video'));
 }
 
-/** OpenRouter create-params plus the non-SDK body fields `plugins` (file-parser) + `reasoning`. */
+/** OpenRouter create-params plus the non-SDK body fields `plugins` (file-parser), `reasoning`, and
+ *  `provider` (routing prefs, e.g. require_parameters for structured outputs). */
 export type OpenRouterParams =
-  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[]; reasoning?: unknown };
+  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[]; reasoning?: unknown; provider?: Record<string, unknown> };
 
 // OpenRouter's unified `reasoning` param caps at effort 'high' (no xhigh/max/adaptive) — map down.
 function toOpenRouterEffort(effort: EffortLevel | null): 'low' | 'medium' | 'high' | null {
@@ -113,6 +115,18 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     params.reasoning = { enabled: true, ...(orEffort ? { effort: orEffort } : {}) };
   }
   if (tools.length) params.tools = tools;
+  // Force schema-valid bubble JSON at the API (OpenRouter structured outputs). This is the fix for
+  // weaker tool-calling models (deepseek-v4-flash) that emit prose text when tools are present. Verified
+  // to COEXIST with tools: the model still emits a tool_call when it needs one (content null), otherwise
+  // schema JSON. require_parameters routes only to a provider that supports response_format (fail loud
+  // rather than silently drop the constraint — deepseek-v4-flash supports it).
+  if (req.jsonBubbles) {
+    params.response_format = {
+      type: 'json_schema',
+      json_schema: { name: 'maria_reply', strict: true, schema: BUBBLE_ENVELOPE_SCHEMA },
+    } as OpenAI.Chat.Completions.ChatCompletionCreateParams['response_format'];
+    params.provider = { ...(params.provider ?? {}), require_parameters: true };
+  }
   // Only attach the parser when a PDF is actually present, so plain-text calls stay unaffected.
   if (hasDocument(req)) params.plugins = [{ id: 'file-parser', pdf: { engine: OPENROUTER_PDF_ENGINE } }];
   return params;

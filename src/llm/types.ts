@@ -51,6 +51,11 @@ export interface LlmRequest {
   webSearchMaxUses?: number; // cap searches per request when enableWebSearch (Anthropic web_search max_uses)
   modelOverride?: string;
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
+  // Force schema-valid bubble-envelope JSON via OpenRouter structured outputs (response_format:
+  // json_schema). Set on the user-facing bubble producers. Coexists with `tools` — the model still
+  // tool-calls when needed, else emits schema JSON. No-op on the Anthropic path (no response_format
+  // there; those models follow the prompt), so it only shapes the OpenRouter primary/fallback.
+  jsonBubbles?: boolean;
   trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
 }
 

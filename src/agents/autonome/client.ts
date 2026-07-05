@@ -162,6 +162,7 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
       role: 'autonome',
       system,
       maxTokens: 512, // up from 400 for JSON envelope overhead
+      jsonBubbles: true,
       messages: [...formatHistory(history), { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
       trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },
     });

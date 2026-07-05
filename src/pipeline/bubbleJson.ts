@@ -40,6 +40,35 @@ interface Envelope {
 // approaches it, so hitting the cap is logged as a slip rather than silently swallowed.
 export const MAX_BUBBLES = 12;
 
+// The exact envelope shape, as a JSON Schema for OpenRouter structured outputs (response_format:
+// json_schema). This ENFORCES valid JSON at the API — the fix for weaker tool-calling models
+// (deepseek-v4-flash) that otherwise emit prose text when a tool set is present. Verified to coexist
+// with `tools`: the model still emits a tool_call when it needs one (content null); otherwise it emits
+// schema-valid JSON. Strict mode requires every property listed in `required` + additionalProperties
+// false, so the two optionals are nullable-and-required (`confidence_level` / `re` = null when N/A) —
+// parseReply already drops a null/out-of-range value. Kept in lockstep with validateEnvelope above.
+export const BUBBLE_ENVELOPE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['confidence_level', 'bubbles'],
+  properties: {
+    confidence_level: { type: ['integer', 'null'], description: '0-100, how sure you are of what they mean and the answer; null if not applicable to this reply' },
+    bubbles: {
+      type: 'array',
+      description: 'each item is one short text bubble you send, in order',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text', 're'],
+        properties: {
+          text: { type: 'string', description: 'one short thought — one sentence or question, ideally 5-12 words, never past 20' },
+          re: { type: ['integer', 'null'], description: '1-based index of the incoming burst message this bubble quotes, or null' },
+        },
+      },
+    },
+  },
+};
+
 // re is a 1..2-digit index into the burst manifest; anything else is a model slip and is dropped
 // (the bubble still sends, just unthreaded) rather than producing a bogus quote target.
 const MAX_RE = 99;

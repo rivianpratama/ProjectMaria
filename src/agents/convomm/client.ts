@@ -107,6 +107,7 @@ export async function chat(
       role: 'convo_mm',
       system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm')),
       tools,
+      jsonBubbles: true,
       messages,
       trace: { chatId, handle, label: 'convo_mm' },
     });
@@ -131,6 +132,7 @@ export async function chat(
             role: 'convo',
             system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm')),
             tools,
+            jsonBubbles: true,
             messages: [...formatHistory(history, chatContext?.isGroupChat ?? false), { role: 'user', content: fallbackContent }],
             trace: { chatId, handle, label: 'convo_mm_audio_fallback' },
           });

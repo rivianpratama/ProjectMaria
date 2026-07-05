@@ -227,6 +227,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
           role: 'convo',
           system,
           maxTokens: 512, // composer replies are short; a touch over the old 400 for JSON envelope overhead
+          jsonBubbles: true, // composer is tool-less; structured outputs guarantee the envelope
           messages,
           trace: { chatId, handle, taskId: result.taskId, label: 'composer' },
         });

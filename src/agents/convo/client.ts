@@ -101,6 +101,7 @@ export async function chat(
       role: 'convo',
       system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps),
       tools,
+      jsonBubbles: true, // force the schema-valid envelope on the OpenRouter primary (coexists with tools)
       messages,
       trace: { chatId, handle, label: 'convo' },
     });

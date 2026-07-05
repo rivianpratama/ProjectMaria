@@ -111,6 +111,24 @@ test('convo_mm role resolves to its OpenRouter model + max_tokens from the role 
   assert.equal(MAX_TOKENS.convo_mm, 1280); // bumped for JSON-bubble envelope overhead
 });
 
+test('jsonBubbles adds a strict json_schema response_format + require_parameters routing', () => {
+  const params = buildOpenRouterParams({ role: 'convo', jsonBubbles: true, tools: [{ name: 'delegate_to_ops', description: 'x', inputSchema: { type: 'object' } }], messages: [{ role: 'user', content: 'x' }] });
+  const rf = params.response_format as { type: string; json_schema: { name: string; strict: boolean; schema: Record<string, unknown> } };
+  assert.equal(rf.type, 'json_schema');
+  assert.equal(rf.json_schema.name, 'maria_reply');
+  assert.equal(rf.json_schema.strict, true);
+  assert.deepEqual(rf.json_schema.schema.required, ['confidence_level', 'bubbles']);
+  assert.equal((params.provider as { require_parameters?: boolean }).require_parameters, true);
+  // tools still ride alongside — structured outputs coexist with function-calling (verified live)
+  assert.ok(Array.isArray(params.tools) && params.tools.length === 1);
+});
+
+test('without jsonBubbles there is no response_format (plain call unaffected)', () => {
+  const params = buildOpenRouterParams({ role: 'convo', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.response_format, undefined);
+  assert.equal(params.provider, undefined);
+});
+
 test('reanalyze role resolves to its OpenRouter (DeepSeek) model + tiny max_tokens', () => {
   const params = buildOpenRouterParams({ role: 'reanalyze', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(params.model, MODELS.reanalyze.openrouter);

@@ -62,6 +62,7 @@ export async function voiceOutcome(o: Outcome, chatId: string, handle?: string):
     const res = await callLLM({
       role: 'fallfirm',
       system: loadContext('fallfirm'),
+      jsonBubbles: true, // tool-less; structured outputs guarantee the envelope
       messages: [
         ...formatHistory(history),
         { role: 'user', content: buildOutcomeBrief(o, userCtx) },
