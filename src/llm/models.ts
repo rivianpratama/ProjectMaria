@@ -69,7 +69,7 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // is a runaway backstop, not a tuning knob. classify/reanalyze keep tiny caps ON PURPOSE:
   // they're output constraints (one word), not budgets.
   convo: 8192,
-  ops: Number(process.env.OPS_MAX_TOKENS) || 16000, // budgets adaptive thinking + the plain-text ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS)
+  ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). 64k is the max safe on both lanes non-streaming — 128K (Opus 4.8's cap) needs streaming, and gpt-5.4 may cap lower.
   classify: 20,
   autonome: 8192,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
