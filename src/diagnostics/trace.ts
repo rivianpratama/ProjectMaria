@@ -1,6 +1,13 @@
 // In-memory diagnostics ring buffer. Records prompts/responses flowing between
 // agents so the /debug dashboard can show exactly what was sent/received.
 // No-op when DIAGNOSTICS_ENABLED=false. Strings are capped so memory stays bounded.
+//
+// Every event ALSO flows into the turn store (./turns.js), which groups the stream
+// into per-chat / per-user turns for the /dashboard orchestration graph, and the
+// LATEST turn per chat is persisted (debounced) so it survives restarts.
+
+import { addEvent, setOnTurnChange, getTurns, type Turn } from './turns.js';
+import { saveLatestTurn } from '../db/repositories/diagnosticTurns.js';
 
 const ENABLED = process.env.DIAGNOSTICS_ENABLED !== 'false';
 const CAP = Number(process.env.DIAGNOSTICS_BUFFER || 500);
@@ -50,10 +57,47 @@ export function record(ev: Omit<TraceEvent, 'id' | 'ts'>): void {
     system: ev.system ? (trunc(ev.system) as string) : undefined,
     messages: ev.messages ? trunc(ev.messages) : undefined,
     response: ev.response != null ? (trunc(ev.response) as string) : ev.response,
+    detail: ev.detail ? (trunc(ev.detail) as Record<string, unknown>) : undefined,
   };
   buffer.push(event);
   if (buffer.length > CAP) buffer.splice(0, buffer.length - CAP);
+  try { addEvent(event); } catch (err) { console.error('[diagnostics] turn store addEvent failed', err); }
 }
+
+/**
+ * Mark the start of a new orchestration turn for a chat — called when a user message
+ * batch begins processing. Everything recorded after this (until the next beginTurn)
+ * groups under one turn in the /dashboard graph; late Ops work still routes back via
+ * taskId even after a newer turn opens.
+ */
+export function beginTurn(chatId: string, handle: string, triggerText: string): void {
+  record({
+    type: 'event',
+    label: 'turn:start',
+    chatId,
+    handle,
+    detail: { text: triggerText },
+  });
+}
+
+// Persist the LATEST turn per chat, debounced per key so a burst of events inside one
+// turn becomes a single upsert. Fire-and-forget: diagnostics must never break a reply.
+const PERSIST_DEBOUNCE_MS = 2500;
+const persistTimers = new Map<string, NodeJS.Timeout>();
+setOnTurnChange((turn: Turn) => {
+  const existing = persistTimers.get(turn.key);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    persistTimers.delete(turn.key);
+    // Always persist the key's NEWEST turn: a late Ops event may have modified an older
+    // turn, but the durable row is defined as "the most recent turn per chat".
+    const list = getTurns(turn.key);
+    const latest = list.length ? list[list.length - 1] : turn;
+    void saveLatestTurn(latest).catch(() => { /* repository already logs */ });
+  }, PERSIST_DEBOUNCE_MS);
+  (timer as { unref?: () => void }).unref?.();
+  persistTimers.set(turn.key, timer);
+});
 
 export function getTraces(limit = CAP): TraceEvent[] {
   return buffer.slice(-limit);

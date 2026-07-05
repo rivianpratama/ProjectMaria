@@ -24,6 +24,8 @@ import { mergeBurst } from './state/burstMerge.js';
 import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
+import { createAdminDashboardRouter } from './diagnostics/adminDashboard.js';
+import { beginTurn } from './diagnostics/trace.js';
 import { loadContext } from './agents/loadContext.js';
 import { redactInternalTools, stripOpsScaffolding } from './agents/guardrails.js';
 import { splitIntoBubbles } from './pipeline/bubbles.js';
@@ -396,6 +398,10 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
 
+  // Open a new diagnostics turn: everything recorded from here (classify, convo, delegation,
+  // the async Ops→Composer tail via taskId) groups under this user message in /dashboard.
+  beginTurn(chatId, from, text);
+
   // Track message count for this chat
   const count = (chatMessageCount.get(chatId) || 0) + 1;
   chatMessageCount.set(chatId, count);
@@ -675,6 +681,10 @@ app.use(createGmailPushRouter({ sendFollowUp }));
 // In-app prompt diagnostics dashboard (guarded by DEBUG_TOKEN / localhost).
 app.use(createDiagnosticsRouter());
 
+// Admin orchestration dashboard — the password-gated GUI at /dashboard showing the
+// agent-to-agent prompt flow graph per chat/user (password: DASHBOARD_PASSWORD).
+app.use(createAdminDashboardRouter());
+
 // Primary webhook — Maria via the media router: text → Convo, media → Convo-MM (delegates to Ops).
 // The casts bridge each agent's concrete client to the relaxed AgentClient contract.
 app.post('/webhook', createAgentWebhookHandler(routerClient as unknown as AgentClient));
@@ -729,6 +739,7 @@ app.listen(PORT, () => {
 ║    POST /webhook/gmail           - Gmail push (Judge)  ║
 ║    GET  /oauth/google/callback   - Gmail OAuth         ║
 ║    GET  /debug                   - Prompt diagnostics  ║
+║    GET  /dashboard               - Admin orchestration ║
 ║    GET  /health                  - Health check        ║
 ║                                                       ║
 ║  Next steps:                                          ║
