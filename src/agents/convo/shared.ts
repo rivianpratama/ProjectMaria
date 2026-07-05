@@ -77,8 +77,10 @@ export function emptyExtras() {
 // Mirror of dossier's recent-research TTL: if Convo answered a data question from a still-fresh
 // cached result, the routing gate must NOT re-force a delegation for it.
 const ROUTING_RECENT_TTL_MS = 45 * 60 * 1000;
-// The delegation holding line moved to fallfirm/floor.ts (holdingFloor): it must be INSTANT — it
-// precedes a background Ops run — so it stays a centralized instant floor, never a Fallfirm call.
+// The delegation holding line's zero-latency fallback lives in fallfirm/floor.ts (holdingFloor). Its
+// PRIMARY voicing is voiceInstant — the Composer-shaped progress voice (reads the thread so the line
+// blends in and never repeats); the floor pool ships only if that model call fails, so a delegate
+// turn is never left without an ack.
 
 // Default timezone for scheduling until per-agent tz is stored (mirrors the runner).
 const DEFAULT_TZ = 'America/Chicago';
@@ -668,8 +670,11 @@ export async function processConvoResult(args: {
 
   // Never leave the user hanging when we delegated, scheduled, or generated a consent link.
   let textResponse = textParts.length ? textParts.join('\n') : null;
-  // Instant reassurances (a delegation/dup holding line, the consent prompt) precede a background run
-  // and must go out immediately — they stay the centralized instant floor, never a Fallfirm call.
+  // Reassurances that precede a background Ops run — the holding line when the model wrote none, a
+  // "still on it" when a dup was suppressed, the consent prompt. voiceInstant is the Composer-shaped
+  // progress voice: it reads the recent thread so the line blends in and doesn't repeat, with the
+  // fallfirm/floor.ts pools as the zero-latency fallback if its call fails. This sits on the live reply
+  // path but is the rare branch — the model normally writes its own holding line and this is skipped.
   if (!textResponse && delegatedTask) textResponse = await voiceInstant({ kind: 'holding', taskKind: delegatedTask.kind, request: delegatedTask.request, addressHint: delegatedTask.addressHint, dealHint: delegatedTask.dealHint }, chatId, handle ?? '');
   if (!textResponse && suppressedDuplicate) textResponse = await voiceInstant({ kind: 'still_on_it', request: textToSend }, chatId, handle ?? '');
   if (!textResponse && gmailConsentUrl) textResponse = await voiceInstant({ kind: 'gmail_connect', request: textToSend }, chatId, handle ?? '');

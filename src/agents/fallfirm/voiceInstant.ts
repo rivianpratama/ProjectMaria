@@ -34,7 +34,6 @@ export interface VoiceInstantOpts {
   request?: string;
   addressHint?: string;
   dealHint?: string;
-  toolName?: string;
 }
 
 // The dynamic block: where the look is right now, the ask (for continuity), the hint (so it names the

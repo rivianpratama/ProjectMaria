@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ProgressGate } from './progressGate.js';
+import { ProgressGate, runPingCycle } from './progressGate.js';
 
 // The throttle law behind "waiting on Ops" reassurances: at most once every 2 minutes, and never
 // before the wait itself has crossed 2 minutes. A controllable clock lets us assert the timing exactly.
@@ -62,4 +62,75 @@ test('stop() freezes the gate on settle', () => {
   gate.stop();
   assert.equal(gate.isStopped, true);
   assert.equal(gate.allow('a'), false, 'no pings once Ops has settled');
+});
+
+test('the first ping clears the gap even when quietMs < gapMs', () => {
+  // Config where the quiet window ends before a full gap has elapsed from t=0.
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 30_000, gapMs: 120_000, maxPings: 5, now: c.now });
+  c.advance(30_000); // just past quiet, but only 30s since start
+  assert.equal(gate.allow('heartbeat'), true, 'first ping fires at quiet-end, not gated by the (unmet) gap');
+});
+
+test('PROD triad (quiet=gap=120s, cap=2) fires exactly one reassurance across a 4-min Ops window', () => {
+  // Mirrors deploy defaults: OPS_TASK_TIMEOUT_MS=240s kills the run at 4 min, and gate.stop() freezes
+  // it then, so a second ping (which would need t>=240s) can never land. Effective cap is 1.
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 120_000, gapMs: 120_000, maxPings: 2, now: c.now });
+  let allowed = 0;
+  for (let elapsed = 10_000; elapsed < 240_000; elapsed += 10_000) {
+    c.advance(10_000);
+    if (gate.allow(`milestone-${elapsed}`)) allowed++; // distinct keys so dedupe never masks the throttle
+  }
+  assert.equal(allowed, 1, 'only one reassurance in the whole 4-min window at prod settings');
+});
+
+// ── runPingCycle: the allow → voice → drop-if-settled → send ordering ──────────────────────────
+
+test('runPingCycle: a suppressed ping spends no voice call and never sends', async () => {
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 120_000, gapMs: 120_000, now: c.now }); // t=0: inside the quiet window
+  let voiced = false;
+  let sent = 0;
+  await runPingCycle(gate, 'heartbeat', async () => { voiced = true; return 'x'; }, () => { sent++; });
+  assert.equal(voiced, false, 'gate suppressed it before the model call');
+  assert.equal(sent, 0);
+});
+
+test('runPingCycle: an allowed ping voices then sends', async () => {
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 0, gapMs: 0, now: c.now });
+  let sent = '';
+  await runPingCycle(gate, 'heartbeat', async () => 'still on it', t => { sent = t; });
+  assert.equal(sent, 'still on it');
+});
+
+test('runPingCycle: a ping whose voice resolves AFTER settle is dropped (no stale ping post-answer)', async () => {
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 0, gapMs: 0, now: c.now });
+  let sent = 0;
+  // Ops settles mid-voice — the run finished while we were still composing the reassurance.
+  const voice = async () => { gate.stop(); return 'stale still-digging'; };
+  await runPingCycle(gate, 'heartbeat', voice, () => { sent++; });
+  assert.equal(sent, 0, 'the answer is coming — the stale reassurance must not land after it');
+});
+
+test('runPingCycle: two milestones in the same instant yield exactly one send', async () => {
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 0, gapMs: 120_000, maxPings: 5, now: c.now });
+  let sent = 0;
+  const voice = async () => 'on it';
+  await Promise.all([
+    runPingCycle(gate, 'a', voice, () => { sent++; }),
+    runPingCycle(gate, 'b', voice, () => { sent++; }),
+  ]);
+  assert.equal(sent, 1, 'the synchronous reserve in allow() lets only the first of two concurrent pings through');
+});
+
+test('runPingCycle: a throwing voice never surfaces as a rejection and never sends', async () => {
+  const c = clock();
+  const gate = new ProgressGate({ quietMs: 0, gapMs: 0, now: c.now });
+  let sent = 0;
+  await runPingCycle(gate, 'heartbeat', async () => { throw new Error('provider down'); }, () => { sent++; });
+  assert.equal(sent, 0, 'a hard voice failure just means no ping this cycle');
 });

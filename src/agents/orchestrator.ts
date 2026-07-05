@@ -15,7 +15,7 @@ import { stripReplyTag } from '../state/replyThreading.js';
 import { voiceOutcome } from './fallfirm/client.js';
 import { type Outcome } from './fallfirm/floor.js';
 import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js';
-import { ProgressGate } from './progressGate.js';
+import { ProgressGate, runPingCycle } from './progressGate.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
@@ -293,21 +293,22 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   // behind the eventual answer, and the gate freezes the instant Ops settles.
   const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 120_000); // silence for the first 2 min
   const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 120_000);     // then once every 2 min
-  const MAX_PROGRESS_PINGS = 2; // a reassurance or two, never a running log of every tool
+  // A hard backstop, not the usual case: under the default triad (quiet=gap=120s, 4-min Ops timeout) at
+  // most ONE reassurance can fire — the second would need t>=4min, when the run is already done. This 2
+  // only becomes reachable if OPS_TASK_TIMEOUT_MS/gap are widened; it caps a very long run's chatter.
+  const MAX_PROGRESS_PINGS = 2;
   const gate = new ProgressGate({ quietMs: PROGRESS_QUIET_MS, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS });
 
-  // Throttle FIRST (synchronous, reserves the slot), THEN voice — so a ping we'd suppress never spends
-  // a model call, and two milestones landing together can't both slip through in the voice window. The
-  // voice reads the recent thread, so it blends in and won't repeat a reassurance already on screen.
-  const voiceAndPing = async (kind: VoiceInstantOpts['kind'], key: string, toolName?: string): Promise<void> => {
-    if (!gate.allow(key)) return;
-    const text = await voiceInstant(
-      { kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint, toolName },
-      task.chatId, task.agentHandle,
+  // The gate throttles FIRST, then the voice reads the recent thread and blends in without repeating a
+  // reassurance already on screen. runPingCycle owns the exact ordering (allow → voice → drop-if-settled
+  // → send); see progressGate.ts. Sends go on the unpaced 'critical' path so they don't queue behind
+  // the eventual answer.
+  const voiceAndPing = (kind: VoiceInstantOpts['kind'], key: string): Promise<void> =>
+    runPingCycle(
+      gate, key,
+      () => voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle),
+      text => { void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ }); },
     );
-    if (gate.isStopped) return; // Ops settled while we were voicing — the real answer is coming, drop the stale ping
-    void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
-  };
   // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
   // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate.
   const heartbeat = setTimeout(() => { void voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
@@ -322,7 +323,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // Ops signals a milestone by tool name (its stable dedupe key); the gate decides whether this one
     // is worth voicing, and voiceAndPing does the re-voicing only if it passes.
     const result = await withDeadline(
-      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey, milestoneKey); }),
+      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey); }),
       OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
     );
     stopPings(); // no more "still digging" once we have the answer, before the (slower) compose+send

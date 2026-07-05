@@ -46,10 +46,12 @@ export class ProgressGate {
   allow(key: string): boolean {
     if (this.stopped) return false;
     const now = this.now();
-    if (now - this.startAt < this.quietMs) return false; // not long enough yet — the holding text stands
-    if (this.pingCount >= this.maxPings) return false;     // cap the total, never narrate the whole run
-    if (now - this.lastPingAt < this.gapMs) return false;  // once every 2 minutes, no closer
-    if (this.sent.has(key)) return false;                  // never repeat the SAME milestone
+    if (now - this.startAt < this.quietMs) return false;   // not long enough yet — the holding text stands
+    if (this.pingCount >= this.maxPings) return false;      // cap the total, never narrate the whole run
+    // Gap only applies AFTER the first ping — the first eligible one always clears it (guarding on the
+    // count, not on lastPingAt=0, so a config where quietMs < gapMs still fires its first ping on time).
+    if (this.pingCount > 0 && now - this.lastPingAt < this.gapMs) return false; // once every 2 minutes, no closer
+    if (this.sent.has(key)) return false;                   // never repeat the SAME milestone
     this.sent.add(key);
     this.lastPingAt = now;
     this.pingCount++;
@@ -65,4 +67,34 @@ export class ProgressGate {
   stop(): void {
     this.stopped = true;
   }
+}
+
+/**
+ * One ping's full life, with the ordering that makes the throttle correct:
+ *   1. gate.allow(key) FIRST (synchronous, reserves the slot) — a suppressed ping spends no `voice`
+ *      call, and two milestones landing together can't both slip through the async `voice` window.
+ *   2. voice() — the slow part (reads the thread + a model call).
+ *   3. gate.isStopped re-check — if Ops settled while we were voicing, drop this now-stale reassurance
+ *      so it never lands AFTER the real answer.
+ *   4. send(text).
+ * Extracted from the orchestrator so this exact ordering is unit-testable (a future edit that voices
+ * before gating, or forgets the post-voice re-check, fails a test instead of shipping a stale ping).
+ * `voice` is expected never to reject (it falls to its own floor); a rejection is swallowed so a
+ * best-effort ping can never surface as an unhandled rejection.
+ */
+export async function runPingCycle(
+  gate: ProgressGate,
+  key: string,
+  voice: () => Promise<string>,
+  send: (text: string) => void,
+): Promise<void> {
+  if (!gate.allow(key)) return;
+  let text: string;
+  try {
+    text = await voice();
+  } catch {
+    return; // voice should self-floor; a hard throw just means no ping this cycle
+  }
+  if (gate.isStopped) return;
+  send(text);
 }
