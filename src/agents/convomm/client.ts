@@ -1,4 +1,3 @@
-import { callLLM } from '../../llm/callLLM.js';
 import { fetchMediaAsBase64 } from '../../llm/inlineMedia.js';
 import { transcribeAudio } from '../../llm/transcribe.js';
 import { loadContext } from '../loadContext.js';
@@ -15,7 +14,7 @@ import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { IncomingMedia } from '../../webhook/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras } from '../convo/shared.js';
+import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM } from '../convo/shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import type { ChatContext, ChatResponse } from '../convo/shared.js';
 
@@ -103,11 +102,12 @@ export async function chat(
   const activeOps = getActiveOps(chatId);
 
   try {
-    const res = await callLLM({
+    const res = await callConvoLLM({
       role: 'convo_mm',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm')),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools),
       tools,
       jsonBubbles: true,
+      toolsViaJson: true, // tools ride the envelope (tool_calls), never the native param
       messages,
       trace: { chatId, handle, label: 'convo_mm' },
     });
@@ -128,11 +128,12 @@ export async function chat(
             ...content.filter(b => b.type === 'image' || b.type === 'document'),
             { type: 'text', text: `${promptText}\n\n[voice memo transcript]\n${transcripts.join('\n')}` },
           ];
-          const res = await callLLM({
+          const res = await callConvoLLM({
             role: 'convo',
-            system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm')),
+            system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools),
             tools,
             jsonBubbles: true,
+            toolsViaJson: true,
             messages: [...formatHistory(history, chatContext?.isGroupChat ?? false), { role: 'user', content: fallbackContent }],
             trace: { chatId, handle, label: 'convo_mm_audio_fallback' },
           });

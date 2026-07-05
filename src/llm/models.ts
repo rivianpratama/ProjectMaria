@@ -5,9 +5,12 @@ import type { LlmRole, LlmProvider } from './types.js';
 // PROVIDERS (below); the other provider is the automatic transient-error fallback.
 // Confirm live slugs before shipping.
 export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> = {
+  // Convo's Anthropic slot is the transient-error FALLBACK (OpenRouter/DeepSeek is primary). It
+  // must be a structured-outputs-capable model (output_config.format carries the tool_calls
+  // envelope) — Sonnet 4.6 is NOT (it would 400 into the unenforced path); Sonnet 5 is.
   convo: {
-    anthropic: process.env.CONVO_MODEL || 'claude-haiku-4-5',
-    openrouter: process.env.CONVO_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
+    anthropic: process.env.CONVO_MODEL || 'claude-sonnet-5',
+    openrouter: process.env.CONVO_MODEL_OPENROUTER || 'deepseek/deepseek-v4-flash',
   },
   ops: {
     anthropic: process.env.OPS_MODEL || 'claude-opus-4-8',
@@ -59,15 +62,17 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
-  // Headroom bumped for the JSON bubble envelope: the `{"bubbles":[{"text":"…"}]}` scaffolding adds
-  // ~10–20 tokens per bubble over the old plain-`---` format. jsonrepair rescues a truncated reply,
-  // but budget headroom is cheaper than relying on the repair path.
-  convo: 1280,
+  // Convo/Convo-MM headroom budgets the FULL toolsViaJson envelope: bubbles scaffolding PLUS
+  // written tool_calls, where a delegate entry carries a paragraph-length meta_prompt and ~26
+  // nullable union args (~150 tokens of key/null scaffolding per call). Worst realistic turn
+  // (12 bubbles + a delegate with a long brief + a second tool call) ≈ 1,250 tokens; output budget
+  // only costs what's generated, and a truncated envelope silently kills the action — so headroom.
+  convo: 2560,
   ops: Number(process.env.OPS_MAX_TOKENS) || 16000, // budgets adaptive thinking + the plain-text ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS)
   classify: 20,
   autonome: 512,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
-  convo_mm: 1280, // same tier as convo — short chat replies
+  convo_mm: 2560, // same tier as convo — same tools, same envelope budget
   reanalyze: 8, // one word: YES / NO
   fallfirm: 512, // a short voiced failure/confirmation envelope — a handful of bubbles at most
 };

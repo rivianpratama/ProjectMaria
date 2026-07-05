@@ -11,7 +11,7 @@ import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras } from './shared.js';
+import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { effectLabelFloor } from '../fallfirm/floor.js';
 import type { ChatContext, ImageInput, AudioInput, ChatResponse, Reaction } from './shared.js';
@@ -97,11 +97,12 @@ export async function chat(
   const activeOps = getActiveOps(chatId);
 
   try {
-    const res = await callLLM({
+    const res = await callConvoLLM({
       role: 'convo',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools),
       tools,
-      jsonBubbles: true, // force the schema-valid envelope at the API on BOTH providers (coexists with tools)
+      jsonBubbles: true,   // force the schema-valid envelope at the API on BOTH providers
+      toolsViaJson: true,  // tools are WRITTEN into that envelope (tool_calls), never sent natively
       messages,
       trace: { chatId, handle, label: 'convo' },
     });

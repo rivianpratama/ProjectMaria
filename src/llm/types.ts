@@ -53,11 +53,20 @@ export interface LlmRequest {
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
   // Force schema-valid bubble-envelope JSON at the API on BOTH providers: OpenRouter structured
   // outputs (response_format: json_schema) and Anthropic structured outputs (output_config.format).
-  // Set on the user-facing bubble producers. Coexists with `tools` — the model still tool-calls
-  // when needed, else emits schema JSON. Enforcing on the Anthropic path too is load-bearing: it's
-  // the transient-error FALLBACK for the OpenRouter-primary chat roles, and an unenforced fallback
-  // turn is exactly where prose used to slip out to the bubble splitter.
+  // Set on the user-facing bubble producers. Enforcing on the Anthropic path too is load-bearing:
+  // it's the transient-error FALLBACK for the OpenRouter-primary chat roles, and an unenforced
+  // fallback turn is exactly where prose used to slip out to the bubble splitter.
   jsonBubbles?: boolean;
+  // Written tool calls (single-shot roles only — Convo/Convo-MM never see a tool result). The
+  // request's `tools` are NOT sent as the native API param; instead they (a) build the extended
+  // envelope schema (buildEnvelopeSchema: a `tool_calls` field with a hard name enum) and (b) are
+  // documented in the system prompt. The model WRITES its tool calls into the JSON reply; callLLM
+  // parses them back into result.toolCalls, so callers dispatch identically. Why: native `tools` +
+  // response_format coexistence is provider-dependent on OpenRouter — several deepseek-v4-flash
+  // providers silently drop the schema when both are present, which is exactly how prose "let me
+  // search" turns with no tool call and no confidence slipped out. One output channel fixes it.
+  // Requires jsonBubbles. NEVER set alongside a role that needs a real multi-turn tool loop (Ops).
+  toolsViaJson?: boolean;
   trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
 }
 

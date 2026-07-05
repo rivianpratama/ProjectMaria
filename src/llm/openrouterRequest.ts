@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import type { EffortLevel } from './models.js';
-import { BUBBLE_ENVELOPE_SCHEMA } from '../pipeline/bubbleJson.js';
+import { BUBBLE_ENVELOPE_SCHEMA, buildEnvelopeSchema } from '../pipeline/bubbleJson.js';
 import type { LlmRequest, LlmContentBlock, LlmToolDef } from './types.js';
 
 // Pure OpenRouter request-shaping — no SDK client, no I/O, so it's unit-testable without keys.
@@ -92,7 +92,10 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     messages.push({ role: m.role, content: toOpenRouterContent(m.content) } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
   }
 
-  const tools = req.tools?.length ? toOpenRouterTools(req.tools) : [];
+  // toolsViaJson: the tools are NOT sent natively — they live in the extended response_format
+  // schema (tool_calls field) + the system prompt's tool docs instead. Sending both channels at
+  // once is the one way to get double-dispatch of the same action, so this is strictly either/or.
+  const tools = !req.toolsViaJson && req.tools?.length ? toOpenRouterTools(req.tools) : [];
   // OpenRouter runs web_search server-side and folds the results into the reply (no client
   // round-trip) — the cross-provider analogue of Anthropic's native web_search. The SDK doesn't
   // type this server-tool entry, hence the cast.
@@ -115,19 +118,29 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     params.reasoning = { enabled: true, ...(orEffort ? { effort: orEffort } : {}) };
   }
   if (tools.length) params.tools = tools;
-  // Force schema-valid bubble JSON at the API (OpenRouter structured outputs). This is the fix for
-  // weaker tool-calling models (deepseek-v4-flash) that emit prose text when tools are present. Verified
-  // to COEXIST with tools: the model still emits a tool_call when it needs one (content null), otherwise
-  // schema JSON. require_parameters routes only to a provider that supports response_format (fail loud
-  // rather than silently drop the constraint — deepseek-v4-flash supports it).
+  // Force schema-valid bubble JSON at the API (OpenRouter structured outputs). NOTE: native tools +
+  // response_format coexistence proved provider-DEPENDENT in practice — several deepseek-v4-flash
+  // providers (incl. DeepSeek first-party) accept response_format but lack structured_outputs, so
+  // the schema was silently dropped and prose slipped out. Roles that need tools alongside the
+  // envelope now use toolsViaJson (tool calls written INTO the schema'd reply, no native tools
+  // param), making response_format the single output channel. require_parameters routes only to a
+  // provider that supports every param we send (fail loud rather than silently drop the constraint).
   if (req.jsonBubbles) {
+    const schema = req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA;
     params.response_format = {
       type: 'json_schema',
-      json_schema: { name: 'maria_reply', strict: true, schema: BUBBLE_ENVELOPE_SCHEMA },
+      json_schema: { name: 'maria_reply', strict: true, schema },
     } as OpenAI.Chat.Completions.ChatCompletionCreateParams['response_format'];
     params.provider = { ...(params.provider ?? {}), require_parameters: true };
   }
-  // Only attach the parser when a PDF is actually present, so plain-text calls stay unaffected.
-  if (hasDocument(req)) params.plugins = [{ id: 'file-parser', pdf: { engine: OPENROUTER_PDF_ENGINE } }];
+  // Plugins are MERGED (a convo_mm turn can carry a PDF and need both):
+  //   - response-healing: free server-side repair of near-JSON replies (non-streaming only, which is
+  //     all we do) — belt-and-braces under the toolsViaJson never-non-JSON guarantee. It can't help
+  //     when a provider drops response_format entirely, so the client-side retry still backstops it.
+  //   - file-parser: only when a PDF is actually present, so plain-text calls stay unaffected.
+  const plugins: unknown[] = [];
+  if (req.toolsViaJson && req.jsonBubbles) plugins.push({ id: 'response-healing' });
+  if (hasDocument(req)) plugins.push({ id: 'file-parser', pdf: { engine: OPENROUTER_PDF_ENGINE } });
+  if (plugins.length) params.plugins = plugins;
   return params;
 }

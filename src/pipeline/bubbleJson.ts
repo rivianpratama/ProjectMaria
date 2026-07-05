@@ -13,6 +13,7 @@
 // through. See docs/PROMPTING_CHARTER.md §10.1 (code backstops) and the plan for the full rationale.
 
 import { jsonrepair } from 'jsonrepair';
+import type { LlmToolDef } from '../llm/types.js';
 
 /** One chat bubble. `re` (optional) is the 1-based index of the burst message this bubble answers —
  *  it renders back into the legacy `[[re:N]]` routing prefix that replyThreading.ts resolves. */
@@ -21,18 +22,30 @@ export interface BubbleJson {
   re?: number;
 }
 
+/** A tool call the model WROTE into its envelope (`tool_calls: [{name, args}]`) instead of emitting
+ *  a native provider tool call — the toolsViaJson protocol (see LlmRequest.toolsViaJson). */
+export interface EnvelopeToolCall {
+  name: string;
+  input: Record<string, unknown>;
+}
+
 /** The full parsed reply: bridged text plus the optional per-turn self-reported confidence.
  *  `confidenceLevel` is the AICommenter `convinced_level` analog (0–100) — how confident the model
- *  is in the facts/answer this turn. undefined when the model omitted it or it was out of range. */
+ *  is in the facts/answer this turn. undefined when the model omitted it or it was out of range.
+ *  `toolCalls` are the envelope-written tool calls (toolsViaJson roles only; undefined otherwise).
+ *  `wasEnvelope` is the retry signal: false means NO tier produced a valid envelope (prose slip). */
 export interface ParsedReply {
   legacyText: string | null;
   confidenceLevel?: number;
+  toolCalls?: EnvelopeToolCall[];
+  wasEnvelope: boolean;
 }
 
-/** Internal: a validated envelope — bubbles + optional confidence — before it's bridged to text. */
+/** Internal: a validated envelope — bubbles + optional confidence/tool calls — pre-bridge. */
 interface Envelope {
   bubbles: BubbleJson[];
   confidenceLevel?: number;
+  toolCalls?: EnvelopeToolCall[];
 }
 
 // A reply over this many bubbles is a persona failure, not a real text — cap it so a runaway model
@@ -68,6 +81,81 @@ export const BUBBLE_ENVELOPE_SCHEMA: Record<string, unknown> = {
     },
   },
 };
+
+/**
+ * The toolsViaJson envelope: BUBBLE_ENVELOPE_SCHEMA extended with a `tool_calls` field, built
+ * per-request from the tools actually offered (so `name` is a hard enum — the schema forbids
+ * invented tools). Used when a role's tools are WRITTEN into the reply instead of sent as the
+ * native `tools` API param — the fix for weak-model providers where tools + response_format
+ * coexistence silently drops the schema (deepseek-v4-flash first-party et al.).
+ *
+ * Shape decisions (all strict-mode driven: every property required, additionalProperties false,
+ * optionals expressed as nullable):
+ *   - `args` is ONE flat union object of every offered tool's parameters, each nullable — the model
+ *     nulls the fields its tool doesn't use. Rejected: args-as-JSON-string (weak-model escaping
+ *     errors, no grammar check inside the string) and per-tool anyOf (13-branch unions are where
+ *     grammar-constrained providers and Gemini's schema translation choke).
+ *   - every arg is typed `[<primitive>, 'null']` with NO per-arg enums and no multi-primitive
+ *     unions (Gemini's classic 400) — allowed values live in the description + the prompt's tool
+ *     docs, and extraction/dispatch validate in code (e.g. delegate kind coerces to 'general').
+ *   - top-level property order `confidence_level, tool_calls, bubbles` is deliberate: on a
+ *     max_tokens truncation, tier-4 repair keeps the PREFIX — losing bubbles is recoverable (the
+ *     voiceInstant holding floor covers a delegate turn), losing the tool call ships a holding
+ *     text whose promise nothing keeps.
+ * Tool-less callers keep the plain BUBBLE_ENVELOPE_SCHEMA (this returns it verbatim then).
+ */
+export function buildEnvelopeSchema(tools?: LlmToolDef[]): Record<string, unknown> {
+  if (!tools?.length) return BUBBLE_ENVELOPE_SCHEMA;
+
+  const argProps: Record<string, unknown> = {};
+  for (const t of tools) {
+    const props = (t.inputSchema as { properties?: Record<string, Record<string, unknown>> }).properties ?? {};
+    for (const [key, def] of Object.entries(props)) {
+      if (argProps[key]) continue; // first tool's description wins; per-tool semantics live in the prompt docs
+      // Only boolean survives as a non-string primitive; an untyped arg (set_preference.value) and
+      // every enum'd arg flatten to string — extraction coerces "true"/numeric strings back.
+      const base = def.type === 'boolean' ? 'boolean' : 'string';
+      const enumNote = Array.isArray(def.enum) ? `one of: ${(def.enum as unknown[]).join(' | ')}. ` : '';
+      argProps[key] = {
+        type: [base, 'null'],
+        description: `${enumNote}${typeof def.description === 'string' ? def.description : ''}`.trim() || undefined,
+      };
+    }
+  }
+
+  const base = BUBBLE_ENVELOPE_SCHEMA.properties as Record<string, unknown>;
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['confidence_level', 'tool_calls', 'bubbles'],
+    properties: {
+      // Non-nullable here (unlike the base schema): the tool-carrying roles run the confidence
+      // gate on EVERY turn (<60 clarify, 60+ delegate), so "not applicable" doesn't exist — live
+      // smoke showed a provider happily emitting null when the schema leaves the door open.
+      confidence_level: { type: 'integer', description: '0-100, how sure you are of what they mean and what the answer is — set it every reply' },
+      tool_calls: {
+        type: ['array', 'null'],
+        description: 'the actions you take this turn (see the tools list in your instructions); null when this reply is words only',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['name', 'args'],
+          properties: {
+            name: { type: 'string', enum: tools.map(t => t.name), description: 'which tool to run' },
+            args: {
+              type: 'object',
+              additionalProperties: false,
+              required: Object.keys(argProps),
+              properties: argProps,
+              description: "that tool's arguments — fill only the fields it needs, set every other field to null",
+            },
+          },
+        },
+      },
+      bubbles: base.bubbles,
+    },
+  };
+}
 
 // re is a 1..2-digit index into the burst manifest; anything else is a model slip and is dropped
 // (the bubble still sends, just unthreaded) rather than producing a bogus quote target.
@@ -111,9 +199,15 @@ function firstBracketIndex(s: string): number {
   return Math.min(o, a);
 }
 
-function isBubblesObject(v: unknown): v is { bubbles: unknown[] } {
-  return !!v && typeof v === 'object' && !Array.isArray(v)
-    && Array.isArray((v as { bubbles?: unknown }).bubbles);
+// Canonical-envelope check: a `bubbles` array OR a `tool_calls` array marks the object as ours —
+// both are magic keys prose can't accidentally repair into. Accepting tool_calls-only objects is
+// load-bearing for the truncation story: the schema orders tool_calls BEFORE bubbles precisely so
+// a max_tokens cut keeps the action; tier-4 repair of that prefix yields an object with tool_calls
+// and NO bubbles key, which must still validate (null text → the callers' holding floors fire).
+function isEnvelopeObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  return Array.isArray((v as { bubbles?: unknown }).bubbles)
+    || Array.isArray((v as { tool_calls?: unknown }).tool_calls);
 }
 
 // Pull the envelope-level confidence (0–100) off a canonical object, or undefined. Tolerant of a
@@ -127,6 +221,56 @@ function extractConfidence(v: Record<string, unknown>): number | undefined {
   else if (typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim())) n = parseFloat(raw);
   if (n == null) return undefined;
   return Math.min(100, Math.max(0, Math.round(n)));
+}
+
+// Args whose consumers do STRICT `=== true` checks (disconnect confirm, needs_ops) or store a typed
+// preference value — the flat union schema types them string-compatible (no multi-primitive unions,
+// Gemini's classic 400), so a "true"/"42" string is coerced back to its real primitive here.
+const BOOLEAN_ARGS = new Set(['confirmed', 'needs_ops']);
+
+function coerceArgValue(key: string, val: unknown): unknown {
+  if (typeof val !== 'string') return val;
+  const s = val.trim();
+  if (BOOLEAN_ARGS.has(key) || key === 'value') {
+    if (/^true$/i.test(s)) return true;
+    if (/^false$/i.test(s)) return false;
+  }
+  if (key === 'value' && /^-?\d+(?:\.\d+)?$/.test(s)) return parseFloat(s);
+  return val;
+}
+
+// Pull the envelope-written tool calls (`tool_calls: [{name, args}]`) off a canonical object, or
+// undefined. Tolerant, mirroring extractConfidence: the array or an item's args may arrive as a
+// JSON STRING (a model slip) — parse/repair it; null-valued args are STRIPPED so downstream
+// truthiness checks (`input.meta_prompt ? …`) behave; an item with no usable name is dropped.
+// Never fails the envelope — the bubbles ship regardless, bad tool calls just don't dispatch.
+function extractToolCalls(v: Record<string, unknown>): EnvelopeToolCall[] | undefined {
+  let raw = v.tool_calls ?? v.toolCalls;
+  if (typeof raw === 'string' && raw.trim()) {
+    raw = tryParse(raw) ?? tryParse(safeRepair(raw));
+  }
+  if (!Array.isArray(raw)) return undefined;
+
+  const out: EnvelopeToolCall[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const name = (item as { name?: unknown }).name;
+    if (typeof name !== 'string' || !name.trim()) continue;
+
+    let args = (item as { args?: unknown }).args ?? (item as { arguments?: unknown }).arguments ?? (item as { input?: unknown }).input;
+    if (typeof args === 'string' && args.trim()) {
+      args = tryParse(args) ?? tryParse(safeRepair(args));
+    }
+    const input: Record<string, unknown> = {};
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      for (const [k, val] of Object.entries(args as Record<string, unknown>)) {
+        if (val == null) continue;
+        input[k] = coerceArgValue(k, val);
+      }
+    }
+    out.push({ name: name.trim(), input });
+  }
+  return out.length ? out : undefined;
 }
 
 // Extract one bubble from a raw item — an object with a `text` field, or a bare string. Returns null
@@ -173,9 +317,11 @@ function collectBubbles(items: unknown[]): BubbleJson[] {
 
 /**
  * Coerce a parsed value into a clean bubble list, or null if it isn't an envelope. Shape rules:
- *   - canonical `{bubbles:[...]}` object  → always an envelope (empty `[]` = a deliberate tool-only turn)
+ *   - canonical object — a `bubbles` array OR a `tool_calls` array (see isEnvelopeObject; a
+ *     truncated toolsViaJson reply can lose the bubbles key) → always an envelope (empty/missing
+ *     bubbles = a deliberate or truncated tool-only turn)
  *   - array whose items are ALL canonical objects (jsonrepair wraps `\n`-joined multi-block replies
- *     into such an array) → merge their bubbles
+ *     into such an array) → merge their bubbles + tool_calls
  *   - a BARE array of bubble items        → ONLY when `allowBareArray` (tier 1, the whole input parsed
  *     cleanly) AND it yields ≥1 bubble
  * Requiring the canonical OBJECT shape for anything EXTRACTED or REPAIRED (tiers 2–4) is the load-
@@ -184,17 +330,20 @@ function collectBubbles(items: unknown[]): BubbleJson[] {
  * only ever produce a bare array, which is rejected here and falls through to raw passthrough.
  */
 function validateEnvelope(v: unknown, allowBareArray: boolean): Envelope | null {
-  if (isBubblesObject(v)) {
-    return { bubbles: collectBubbles(v.bubbles), confidenceLevel: extractConfidence(v as Record<string, unknown>) };
+  if (isEnvelopeObject(v)) {
+    const bubbles = Array.isArray(v.bubbles) ? (v.bubbles as unknown[]) : [];
+    return { bubbles: collectBubbles(bubbles), confidenceLevel: extractConfidence(v), toolCalls: extractToolCalls(v) };
   }
-  if (Array.isArray(v) && v.length > 0 && v.every(isBubblesObject)) {
+  if (Array.isArray(v) && v.length > 0 && v.every(isEnvelopeObject)) {
     const merged: unknown[] = [];
+    const mergedCalls: EnvelopeToolCall[] = [];
     let confidenceLevel: number | undefined;
     for (const o of v) {
-      merged.push(...(o as { bubbles: unknown[] }).bubbles);
-      if (confidenceLevel == null) confidenceLevel = extractConfidence(o as Record<string, unknown>);
+      if (Array.isArray(o.bubbles)) merged.push(...(o.bubbles as unknown[]));
+      if (confidenceLevel == null) confidenceLevel = extractConfidence(o);
+      mergedCalls.push(...(extractToolCalls(o) ?? []));
     }
-    return { bubbles: collectBubbles(merged), confidenceLevel };
+    return { bubbles: collectBubbles(merged), confidenceLevel, toolCalls: mergedCalls.length ? mergedCalls : undefined };
   }
   if (allowBareArray && Array.isArray(v)) {
     const out = collectBubbles(v);
@@ -314,16 +463,29 @@ export function normalizeLlmText(raw: string | null | undefined): string | null 
  *   - empty/whitespace/null → { legacyText: null }
  */
 export function parseReply(raw: string | null | undefined): ParsedReply {
-  if (raw == null) return { legacyText: null };
+  if (raw == null) return { legacyText: null, wasEnvelope: false };
   const env = parseEnvelope(raw);
   if (env == null) {
-    if (!raw.trim()) return { legacyText: null };
+    if (!raw.trim()) return { legacyText: null, wasEnvelope: false };
+    // Garble hardening: a reply that mentions "tool_calls" but failed every tier is broken envelope
+    // JSON, not prose — passing it to the legacy splitter would text JSON shrapnel (possibly a
+    // meta_prompt naming internal tools) to the user. Swallow the text; the caller's never-go-silent
+    // floors take over, and wasEnvelope=false still drives the corrective retry upstream.
+    if (raw.includes('"tool_calls"') || raw.includes("'tool_calls'")) {
+      console.warn('[bubbles] unparseable reply mentions tool_calls — suppressing it instead of texting JSON shrapnel');
+      return { legacyText: null, wasEnvelope: false };
+    }
     // Every user-facing persona is on the JSON envelope now, so a non-JSON reply reaching here is a
     // persona slip (not a routine legacy passthrough). Log it — the legacy splitter still ships the
     // reply, so nothing breaks, but this is the flip-week telemetry signal (charter §13). One line,
     // never throws (mirrors the guardrail tripwire logs). No confidence is available from prose.
     console.warn('[bubbles] reply did not parse as a JSON envelope — using the legacy splitter');
-    return { legacyText: raw };
+    return { legacyText: raw, wasEnvelope: false };
   }
-  return { legacyText: bubblesToLegacyText(env.bubbles), confidenceLevel: env.confidenceLevel };
+  return {
+    legacyText: bubblesToLegacyText(env.bubbles),
+    confidenceLevel: env.confidenceLevel,
+    toolCalls: env.toolCalls,
+    wasEnvelope: true,
+  };
 }

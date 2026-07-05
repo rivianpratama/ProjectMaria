@@ -17,9 +17,10 @@ import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { callLLM } from '../../llm/callLLM.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
 import { voiceInstant } from '../fallfirm/voiceInstant.js';
-import type { LlmResult, LlmMessage } from '../../llm/types.js';
+import type { LlmRequest, LlmResult, LlmMessage, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
 
 // ── Shared Convo types & logic ──────────────────────────────────────────────
@@ -82,6 +83,14 @@ const ROUTING_RECENT_TTL_MS = 45 * 60 * 1000;
 // Default timezone for scheduling until per-agent tz is stored (mirrors the runner).
 const DEFAULT_TZ = 'America/Chicago';
 
+// Every valid delegation kind, for validating the model-written value (the envelope schema can't
+// enforce per-arg enums — see buildEnvelopeSchema). An unknown/missing kind coerces to 'general'
+// (the full-toolset catch-all) instead of poisoning the task with a bogus TaskKind.
+const OPS_KINDS: readonly TaskKind[] = [
+  'dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich',
+  'email_draft', 'client_history', 'vision_escalation', 'general',
+];
+
 function formatWhen(iso: string, tz: string): string {
   try {
     return new Intl.DateTimeFormat('en-US', {
@@ -98,7 +107,10 @@ type ScheduleResult = { confirmation?: Outcome; error?: Outcome };
 
 async function handleScheduleAutomation(input: Record<string, unknown>, handle: string, chatId: string): Promise<ScheduleResult> {
   const instruction = String(input.instruction ?? '').trim();
-  if (!instruction) return {};
+  // A schedule call with no instruction must NOT be a silent no-op: the model's own "got it, i'll
+  // remind you" text still ships, so without this correction the user holds a confirm for a
+  // reminder that never got saved.
+  if (!instruction) return { error: { kind: 'failed', summary: "couldn't tell what the reminder should say", nextStep: 'ask them what to remind them about and when' } };
   const timezone = (input.timezone as string) || DEFAULT_TZ;
   const title = input.title ? String(input.title) : null;
   const needsOps = input.needs_ops === true;
@@ -194,6 +206,31 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
   return null;
 }
 
+/**
+ * Render the tool documentation the system prompt now carries. Under toolsViaJson the tool defs are
+ * NOT sent as the native API `tools` param, so their descriptions would otherwise never reach the
+ * model — this section is the replacement channel, generated from the same LlmToolDef list so the
+ * two can never drift. The mechanism preamble is the load-bearing part: writing a lookup into a
+ * bubble does nothing; the tool_calls entry is what runs.
+ */
+function renderToolDocs(tools: LlmToolDef[]): string {
+  const sections = tools.map(t => {
+    const schema = t.inputSchema as { properties?: Record<string, Record<string, unknown>>; required?: string[] };
+    const required = new Set(schema.required ?? []);
+    const args = Object.entries(schema.properties ?? {}).map(([key, def]) => {
+      const enumNote = Array.isArray(def.enum) ? ` (one of: ${(def.enum as unknown[]).join(' | ')})` : '';
+      const desc = typeof def.description === 'string' && def.description ? ` — ${def.description}` : '';
+      return `- \`${key}\`${required.has(key) ? ' (required)' : ''}${enumNote}${desc}`;
+    });
+    return `### ${t.name}\n${t.description}${args.length ? `\n${args.join('\n')}` : ''}`;
+  });
+  return [
+    '## Your tools — you act by WRITING them into `"tool_calls"`',
+    'The `"tool_calls"` array in your JSON reply is the ONLY way anything actually happens. Saying "let me check" in a bubble runs NOTHING on its own — the matching tool_calls entry is what runs the look. Each entry is `{"name":"<tool>","args":{...}}`: pick the name from the tools below, fill ONLY the args that tool needs, and set every other args field to null. Multiple entries in one turn are fine when the turn genuinely needs them. No tool needed → `"tool_calls": null`.',
+    ...sections,
+  ].join('\n\n');
+}
+
 function renderActiveOps(activeOps: ActiveOps[]): string {
   if (!activeOps.length) return '';
   const items = activeOps.map(o => `"${o.request}"`).join(', ');
@@ -212,6 +249,9 @@ export function buildSystemPrompt(
   contextBlock: string,
   activeOps: ActiveOps[] = [],
   extraSection?: string,
+  // The tools offered this turn. Under toolsViaJson they aren't sent as the native API param, so
+  // the prompt must carry their docs (renderToolDocs) — pass the SAME list given to the LLM request.
+  tools?: LlmToolDef[],
 ): string {
   const persona = loadContext('convo');
 
@@ -221,6 +261,11 @@ export function buildSystemPrompt(
   // guidance is bare prose; genuinely external data (their dossier, their raw incoming messages) is
   // sub-tagged so the data-vs-instructions rule has something to bind to. See src/llm/promptTag.ts.
   const dyn: string[] = [];
+
+  // Tool docs lead the per-turn block: under toolsViaJson this is the model's ONLY view of its
+  // tools, and it's stable within a chat (varies only with group/gmail state), so it sits ahead of
+  // the genuinely per-turn sections.
+  if (tools?.length) dyn.push(renderToolDocs(tools));
 
   // Who they are + how to address them (name / "boss" / a saved preference) now lives in the shared
   // user-context block below via buildContextBlock. Here we only add the onboarding nudge
@@ -295,7 +340,7 @@ export function buildSystemPrompt(
   // assembled prompt ends on the persona's #1 rule — the JSON bubble contract — AFTER the <prompt>
   // block. This static anchor is the byte-identical bookend that holds the split rule when a long
   // dossier/burst has pushed the persona's own format section far back in context.
-  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"bubbles":[{"text":"..."}]}\`. Your entire reply must be valid JSON — one object, nothing before or after it.\n\nSet \`"confidence_level"\` FIRST, before you write a single bubble: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegate_to_ops; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, add \`"re": N\` to that item. If you're only reacting or calling a tool and saying nothing, reply \`{"confidence_level":85,"bubbles":[]}\`.`;
+  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"tool_calls":null,"bubbles":[{"text":"...","re":null}]}\`. Your entire reply must be valid JSON — one object, in that field order, nothing before or after it. EVERY reply has all three fields, no exceptions.\n\nSet \`"confidence_level"\` FIRST, before anything else: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegating; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nThen \`"tool_calls"\` — how you ACT (see "Your tools" above). Writing "let me pull that up" in a bubble runs NOTHING: if a bubble promises a look-up, the matching \`delegate_to_ops\` entry MUST be in \`tool_calls\` in this same reply, e.g. \`{"confidence_level":70,"tool_calls":[{"name":"delegate_to_ops","args":{"kind":"dealmachine","request":"owner of 412 maple","meta_prompt":"...","address":"412 Maple",...every unused field null}}],"bubbles":[{"text":"pulling the owner on 412 maple now","re":null}]}\`. A holding bubble with no tool_calls entry is a broken promise — the worst failure you can make. No action this turn → \`"tool_calls": null\`.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, set \`"re": N\` on that item, else \`"re": null\`. If you're only reacting or calling a tool and saying nothing, reply with \`"bubbles":[]\`.`;
 
   return `${persona}\n\n${wrapPrompt(dyn.join('\n\n'))}\n\n${anchor}`;
 }
@@ -305,6 +350,47 @@ export function formatHistory(messages: StoredMessage[], isGroupChat: boolean): 
     role: msg.role,
     content: isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
   }));
+}
+
+/**
+ * The front-line LLM call with the ONE-shot corrective retry beneath the never-non-JSON guarantee.
+ * API-level schema enforcement (response_format / output_config.format) makes a non-envelope reply
+ * rare, but a provider that silently drops the constraint can still leak prose — when parseReply
+ * finds no envelope, we show the model its own slip and ask for a resend, once, then fall through
+ * to the existing legacy-splitter floor (never silent, never a dropped turn).
+ *
+ * Lives HERE (shared by Convo's one call site and Convo-MM's two), deliberately NOT in callLLM:
+ * fallfirm/autonome/composer also set jsonBubbles, and those are failure/voicing paths where a
+ * hidden retry stacks latency onto already-degraded turns.
+ *
+ * No retry on stopReason 'length': a truncated envelope re-truncates on retry, and tier-4 repair
+ * already rescues the prefix. Nothing has been dispatched before the retry, so no double effects;
+ * the bad draft never reaches history. Both attempts are traced (label ':json_retry').
+ */
+export async function callConvoLLM(req: LlmRequest): Promise<LlmResult> {
+  const res = await callLLM(req);
+  const needsRetry = !parseReply(res.text).wasEnvelope && !!res.text?.trim() && res.stopReason !== 'length';
+  if (!needsRetry) return res;
+
+  const label = req.trace?.label ?? req.role;
+  console.warn(`[convo] reply was not a JSON envelope — one corrective retry (${label})`);
+  const corrective: LlmMessage[] = [
+    ...req.messages,
+    { role: 'assistant', content: res.text as string },
+    { role: 'user', content: 'SYSTEM: that reply was not the required format. Resend the SAME content as ONE valid JSON object, exactly the shape {"confidence_level":<0-100>,"tool_calls":[{"name":"...","args":{...}}] or null,"bubbles":[{"text":"...","re":null}]} — nothing before or after the object. If your reply promised to look something up, the matching tool_calls entry must be included.' },
+  ];
+  try {
+    const retry = await callLLM({
+      ...req,
+      messages: corrective,
+      trace: { ...req.trace, label: `${label}:json_retry` },
+    });
+    if (parseReply(retry.text).wasEnvelope) return retry;
+    console.warn(`[convo] corrective retry still not an envelope — keeping the original reply (${label})`);
+  } catch (err) {
+    console.warn(`[convo] corrective retry failed — keeping the original reply (${label})`, err);
+  }
+  return res;
 }
 
 /**
@@ -409,7 +495,9 @@ export async function processConvoResult(args: {
       // active-ops context is the primary fix (Convo shouldn't re-delegate at all); this guarantees
       // we never actually run Ops twice for the same ask even if the model ignores it. NEVER applied
       // to a two-strike refinement (that re-delegation is deliberate).
-      const opsKind = String(input.kind);
+      const requestedKind = String(input.kind ?? '');
+      const opsKind: TaskKind = (OPS_KINDS as readonly string[]).includes(requestedKind) ? requestedKind as TaskKind : 'general';
+      if (opsKind !== requestedKind) console.warn(`[convo] delegate_to_ops kind "${requestedKind}" is not a TaskKind — coerced to 'general'`);
       const opsRequest = String(input.request ?? textToSend);
       // 'general' is the tool-less-hint catch-all: the brief IS the steering. If the model
       // skipped it, synthesize a minimal one from the request so Ops never runs blind.
@@ -444,7 +532,7 @@ export async function processConvoResult(args: {
         id: randomUUID(),
         chatId,
         agentHandle: chatContext.senderHandle,
-        kind: input.kind as TaskKind,
+        kind: opsKind,
         request: opsRequest,
         metaPrompt,
         addressHint: input.address ? String(input.address) : undefined,

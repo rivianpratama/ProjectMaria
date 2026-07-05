@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, parseReply, MAX_BUBBLES } from './bubbleJson.js';
+import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, parseReply, buildEnvelopeSchema, BUBBLE_ENVELOPE_SCHEMA, MAX_BUBBLES } from './bubbleJson.js';
 import { splitIntoBubbles } from './bubbles.js';
 import { resolveOutboundBubbles } from '../state/replyThreading.js';
 
@@ -254,4 +254,121 @@ test('a bubble the model overpacked is still split by the 20-word backstop', () 
   const out = splitIntoBubbles(legacy);
   const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
   for (const b of out) assert.ok(words(b) <= 20, `bubble over ceiling: "${b}"`);
+});
+
+// ── written tool calls (the toolsViaJson envelope) ───────────────────────────────────────────────
+
+test('envelope with tool_calls: bubbles bridge, calls extract, null args are stripped', () => {
+  const r = parseReply(JSON.stringify({
+    confidence_level: 70,
+    tool_calls: [{ name: 'delegate_to_ops', args: { kind: 'dealmachine', request: 'owner of 412 maple', meta_prompt: null, address: '412 Maple', deal_ref: null, confirmed: null } }],
+    bubbles: [{ text: 'pulling the owner now', re: null }],
+  }));
+  assert.equal(r.wasEnvelope, true);
+  assert.equal(r.legacyText, 'pulling the owner now');
+  assert.equal(r.confidenceLevel, 70);
+  assert.deepEqual(r.toolCalls, [{ name: 'delegate_to_ops', input: { kind: 'dealmachine', request: 'owner of 412 maple', address: '412 Maple' } }]);
+});
+
+test('tool_calls-only turn (empty bubbles) yields null text but the calls still extract', () => {
+  const r = parseReply('{"confidence_level":85,"tool_calls":[{"name":"send_reaction","args":{"type":"like"}}],"bubbles":[]}');
+  assert.equal(r.legacyText, null);
+  assert.deepEqual(r.toolCalls, [{ name: 'send_reaction', input: { type: 'like' } }]);
+});
+
+test('tool_calls: null / [] / missing all mean no calls, envelope still valid', () => {
+  for (const tc of ['null', '[]', undefined]) {
+    const raw = tc === undefined
+      ? '{"confidence_level":80,"bubbles":[{"text":"hi"}]}'
+      : `{"confidence_level":80,"tool_calls":${tc},"bubbles":[{"text":"hi"}]}`;
+    const r = parseReply(raw);
+    assert.equal(r.wasEnvelope, true, `raw: ${raw}`);
+    assert.equal(r.toolCalls, undefined);
+    assert.equal(r.legacyText, 'hi');
+  }
+});
+
+test('args as a JSON STRING (model slip) is parsed; boolean/number strings coerce for typed consumers', () => {
+  const r = parseReply(JSON.stringify({
+    confidence_level: 90,
+    tool_calls: [
+      { name: 'disconnect_gmail', args: '{"confirmed":"true"}' },
+      { name: 'set_preference', args: { key: 'gmail_declined', value: 'true' } },
+      { name: 'set_preference', args: { key: 'commission_split', value: '70' } },
+      { name: 'schedule_automation', args: { instruction: 'nudge', needs_ops: 'false', schedule_kind: 'once' } },
+    ],
+    bubbles: [{ text: 'done' }],
+  }));
+  assert.deepEqual(r.toolCalls, [
+    { name: 'disconnect_gmail', input: { confirmed: true } },
+    { name: 'set_preference', input: { key: 'gmail_declined', value: true } },
+    { name: 'set_preference', input: { key: 'commission_split', value: 70 } },
+    { name: 'schedule_automation', input: { instruction: 'nudge', needs_ops: false, schedule_kind: 'once' } },
+  ]);
+});
+
+test('a tool_calls entry with no usable name is dropped; the rest survive; bubbles always ship', () => {
+  const r = parseReply(JSON.stringify({
+    confidence_level: 60,
+    tool_calls: [{ args: { kind: 'general' } }, { name: '  ' }, { name: 'send_reaction', args: { type: 'love' } }, 'garbage'],
+    bubbles: [{ text: 'ok' }],
+  }));
+  assert.deepEqual(r.toolCalls, [{ name: 'send_reaction', input: { type: 'love' } }]);
+  assert.equal(r.legacyText, 'ok');
+});
+
+test('truncation mid-tool_call: tier 4 keeps the prefix (confidence survives, bubbles lost is OK)', () => {
+  // Schema order is confidence_level, tool_calls, bubbles — a max_tokens cut inside the call
+  // must still parse the prefix rather than dropping the whole envelope.
+  const raw = '{"confidence_level":70,"tool_calls":[{"name":"delegate_to_ops","args":{"kind":"dealmachine","request":"owner of 412 map';
+  const r = parseReply(raw);
+  assert.equal(r.wasEnvelope, true);
+  assert.equal(r.confidenceLevel, 70);
+});
+
+test('unparseable garble that mentions tool_calls is suppressed, never texted as shrapnel', () => {
+  const raw = 'sure thing! "tool_calls" here we go {{{"name": delegate';
+  const r = parseReply(raw);
+  assert.equal(r.legacyText, null, 'JSON shrapnel must not reach the user');
+  assert.equal(r.wasEnvelope, false);
+});
+
+test('wasEnvelope is the retry signal: true for any valid envelope, false for prose/empty', () => {
+  assert.equal(parseReply('{"confidence_level":85,"bubbles":[]}').wasEnvelope, true);
+  assert.equal(parseReply('just prose').wasEnvelope, false);
+  assert.equal(parseReply('').wasEnvelope, false);
+  assert.equal(parseReply(null).wasEnvelope, false);
+});
+
+test('multi-envelope merge (newline-joined blocks) merges tool_calls too, not just bubbles', () => {
+  const raw = '{"bubbles":[{"text":"a"}],"tool_calls":[{"name":"send_reaction","args":{"type":"like"}}]}\n{"bubbles":[{"text":"b"}],"tool_calls":[{"name":"remember_user","args":{"name":"Sam"}}]}';
+  const r = parseReply(raw);
+  assert.equal(r.legacyText, 'a\n---\nb');
+  assert.deepEqual(r.toolCalls?.map(c => c.name), ['send_reaction', 'remember_user']);
+});
+
+// ── buildEnvelopeSchema ──────────────────────────────────────────────────────────────────────────
+
+test('buildEnvelopeSchema without tools returns the plain bubble schema verbatim', () => {
+  assert.equal(buildEnvelopeSchema(), BUBBLE_ENVELOPE_SCHEMA);
+  assert.equal(buildEnvelopeSchema([]), BUBBLE_ENVELOPE_SCHEMA);
+});
+
+test('buildEnvelopeSchema: name enum, flat nullable args union, truncation-safe field order', () => {
+  const schema = buildEnvelopeSchema([
+    { name: 'a_tool', description: 'd', inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['x', 'y'] }, flag: { type: 'boolean' } }, required: ['kind'] } },
+    { name: 'b_tool', description: 'd', inputSchema: { type: 'object', properties: { kind: { type: 'string' }, note: { description: 'untyped' } } } },
+  ]) as {
+    required: string[];
+    properties: { tool_calls: { items: { properties: { name: { enum: string[] }; args: { required: string[]; properties: Record<string, { type: string[] }>; additionalProperties: boolean } } } } };
+  };
+  assert.deepEqual(schema.required, ['confidence_level', 'tool_calls', 'bubbles']);
+  const items = schema.properties.tool_calls.items;
+  assert.deepEqual(items.properties.name.enum, ['a_tool', 'b_tool']);
+  const args = items.properties.args;
+  assert.equal(args.additionalProperties, false);
+  assert.deepEqual([...args.required].sort(), ['flag', 'kind', 'note']); // union across tools, first-wins on dupes
+  assert.deepEqual(args.properties.flag.type, ['boolean', 'null']);
+  assert.deepEqual(args.properties.kind.type, ['string', 'null']); // enum flattens to string (values in description)
+  assert.deepEqual(args.properties.note.type, ['string', 'null']); // untyped arg defaults to string
 });

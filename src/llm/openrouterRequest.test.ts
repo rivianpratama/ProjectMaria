@@ -108,7 +108,7 @@ test('convo_mm role resolves to its OpenRouter model + max_tokens from the role 
   const params = buildOpenRouterParams({ role: 'convo_mm', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(params.model, MODELS.convo_mm.openrouter);
   assert.equal(params.max_tokens, MAX_TOKENS.convo_mm);
-  assert.equal(MAX_TOKENS.convo_mm, 1280); // bumped for JSON-bubble envelope overhead
+  assert.equal(MAX_TOKENS.convo_mm, 2560); // budgets the toolsViaJson envelope (bubbles + written tool_calls)
 });
 
 test('jsonBubbles adds a strict json_schema response_format + require_parameters routing', () => {
@@ -119,8 +119,80 @@ test('jsonBubbles adds a strict json_schema response_format + require_parameters
   assert.equal(rf.json_schema.strict, true);
   assert.deepEqual(rf.json_schema.schema.required, ['confidence_level', 'bubbles']);
   assert.equal((params.provider as { require_parameters?: boolean }).require_parameters, true);
-  // tools still ride alongside — structured outputs coexist with function-calling (verified live)
+  // without toolsViaJson the tools still ride natively (the judge-style shape)
   assert.ok(Array.isArray(params.tools) && params.tools.length === 1);
+});
+
+// ── toolsViaJson: the written-tool-call protocol ─────────────────────────────────────────────────
+
+const CONVO_LIKE_TOOLS = [
+  {
+    name: 'delegate_to_ops',
+    description: 'hand work to ops',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['dealmachine', 'general'], description: 'which lane' },
+        request: { type: 'string' },
+        meta_prompt: { type: 'string' },
+      },
+      required: ['kind', 'request'],
+    },
+  },
+  {
+    name: 'disconnect_gmail',
+    description: 'unlink gmail',
+    inputSchema: { type: 'object', properties: { confirmed: { type: 'boolean' } }, required: ['confirmed'] },
+  },
+];
+
+test('toolsViaJson omits the native tools param and swaps in the extended envelope schema', () => {
+  const params = buildOpenRouterParams({
+    role: 'convo', jsonBubbles: true, toolsViaJson: true,
+    tools: CONVO_LIKE_TOOLS, messages: [{ role: 'user', content: 'x' }],
+  });
+  assert.equal(params.tools, undefined, 'native tools must NOT be sent');
+  const rf = params.response_format as Any;
+  assert.equal(rf.json_schema.strict, true);
+  const schema = rf.json_schema.schema as Any;
+  // truncation-safe field order: confidence first, tool_calls BEFORE bubbles
+  assert.deepEqual(schema.required, ['confidence_level', 'tool_calls', 'bubbles']);
+  assert.deepEqual(Object.keys(schema.properties), ['confidence_level', 'tool_calls', 'bubbles']);
+  // name is a hard enum of exactly the offered tools
+  const items = schema.properties.tool_calls.items;
+  assert.deepEqual(items.properties.name.enum, ['delegate_to_ops', 'disconnect_gmail']);
+  // args is the flat union: every arg from every tool, nullable, strict-required
+  const args = items.properties.args;
+  assert.equal(args.additionalProperties, false);
+  assert.deepEqual(args.required.sort(), ['confirmed', 'kind', 'meta_prompt', 'request']);
+  assert.deepEqual(args.properties.confirmed.type, ['boolean', 'null']);
+  assert.deepEqual(args.properties.kind.type, ['string', 'null']); // enum flattened into the description
+  assert.ok(String(args.properties.kind.description).includes('dealmachine'));
+  assert.equal((params.provider as Any).require_parameters, true);
+});
+
+test('toolsViaJson attaches the response-healing plugin, merged with file-parser when a PDF rides along', () => {
+  const base: LlmRequest = {
+    role: 'convo_mm', jsonBubbles: true, toolsViaJson: true, tools: CONVO_LIKE_TOOLS,
+    messages: [{ role: 'user', content: 'x' }],
+  };
+  const plugins = buildOpenRouterParams(base).plugins as Any[];
+  assert.deepEqual(plugins.map(p => p.id), ['response-healing']);
+
+  const withDoc: LlmRequest = {
+    ...base,
+    messages: [{ role: 'user', content: [{ type: 'document', mediaType: 'application/pdf', data: 'QQ' }] }],
+  };
+  const merged = buildOpenRouterParams(withDoc).plugins as Any[];
+  assert.deepEqual(merged.map(p => p.id), ['response-healing', 'file-parser']);
+});
+
+test('tool-less jsonBubbles callers (composer/autonome/fallfirm shape) are byte-identical to before', () => {
+  const params = buildOpenRouterParams({ role: 'fallfirm', jsonBubbles: true, messages: [{ role: 'user', content: 'x' }] });
+  const schema = (params.response_format as Any).json_schema.schema;
+  assert.deepEqual(schema.required, ['confidence_level', 'bubbles']);
+  assert.equal(params.tools, undefined);
+  assert.equal(params.plugins, undefined);
 });
 
 test('without jsonBubbles there is no response_format (plain call unaffected)', () => {

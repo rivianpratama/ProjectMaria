@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
-import { BUBBLE_ENVELOPE_SCHEMA } from '../pipeline/bubbleJson.js';
+import { BUBBLE_ENVELOPE_SCHEMA, buildEnvelopeSchema, parseReply } from '../pipeline/bubbleJson.js';
 import { buildOpenRouterParams, hasDocument, hasNativeMedia } from './openrouterRequest.js';
 import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
@@ -48,7 +48,9 @@ const MAX_PAUSE_CONTINUATIONS = 4;
 
 async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const model = req.modelOverride || MODELS[req.role].anthropic;
-  const tools: Anthropic.Tool[] = (req.tools ?? []).map(t => ({
+  // toolsViaJson: tools travel inside the envelope schema + prompt docs, never as the native param
+  // (same either/or as the OpenRouter path — both channels at once risks double-dispatch).
+  const tools: Anthropic.Tool[] = req.toolsViaJson ? [] : (req.tools ?? []).map(t => ({
     name: t.name,
     description: t.description,
     input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
@@ -88,7 +90,9 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const buildOutputConfig = (withFormat: boolean): Record<string, unknown> | undefined => {
     const cfg: Record<string, unknown> = {};
     if (effort) cfg.effort = effort;
-    if (withFormat && req.jsonBubbles) cfg.format = { type: 'json_schema', schema: BUBBLE_ENVELOPE_SCHEMA };
+    if (withFormat && req.jsonBubbles) {
+      cfg.format = { type: 'json_schema', schema: req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA };
+    }
     return Object.keys(cfg).length ? cfg : undefined;
   };
 
@@ -112,6 +116,9 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     // Never let schema enforcement take down a chat turn: on a 400 for a jsonBubbles request
     // (e.g. a model/schema-shape rejection), retry once WITHOUT the format — the persona's own
     // JSON contract still applies, and parseReply's passthrough remains the floor beneath that.
+    // Under toolsViaJson the retry deliberately does NOT re-attach native tools: the system prompt
+    // still documents the full tool_calls protocol, so a prompt-only envelope carries the turn
+    // (mixing native tools back in is the one way to double-dispatch the same action).
     if (req.jsonBubbles && (err as { status?: number })?.status === 400) {
       console.warn('[llm] output_config.format rejected on Anthropic — retrying without schema enforcement (prompt-level JSON only)');
       resp = await create(buildOutputConfig(false));
@@ -239,6 +246,22 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
         latencyMs: Date.now() - start,
       });
       throw err;
+    }
+  }
+  // toolsViaJson: the model WROTE its tool calls into the JSON envelope — parse them back into
+  // result.toolCalls here, BEFORE record(), so tracing/the dashboard see them exactly like native
+  // calls and every caller dispatches identically. Dedupe against any native calls (belt-and-braces:
+  // a misconfig or a provider that tool-called anyway must not double-dispatch one action).
+  if (req.toolsViaJson) {
+    const envCalls = parseReply(result.text).toolCalls ?? [];
+    if (envCalls.length) {
+      const seen = new Set(result.toolCalls.map(t => `${t.name} ${JSON.stringify(t.input)}`));
+      for (const c of envCalls) {
+        const key = `${c.name} ${JSON.stringify(c.input)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.toolCalls.push({ name: c.name, input: c.input });
+      }
     }
   }
   record({
