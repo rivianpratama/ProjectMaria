@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
+import { BUBBLE_ENVELOPE_SCHEMA } from '../pipeline/bubbleJson.js';
 import { buildOpenRouterParams, hasDocument, hasNativeMedia } from './openrouterRequest.js';
 import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
@@ -80,20 +81,44 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
         : req.system)
     : undefined;
 
+  // jsonBubbles: enforce the bubble envelope AT THE API on this path too, via structured outputs
+  // (output_config.format, GA — coexists with tools exactly like OpenRouter's response_format).
+  // This closes the fallback hole where a transient OpenRouter failure landed a jsonBubbles turn on
+  // Anthropic with NO schema enforcement, letting prompt-only prose slip out to the bubble splitter.
+  const buildOutputConfig = (withFormat: boolean): Record<string, unknown> | undefined => {
+    const cfg: Record<string, unknown> = {};
+    if (effort) cfg.effort = effort;
+    if (withFormat && req.jsonBubbles) cfg.format = { type: 'json_schema', schema: BUBBLE_ENVELOPE_SCHEMA };
+    return Object.keys(cfg).length ? cfg : undefined;
+  };
+
   // SDK 0.39 doesn't type adaptive thinking or output_config; cast the whole params bag (same
   // precedent as the web_search tool + pause_turn casts elsewhere in this file).
-  const create = () => anthropic.messages.create({
+  const create = (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => anthropic.messages.create({
     model,
     max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
     ...(sendTemp ? { temperature: temp } : {}),
     ...(systemParam !== undefined ? { system: systemParam } : {}),
     ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
-    ...(effort ? { output_config: { effort } } : {}),
+    ...(outputConfig ? { output_config: outputConfig } : {}),
     ...(tools.length ? { tools } : {}),
     messages,
   } as unknown as Anthropic.MessageCreateParamsNonStreaming);
 
-  let resp = await create();
+  let resp: Awaited<ReturnType<typeof create>>;
+  try {
+    resp = await create();
+  } catch (err) {
+    // Never let schema enforcement take down a chat turn: on a 400 for a jsonBubbles request
+    // (e.g. a model/schema-shape rejection), retry once WITHOUT the format — the persona's own
+    // JSON contract still applies, and parseReply's passthrough remains the floor beneath that.
+    if (req.jsonBubbles && (err as { status?: number })?.status === 400) {
+      console.warn('[llm] output_config.format rejected on Anthropic — retrying without schema enforcement (prompt-level JSON only)');
+      resp = await create(buildOutputConfig(false));
+    } else {
+      throw err;
+    }
+  }
   const textParts: string[] = [];
   let toolCalls: LlmResult['toolCalls'] = [];
   // Accumulate usage across pause_turn continuations (web_search), each leg billed separately.

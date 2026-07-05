@@ -11,7 +11,7 @@ import {
 import { validateDirective } from '../../memory/preferences.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
 import { isDuplicateDelegation, getActiveOps, type ActiveOps } from '../../state/opsCoordination.js';
-import { needsGrounding } from '../routingGate.js';
+import { needsGrounding, salvageHoldingText } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
@@ -520,8 +520,14 @@ export async function processConvoResult(args: {
           originConfidence: reply.confidenceLevel,
           createdAt: Date.now(),
         };
-        textParts.length = 0; // drop the un-delegated direct draft; the holding line below replaces it
-        console.log('[convo] routing gate forced delegation for a grounded query');
+        // Keep Maria's own words wherever they're safe: the draft's leading holding-style bubbles
+        // ("lemme check your records for martinez", "give me one sec") survive as the holding text —
+        // only the un-grounded tail (claimed results) is discarded. When the draft has no safe
+        // opener, the voiced instant holding line below takes over as before.
+        const salvaged = salvageHoldingText(normalizedText);
+        textParts.length = 0;
+        if (salvaged) textParts.push(salvaged);
+        console.log(`[convo] routing gate forced delegation for a grounded query${salvaged ? ' (kept the draft’s own holding opener)' : ''}`);
       }
     }
   }
