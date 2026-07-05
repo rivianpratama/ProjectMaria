@@ -17,6 +17,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { processConvoResult, type ChatContext } from './shared.js';
+import { markOpsStart, __resetOpsCoordination } from '../../state/opsCoordination.js';
 import type { LlmResult, LlmToolCall } from '../../llm/types.js';
 
 // Build an LlmResult the way callConvoLLM hands one to processConvoResult: `text` is the JSON bubble
@@ -38,6 +39,10 @@ function makeResult(bubbles: string[], toolCalls: LlmToolCall[], confidence = 85
 
 function delegate(request: string, address?: string): LlmToolCall {
   return { name: 'delegate_to_ops', input: { kind: 'dealmachine', request, address: address ?? null, meta_prompt: null, deal_ref: null } };
+}
+
+function schedule(instruction: string, fireAtIso: string): LlmToolCall {
+  return { name: 'schedule_automation', input: { instruction, schedule_kind: 'once', fire_at: fireAtIso, timezone: 'America/Chicago', title: null, needs_ops: false, ops_kind: null } };
 }
 
 function ctx(): ChatContext {
@@ -132,4 +137,41 @@ test('multi-intent (pleasantry + delegate): non-holding pleasantry is dropped, n
   // The holding-shaped second bubble is safe to keep; a leading non-holding bubble ends salvage, so
   // the whole draft is discarded and voiceInstant fills in. Either way, no fabricated data ships.
   assert.equal(out.delegatedTask!.holdingText, out.text);
+});
+
+test('in-flight duplicate: no new task, and the un-grounded claim is salvaged away (no cross-turn double-say)', async () => {
+  // The model re-delegates an ask ALREADY running; `if (suppressedDuplicate) continue` skips building
+  // a new task, so the salvage's `modelDelegated && delegatedTask` guard would miss it — the inline
+  // claim would ship AND the original in-flight task's composer would re-voice it later. The fix also
+  // salvages on the suppressedDuplicate path; here the !textResponse still_on_it line fills the gap.
+  __resetOpsCoordination();
+  const a = baseArgs();
+  markOpsStart(a.chatId, 'task-A', { kind: 'dealmachine', request: 'owner of 412 Maple' });
+  const res = makeResult(
+    ["the county records show it's owned by an LLC", "pulling the exact entity now"],
+    [delegate('owner of 412 Maple', '412 Maple')],
+  );
+  const out = await processConvoResult({ ...a, res, textToSend: 'who owns 412 maple?' });
+
+  assert.equal(out.delegatedTask, null, 'the in-flight dup was suppressed — no second Ops run');
+  assert.ok(out.text && out.text.trim().length > 0, 'never silent (still_on_it line)');
+  assert.doesNotMatch(out.text!, /county records|owned by an llc|\bllc\b/i, 'the un-grounded claim never ships');
+  __resetOpsCoordination();
+});
+
+test('schedule + delegate: the reminder confirmation survives (salvage must not swallow it)', async () => {
+  // A turn that BOTH schedules and delegates: the model writes the reminder confirmation AND a holding
+  // line. Salvage must NOT nuke the model's text (which would leave the reminder silently set) — the
+  // action-bearing guard skips salvage so the confirmation ("9am") ships.
+  const a = baseArgs();
+  const fireAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const res = makeResult(
+    ["got it, i'll remind you tomorrow at 9am", "pulling comps on 55 Birch now"],
+    [schedule('remind them about 55 Birch', fireAt), delegate('comps on 55 Birch')],
+  );
+  const out = await processConvoResult({ ...a, res, textToSend: 'remind me about 55 Birch tomorrow 9am and pull comps on it' });
+
+  assert.ok(out.delegatedTask, 'the lookup was still delegated');
+  assert.match(out.text!, /9am/i, 'the reminder confirmation was not swallowed by the delegation holding line');
+  assert.match(out.text!, /pulling comps/i, 'the holding line for the lookup also shipped');
 });

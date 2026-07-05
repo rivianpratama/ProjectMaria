@@ -592,8 +592,18 @@ export async function processConvoResult(args: {
   // ships unchanged. Tradeoff: on a multi-intent turn ("thanks, also pull comps") the leading pleasantry
   // is lost when it isn't holding-shaped — losing "you're welcome!" is acceptable; shipping an
   // un-grounded data claim next to the composer's grounded one is not. If salvage yields nothing, the
-  // !textResponse voiceInstant holding line below fires as before.
-  if (modelDelegated && delegatedTask) {
+  // !textResponse voiceInstant line below fires as before.
+  // Two boundary conditions beyond the obvious `modelDelegated && delegatedTask`:
+  //   • suppressedDuplicate: the model re-delegated a dup of an IN-FLIGHT task, so no new task is built
+  //     (we `continue` past the assignment) — but the ORIGINAL task's composer is still coming and will
+  //     re-voice any claim the model wrote this turn. Same double-say, so salvage here too; the
+  //     !textResponse still_on_it voiceInstant below fills the gap when salvage yields nothing.
+  //   • NOT on an action-bearing turn (schedule / disconnect / note / list outcome): there the model's
+  //     text legitimately voices the ACTION's confirmation, not an un-grounded Ops answer. Nuking it
+  //     would leave the confirmation unsaid — the !textResponse-gated voiceOutcome lines below would be
+  //     blocked by the delegation's holding line, silently dropping "your 9am reminder is set".
+  const actionBearing = !!scheduleConfirmation || !!disconnectConfirmation || !!noteConfirmation || outcomeParts.length > 0;
+  if (((modelDelegated && delegatedTask) || suppressedDuplicate) && !actionBearing) {
     const salvaged = salvageHoldingText(normalizedText);
     textParts.length = 0;
     if (salvaged) textParts.push(salvaged);
