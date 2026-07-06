@@ -64,6 +64,59 @@ export interface ExtractResult {
   warning?: string;
 }
 
+// Gmail frequently reports PDFs as application/octet-stream (and occasionally x-pdf), so the mime
+// gate alone would refuse real PDFs. Let those through and verify the %PDF magic bytes after fetch.
+const PDF_MIME_ALLOWED = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream']);
+
+/** Pre-fetch gate on the metadata Gmail reports. null = worth fetching. */
+export function pdfGateReason(
+  mimeType?: string,
+  sizeBytes?: number,
+): { status: 'not_pdf' | 'too_large'; warning: string } | null {
+  if (mimeType && !PDF_MIME_ALLOWED.has(mimeType.toLowerCase().split(';')[0].trim())) {
+    return { status: 'not_pdf', warning: `unsupported attachment type ${mimeType}` };
+  }
+  if (sizeBytes && sizeBytes > MAX_PDF_BYTES) {
+    return { status: 'too_large', warning: 'PDF exceeds size limit for inline reading' };
+  }
+  return null;
+}
+
+/** Post-fetch content check. The header must appear near the start (some generators prepend a BOM/junk line). */
+export function looksLikePdf(buffer: Buffer): boolean {
+  return buffer.subarray(0, 1024).includes('%PDF-');
+}
+
+type PdfFetch =
+  | { status: 'ok'; buffer: Buffer }
+  | { status: 'too_large' | 'not_pdf' | 'error'; buffer: null; warning: string };
+
+/** Fetch + validate a Gmail attachment as a PDF. Shared gate for every PDF-reading tool. */
+async function fetchPdfAttachment(args: {
+  handle: string;
+  messageId: string;
+  attachmentId: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}): Promise<PdfFetch> {
+  const gated = pdfGateReason(args.mimeType, args.sizeBytes);
+  if (gated) return { ...gated, buffer: null };
+  let buffer: Buffer;
+  try {
+    buffer = await getAttachment(args.handle, args.messageId, args.attachmentId);
+  } catch (err) {
+    console.error('[contracts] attachment fetch failed', err);
+    return { status: 'error', buffer: null, warning: 'could not fetch attachment' };
+  }
+  if (buffer.byteLength > MAX_PDF_BYTES) {
+    return { status: 'too_large', buffer: null, warning: 'PDF exceeds size limit for inline reading' };
+  }
+  if (!looksLikePdf(buffer)) {
+    return { status: 'not_pdf', buffer: null, warning: 'attachment content is not a PDF' };
+  }
+  return { status: 'ok', buffer };
+}
+
 export async function extractContractFacts(args: {
   handle: string;
   messageId: string;
@@ -72,23 +125,9 @@ export async function extractContractFacts(args: {
   sizeBytes?: number;
   dealId?: string;
 }): Promise<ExtractResult> {
-  if (args.mimeType && args.mimeType !== 'application/pdf') {
-    return { status: 'not_pdf', facts: null, warning: `unsupported attachment type ${args.mimeType}` };
-  }
-  if (args.sizeBytes && args.sizeBytes > MAX_PDF_BYTES) {
-    return { status: 'too_large', facts: null, warning: 'PDF exceeds size limit for inline extraction' };
-  }
-
-  let buffer: Buffer;
-  try {
-    buffer = await getAttachment(args.handle, args.messageId, args.attachmentId);
-  } catch (err) {
-    console.error('[contracts] attachment fetch failed', err);
-    return { status: 'error', facts: null, warning: 'could not fetch attachment' };
-  }
-  if (buffer.byteLength > MAX_PDF_BYTES) {
-    return { status: 'too_large', facts: null, warning: 'PDF exceeds size limit for inline extraction' };
-  }
+  const fetched = await fetchPdfAttachment(args);
+  if (fetched.status !== 'ok') return { status: fetched.status, facts: null, warning: fetched.warning };
+  const buffer = fetched.buffer;
 
   try {
     const res = await callLLM({

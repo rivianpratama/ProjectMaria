@@ -48,7 +48,7 @@ function buildTaskPrompt(task: OpsTask): string {
 // only tools the user would notice (a real data pull, not a tiny internal lookup) are included.
 const PROGRESS_PHRASE_TOOLS = new Set([
   'list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies',
-  'pipeline_stalled', 'search_deal_emails', 'read_email', 'extract_contract_facts',
+  'pipeline_stalled', 'search_deal_emails', 'read_email', 'read_attachment', 'extract_contract_facts',
   'assemble_party_map', 'client_history', 'lookup_property', 'dealmachine_request',
 ]);
 

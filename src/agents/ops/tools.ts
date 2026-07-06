@@ -7,6 +7,7 @@ import { lookupPropertyByAddress, formatPropertyForIMessage, dealmachineRequest,
 import { findDealEmails, fetchMessageById, fetchThread, getGmailDocs } from '../../services/gmail.js';
 import { searchMessages } from '../../db/repositories/conversations.js';
 import { extractContractFacts } from '../../services/contracts.js';
+import { readEmailAttachment } from '../../services/attachments.js';
 import { assemblePartyMap } from '../../services/parties.js';
 import { clientHistory } from '../../services/clientHistory.js';
 import { draftEmail, DraftType } from '../../services/drafting.js';
@@ -60,9 +61,14 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: "Read email content from the user's Gmail. Pass message_id for one full body (plus attachment ids), or thread_id for the whole conversation oldest-first (use for \"has X responded\", back-and-forth, and timeline questions). Get ids from search_deal_emails.",
     inputSchema: { type: 'object', properties: { message_id: { type: 'string' }, thread_id: { type: 'string' } } },
   },
+  read_attachment: {
+    name: 'read_attachment',
+    description: "OPEN and read ANY attachment from the user's Gmail — PDFs (inspection reports, notices, disclosures, appraisals), photos/images, text-based files (csv, txt, html, eml, json, ics), even audio/video. Pass the message_id + attachment_id (copy the attachment id EXACTLY as returned by search_deal_emails/read_email; pass filename and mime_type too when you have them) and a question saying what to look for, or \"summarize this document\". Returns what the attachment actually contains. If a search hit lists an attachment that could hold the answer, open it with this tool — never conclude a document is missing while an unopened attachment sits in the results. Office files (docx/xlsx/pptx) can't be opened — the tool says so; relay that honestly. For a contract/addendum whose facts should be SAVED to the deal, use extract_contract_facts instead.",
+    inputSchema: { type: 'object', properties: { message_id: { type: 'string' }, attachment_id: { type: 'string' }, question: { type: 'string', description: 'What to find or answer from the attachment, or "summarize this document".' }, filename: { type: 'string' }, mime_type: { type: 'string' }, size_bytes: { type: 'number' } }, required: ['message_id', 'attachment_id', 'question'] },
+  },
   extract_contract_facts: {
     name: 'extract_contract_facts',
-    description: 'Extract structured contract facts (deadlines, price, earnest money, contingencies, inclusions, AS-IS, etc.) from a PDF attachment found via search_deal_emails. Requires message_id and attachment_id; pass the address so the facts attach to the right deal.',
+    description: 'Extract structured contract facts (deadlines, price, earnest money, contingencies, inclusions, AS-IS, etc.) from a PDF attachment found via search_deal_emails, and SAVE them to the deal. Requires message_id and attachment_id; pass the address so the facts attach to the right deal. For just reading/answering from a PDF without persisting, use read_attachment.',
     inputSchema: { type: 'object', properties: { message_id: { type: 'string' }, attachment_id: { type: 'string' }, address: { type: 'string' }, mime_type: { type: 'string' }, size_bytes: { type: 'number' } }, required: ['message_id', 'attachment_id', 'address'] },
   },
   get_deal_facts: {
@@ -166,7 +172,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 // read-only union so one investigation can combine Gmail + DealMachine + web + the deal DB.
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
-  contract_intel: ['search_deal_emails', 'read_email', 'gmail_docs', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
+  contract_intel: ['search_deal_emails', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
   pipeline_view: ['list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails', 'read_email', 'gmail_docs'],
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
@@ -322,6 +328,21 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         return { result:
           `From: ${msg.from}\nTo: ${msg.to.join(', ')}\nDate: ${msg.date}\nSubject: ${msg.subject}\nThread: ${msg.threadId}\n\n${msg.bodyText.trim() || '(no body text)'}` +
           (msg.attachments.length ? `\n\nattachments: ${msg.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '') };
+      }
+      case 'read_attachment': {
+        const r = await readEmailAttachment({
+          handle: task.agentHandle,
+          messageId: String(input.message_id),
+          attachmentId: String(input.attachment_id),
+          question: String(input.question ?? ''),
+          filename: input.filename ? String(input.filename) : undefined,
+          mimeType: input.mime_type ? String(input.mime_type) : undefined,
+          sizeBytes: input.size_bytes ? Number(input.size_bytes) : undefined,
+          chatId: task.chatId,
+          taskId: task.id,
+        });
+        if (r.status !== 'ok' || !r.answer) return { result: `attachment read ${r.status}${r.warning ? `: ${r.warning}` : ''}` };
+        return { result: r.answer };
       }
       case 'extract_contract_facts': {
         const dealId = await ensureDeal(task, String(input.address));

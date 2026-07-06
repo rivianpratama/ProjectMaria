@@ -620,7 +620,11 @@ export async function processConvoResult(args: {
   //     blocked by the delegation's holding line, silently dropping "your 9am reminder is set".
   const actionBearing = !!scheduleConfirmation || !!disconnectConfirmation || !!noteConfirmation || outcomeParts.length > 0;
   if (((modelDelegated && delegatedTask) || suppressedDuplicate) && !actionBearing) {
-    const salvaged = salvageHoldingText(normalizedText);
+    // Ground = the user's own words for this ask: a figure they said themselves ("412 Maple") is an
+    // echo the holding text may repeat, never a fabrication. Keeps Maria's persona-written holding
+    // openers shipping instead of being replaced by the voiced fallback line.
+    const ground = [textToSend, delegatedTask?.request, delegatedTask?.addressHint, delegatedTask?.dealHint].filter(Boolean).join('\n');
+    const salvaged = salvageHoldingText(normalizedText, ground);
     textParts.length = 0;
     if (salvaged) textParts.push(salvaged);
   }
@@ -659,8 +663,9 @@ export async function processConvoResult(args: {
         // Keep Maria's own words wherever they're safe: the draft's leading holding-style bubbles
         // ("lemme check your records for martinez", "give me one sec") survive as the holding text —
         // only the un-grounded tail (claimed results) is discarded. When the draft has no safe
-        // opener, the voiced instant holding line below takes over as before.
-        const salvaged = salvageHoldingText(normalizedText);
+        // opener, the voiced instant holding line below takes over as before. lastUser is the ground:
+        // figures the user said themselves may echo in the holding line.
+        const salvaged = salvageHoldingText(normalizedText, lastUser);
         textParts.length = 0;
         if (salvaged) textParts.push(salvaged);
         console.log(`[convo] routing gate forced delegation for a grounded query${salvaged ? ' (kept the draft’s own holding opener)' : ''}`);
@@ -676,7 +681,15 @@ export async function processConvoResult(args: {
   // fallfirm/floor.ts pools as the zero-latency fallback if its call fails. This sits on the live reply
   // path but is the rare branch — the model normally writes its own holding line and this is skipped.
   if (!textResponse && delegatedTask) textResponse = await voiceInstant({ kind: 'holding', taskKind: delegatedTask.kind, request: delegatedTask.request, addressHint: delegatedTask.addressHint, dealHint: delegatedTask.dealHint }, chatId, handle ?? '');
-  if (!textResponse && suppressedDuplicate) textResponse = await voiceInstant({ kind: 'still_on_it', request: textToSend }, chatId, handle ?? '');
+  if (!textResponse && suppressedDuplicate) {
+    const line = await voiceInstant({ kind: 'still_on_it', request: textToSend }, chatId, handle ?? '');
+    // This reassurance can race the real answer: voiceInstant is a model call, and the in-flight task
+    // it reassures about can settle while it runs (markOpsDone fires only AFTER the answer is sent).
+    // If nothing is in flight anymore, the answer is already on their screen — a late "still on it"
+    // would land AFTER it and read as a contradiction. Silence is the right reply to their nudge then.
+    if (getActiveOps(chatId).length) textResponse = line;
+    else console.log('[convo] dropped a stale still_on_it — the in-flight task answered while it was being voiced');
+  }
   if (!textResponse && gmailConsentUrl) textResponse = await voiceInstant({ kind: 'gmail_connect', request: textToSend }, chatId, handle ?? '');
   // Tool-outcome confirmations the model didn't voice itself: Fallfirm voices them in Maria's tone.
   if (!textResponse && scheduleConfirmation) textResponse = await voiceOutcome(scheduleConfirmation, chatId, handle);

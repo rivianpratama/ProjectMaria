@@ -122,10 +122,11 @@ test('delegate with EMPTY bubbles: voiceInstant holding path produces text', asy
   assert.equal(out.delegatedTask!.holdingText, out.text);
 });
 
-test('multi-intent (pleasantry + delegate): non-holding pleasantry is dropped, no data leaks', async () => {
+test('multi-intent (pleasantry + delegate): the ack opener AND the holding line both ship, no data leaks', async () => {
   const a = baseArgs();
-  // "you're welcome!" is not holding-shaped, so salvage stops before it → the pleasantry is lost
-  // (documented tradeoff) and the voiced holding line takes over. The point is no un-grounded claim.
+  // "you're welcome!" is a legit ack opener leading into a real holding bubble — Maria's own words
+  // ship (the 2026-07-06 Fallfirm-override fix: model text is kept whenever safe, Fallfirm only
+  // fills genuine gaps). The digits ("55 Birch") are the user's own words, so they're a safe echo.
   const res = makeResult(
     ["you're welcome!", "pulling comps on 55 Birch now"],
     [delegate('comps on 55 Birch')],
@@ -133,9 +134,25 @@ test('multi-intent (pleasantry + delegate): non-holding pleasantry is dropped, n
   const out = await processConvoResult({ ...a, res, textToSend: 'thanks, also pull comps on 55 Birch' });
 
   assert.ok(out.delegatedTask);
-  assert.ok(out.text && out.text.trim().length > 0);
-  // The holding-shaped second bubble is safe to keep; a leading non-holding bubble ends salvage, so
-  // the whole draft is discarded and voiceInstant fills in. Either way, no fabricated data ships.
+  assert.match(out.text!, /you'?re welcome/i, "Maria's own pleasantry survives");
+  assert.match(out.text!, /pulling comps on 55 Birch now/i, 'her own holding line ships, not a generated one');
+  assert.equal(out.delegatedTask!.holdingText, out.text);
+});
+
+test("persona-example holding text with the user's own address digits ships verbatim (no Fallfirm override)", async () => {
+  const a = baseArgs();
+  // The reported bug: Convo responds with a persona-compliant holding text; the old salvage killed it
+  // (any-digit rule) and the later-returning Fallfirm line replaced Convo's response. Now the user's
+  // own figures are a grounded echo and Maria's words ship untouched.
+  const res = makeResult(
+    ["okay that's a real question", 'pulling the comps on 412 Maple now'],
+    [delegate('comps on 412 Maple', '412 Maple')],
+  );
+  const out = await processConvoResult({ ...a, res, textToSend: 'pull comps on 412 Maple' });
+
+  assert.ok(out.delegatedTask);
+  assert.equal(out.text, "okay that's a real question\n---\npulling the comps on 412 Maple now",
+    "Convo's own reply ships — Fallfirm never overrides a safe model-written holding text");
   assert.equal(out.delegatedTask!.holdingText, out.text);
 });
 
