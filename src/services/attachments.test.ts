@@ -55,12 +55,23 @@ test('text files by mime, extension, and content heuristic', () => {
   assert.equal(detectAttachmentKind(Buffer.from('{"a":1}'), 'application/json').kind, 'text');
 });
 
-test('office/zip files are refused honestly with the format named', () => {
-  const docx = detectAttachmentKind(Buffer.from('PK\x03\x04rest-of-zip'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'contract.docx');
-  assert.equal(docx.kind, 'unsupported');
-  assert.match((docx as { reason: string }).reason, /Word document/);
+test('office files are recognized for text conversion — by extension and by mime alone', () => {
+  const docx = detectAttachmentKind(Buffer.from('PK\x03\x04rest-of-zip'), 'application/octet-stream', 'contract.docx');
+  assert.deepEqual(docx, { kind: 'office', format: 'Word document (.docx)' });
   const xlsx = detectAttachmentKind(Buffer.from('PK\x03\x04rest'), undefined, 'comps.xlsx');
-  assert.match((xlsx as { reason: string }).reason, /Excel/);
+  assert.deepEqual(xlsx, { kind: 'office', format: 'Excel spreadsheet (.xlsx)' });
+  // no useful extension — the declared office mime is enough
+  const byMime = detectAttachmentKind(Buffer.from('PK\x03\x04rest'), 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'deck');
+  assert.deepEqual(byMime, { kind: 'office', format: 'PowerPoint deck (.pptx)' });
+});
+
+test('plain zip archives and legacy OLE Office files are refused honestly', () => {
+  const zip = detectAttachmentKind(Buffer.from('PK\x03\x04rest'), 'application/zip', 'photos.zip');
+  assert.equal(zip.kind, 'unsupported');
+  assert.match((zip as { reason: string }).reason, /zip archive/);
+  const doc = detectAttachmentKind(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), 'application/msword', 'old.doc');
+  assert.equal(doc.kind, 'unsupported');
+  assert.match((doc as { reason: string }).reason, /legacy Office/);
 });
 
 test('binary junk is unsupported, not silently misread as text', () => {

@@ -16,6 +16,16 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.OPS_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
   },
+  // Ops-MM: the Ops engine's media reader — audio/video email attachments (read_attachment tool).
+  // The Ops-tier models can't take native audio/video, so this role runs a file-native model on
+  // OpenRouter (same lane class as convo_mm, but tuned/priced independently: changing the chat
+  // voice's model must never silently change what Ops can hear/watch). OpenRouter-only, no
+  // fallback (hasNativeMedia blocks it — Anthropic can't run these). The anthropic slug is a
+  // required placeholder.
+  ops_mm: {
+    anthropic: process.env.OPS_MM_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.OPS_MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
+  },
   classify: {
     anthropic: process.env.CLASSIFY_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.CLASSIFY_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
@@ -70,6 +80,7 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // they're output constraints (one word), not budgets.
   convo: 8192,
   ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). 64k is the max safe on both lanes non-streaming — 128K (Opus 4.8's cap) needs streaming, and gpt-5.4 may cap lower.
+  ops_mm: 8192, // describes/transcribes one attachment — voicer-tier budget is plenty
   classify: 20,
   autonome: 8192,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
@@ -118,24 +129,24 @@ function parseTemp(raw: string | undefined, fallback: number | null): number | n
 
 /** Adaptive extended thinking, per role. Ops only (env: OPS_THINKING). */
 export const THINKING: Record<LlmRole, boolean> = {
-  convo: false, ops: parseThinking(process.env.OPS_THINKING, true), classify: false,
+  convo: false, ops: parseThinking(process.env.OPS_THINKING, true), ops_mm: false, classify: false,
   autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
 };
 /** Reasoning effort, per role. Ops only (env: OPS_EFFORT). null = don't send the param. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
-  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'), classify: null,
+  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'), ops_mm: null, classify: null,
   autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
 };
 /** Cache the large, stable system prefix, per role. Ops only (env: OPS_CACHE_SYSTEM). */
 export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
-  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true), classify: false,
+  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true), ops_mm: false, classify: false,
   autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
 };
 /** Sampling temperature, per role. Ops only (env: OPS_TEMPERATURE). null = don't send it.
  *  NOTE: temperature and extended thinking are mutually exclusive on Claude 4.x — the Anthropic path
  *  drops temperature when thinking is on (set OPS_THINKING=off to use it there). */
 export const TEMPERATURE: Record<LlmRole, number | null> = {
-  convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null), classify: null,
+  convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null), ops_mm: null, classify: null,
   autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
 };
 
@@ -166,6 +177,8 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   // Multimodal route is OpenRouter-only (native audio/video), so default this role to openrouter
   // even if CONVO_MM_PROVIDER is unset.
   convo_mm: parseProvider('CONVO_MM_PROVIDER', 'openrouter'),
+  // Ops-MM (audio/video attachment reader) is native-media like convo_mm: OpenRouter-only default.
+  ops_mm: parseProvider('OPS_MM_PROVIDER', 'openrouter'),
   // Reanalyze runs on DeepSeek (OpenRouter) — default to openrouter even if the env line is missing.
   reanalyze: parseProvider('REANALYZE_PROVIDER', 'openrouter'),
   // Fallfirm: Anthropic primary like the other Haiku voicers, OpenRouter as transient fallback.

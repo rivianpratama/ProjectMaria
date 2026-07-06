@@ -1,9 +1,12 @@
 // General attachment intelligence: open ANY Gmail attachment a model lane can ingest and answer
 // a question about it. PDFs, images, and text-based files run on the Ops lane (native document /
-// image input + inlined text). Audio/video can't enter the Ops models, so they route to the
-// native-media lane (the convo_mm model on OpenRouter, same lane the multimodal chat route uses).
-// Formats no lane can open (office docs, archives, executables) fail honestly with a reason the
-// agent can relay — never a hallucinated "read".
+// image input + inlined text). Office files (docx/xlsx/pptx/odt/ods/odp) are converted to plain
+// text server-side (officeparser) and inlined the same way. Audio/video can't enter the Ops
+// models, so they route to the ops_mm role — Ops's own native-media lane (a file-native model on
+// OpenRouter, tuned independently from the convo_mm chat voice). Formats no lane can open (legacy
+// .doc/.xls, archives, executables) fail honestly with a reason the agent can relay — never a
+// hallucinated "read".
+import { parseOfficeAsync } from 'officeparser';
 import { callLLM } from '../llm/callLLM.js';
 import { getAttachment } from './gmail.js';
 import { looksLikePdf } from './contracts.js';
@@ -20,6 +23,7 @@ export type AttachmentKind =
   | { kind: 'audio'; mimeType: string }
   | { kind: 'video'; mimeType: string }
   | { kind: 'text' }
+  | { kind: 'office'; format: string } // human-readable format name, e.g. "Word document (.docx)"
   | { kind: 'unsupported'; reason: string };
 
 const TEXT_MIMES = new Set([
@@ -29,10 +33,18 @@ const TEXT_MIMES = new Set([
 const TEXT_EXTS = new Set([
   'txt', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'eml', 'ics', 'md', 'log', 'rtf', 'yaml', 'yml',
 ]);
-// Zip containers we can name precisely in the refusal (the model cannot open these raw).
-const ZIP_FORMATS: Record<string, string> = {
-  docx: 'a Word document (.docx)', xlsx: 'an Excel spreadsheet (.xlsx)', pptx: 'a PowerPoint deck (.pptx)',
-  zip: 'a ZIP archive',
+// Zip-container office formats officeparser converts to text (keyed by extension).
+const OFFICE_EXTS: Record<string, string> = {
+  docx: 'Word document (.docx)', xlsx: 'Excel spreadsheet (.xlsx)', pptx: 'PowerPoint deck (.pptx)',
+  odt: 'OpenDocument text (.odt)', ods: 'OpenDocument spreadsheet (.ods)', odp: 'OpenDocument presentation (.odp)',
+};
+const OFFICE_MIMES: Record<string, string> = {
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': OFFICE_EXTS.docx,
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': OFFICE_EXTS.xlsx,
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': OFFICE_EXTS.pptx,
+  'application/vnd.oasis.opendocument.text': OFFICE_EXTS.odt,
+  'application/vnd.oasis.opendocument.spreadsheet': OFFICE_EXTS.ods,
+  'application/vnd.oasis.opendocument.presentation': OFFICE_EXTS.odp,
 };
 
 function ext(filename?: string): string {
@@ -81,8 +93,13 @@ export function detectAttachmentKind(buffer: Buffer, mimeType?: string, filename
   }
   if (head.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) return { kind: 'video', mimeType: 'video/webm' };
   if (head.subarray(0, 2).toString('latin1') === 'PK') {
-    const named = ZIP_FORMATS[e];
-    return { kind: 'unsupported', reason: `${named ?? 'a zip-based file'} — the model cannot open it directly; ask the sender for a PDF export` };
+    const format = OFFICE_EXTS[e] ?? OFFICE_MIMES[mime];
+    if (format) return { kind: 'office', format };
+    return { kind: 'unsupported', reason: `a zip archive${e ? ` (.${e})` : ''} — the model cannot open it directly; ask the sender for the files individually or a PDF export` };
+  }
+  // Legacy OLE binaries (.doc/.xls/.ppt from pre-2007 Office) — nothing on the stack parses these.
+  if (head.subarray(0, 4).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0]))) {
+    return { kind: 'unsupported', reason: `a legacy Office file${e ? ` (.${e})` : ''} — only modern formats (docx/xlsx/pptx) can be read; ask the sender to resave it or export a PDF` };
   }
 
   // --- reported mime ---
@@ -91,9 +108,11 @@ export function detectAttachmentKind(buffer: Buffer, mimeType?: string, filename
   if (mime.startsWith('audio/')) return { kind: 'audio', mimeType: mime };
   if (mime.startsWith('video/')) return { kind: 'video', mimeType: mime };
   if (mime.startsWith('text/') || TEXT_MIMES.has(mime)) return { kind: 'text' };
+  if (OFFICE_MIMES[mime]) return { kind: 'office', format: OFFICE_MIMES[mime] };
 
   // --- filename extension, then content heuristic ---
   if (TEXT_EXTS.has(e)) return { kind: 'text' };
+  if (OFFICE_EXTS[e]) return { kind: 'office', format: OFFICE_EXTS[e] };
   if (looksLikeText(buffer)) return { kind: 'text' };
 
   return { kind: 'unsupported', reason: `unrecognized format (${mime || 'unknown type'}${e ? `, .${e}` : ''}) — not a document/image/text/audio/video the model can open` };
@@ -151,8 +170,8 @@ export async function readEmailAttachment(args: {
     return { status: 'too_large', answer: null, warning: 'attachment exceeds the size limit for inline reading' };
   }
 
-  // Ops lane for anything its models ingest natively; the native-media lane (convo_mm model,
-  // OpenRouter-only) for audio/video, which no Ops model accepts.
+  // Ops lane for anything its models ingest natively (plus office files converted to text
+  // server-side); the ops_mm native-media lane for audio/video, which no Ops model accepts.
   let role: LlmRole = 'ops';
   const content: LlmContentBlock[] = [];
   let kindNoun = 'document';
@@ -167,14 +186,31 @@ export async function readEmailAttachment(args: {
       break;
     case 'audio':
       kindNoun = 'audio recording';
-      role = 'convo_mm';
+      role = 'ops_mm';
       content.push({ type: 'audio', mimeType: detected.mimeType, data: buffer.toString('base64'), format: formatFromMime(detected.mimeType) });
       break;
     case 'video':
       kindNoun = 'video';
-      role = 'convo_mm';
+      role = 'ops_mm';
       content.push({ type: 'video', mimeType: detected.mimeType, data: buffer.toString('base64') });
       break;
+    case 'office': {
+      kindNoun = `${detected.format}, converted to plain text`;
+      let extracted: string;
+      try {
+        extracted = (await parseOfficeAsync(buffer)).trim();
+      } catch (err) {
+        console.error('[attachments] office parse failed', err);
+        return { status: 'unsupported', answer: null, warning: `${detected.format} could not be parsed — it may be corrupt or password-protected; ask the sender for a PDF export` };
+      }
+      if (!extracted) return { status: 'unsupported', answer: null, warning: `${detected.format} contained no extractable text (it may be image-only); ask the sender for a PDF export` };
+      const truncated = extracted.length > MAX_TEXT_CHARS;
+      content.push({
+        type: 'text',
+        text: `Attachment content (extracted text${truncated ? `, first ${MAX_TEXT_CHARS} characters — file is longer` : ''}; tables are flattened to lines):\n---\n${extracted.slice(0, MAX_TEXT_CHARS)}\n---`,
+      });
+      break;
+    }
     case 'text': {
       kindNoun = 'text file';
       const decoded = buffer.toString('utf8');
