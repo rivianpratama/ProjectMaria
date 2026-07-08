@@ -12,6 +12,7 @@ import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
 import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
+import { stampContent, describeGap } from '../pipeline/chatTime.js';
 import { voiceOutcome } from './fallfirm/client.js';
 import { type Outcome } from './fallfirm/floor.js';
 import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js';
@@ -185,6 +186,15 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     instruction += `\n\nthe last thing you said to them is below. it's ALREADY on their screen — never retype it or any part of it. your reply is the next text after it: fresh words that pick up where it left off, not a continuation of its sentence:\n"${task.holdingText}"`;
   }
 
+  // How long they actually waited on the holding line (single app clock: task.createdAt and now
+  // are both stamped by this process). Most looks land in seconds-to-minutes and deserve no
+  // mention; past 10 minutes a person would give the wait one light beat, so tell the composer —
+  // capped hard at one, folded into the delivery, never an apology tour.
+  const waitMs = Date.now() - task.createdAt;
+  if (waitMs > 10 * 60_000) {
+    instruction += `\n\nthis look ran long on your end — they've been waiting ${describeGap(waitMs)}. ONE light half-beat nod to the wait ("took me a minute, but got it" energy), folded into the delivery, never an apology tour, never a precise duration.`;
+  }
+
   try {
     // Recent history for VOICE/continuity only — so the late reply reads like the same Maria.
     // Facts still come ONLY from `instruction`, placed last; the persona enforces "the thread is
@@ -212,7 +222,8 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one passing mention of the rest (a statement of what's in reach, never a "want me to?" question), stop. always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
 
     const messages: LlmMessage[] = [
-      ...history.slice(-10).map(m => ({ role: m.role, content: m.content })),
+      // Wall-clock stamps on the voice window (chatTime.ts), same as every other agent's history.
+      ...history.slice(-10).map(m => ({ role: m.role, content: stampContent(m.content, m.at) })),
       { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` },
     ];
     const system = loadContext('composer');

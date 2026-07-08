@@ -16,6 +16,7 @@ import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from
 import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
+import { stampContent, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
@@ -254,6 +255,8 @@ export function buildSystemPrompt(
   // The tools offered this turn. Under toolsViaJson they aren't sent as the native API param, so
   // the prompt must carry their docs (renderToolDocs) — pass the SAME list given to the LLM request.
   tools?: LlmToolDef[],
+  // The stored thread as fetched this turn (pre-append) — feeds the "Conversation timing" block.
+  history?: StoredMessage[],
 ): string {
   const persona = loadContext('convo');
 
@@ -336,6 +339,13 @@ export function buildSystemPrompt(
   }).format(now);
   dyn.push(`## Current time\nRight now it's ${now.toISOString()} (UTC), which is ${localTime} in ${DEFAULT_TZ}.\nThe user's timezone is ${DEFAULT_TZ}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${DEFAULT_TZ} unless they say otherwise.`);
 
+  // Precomputed timing read of the thread (gap since it was last alive, whose wait it is, regime) —
+  // the model never does date math itself. `history` is the stored thread BEFORE this turn's inbound
+  // message is appended (the clients fetch before addMessage), so a trailing user turn means their
+  // text sat unanswered — Maria's wait; a trailing assistant turn means the user is coming back.
+  // Sits right after "Current time" so all the clock facts land together near the recency anchor.
+  if (history) dyn.push(renderConversationTiming(history, now.getTime()));
+
   if (extraSection) dyn.push(extraSection);
 
   // The LAST tokens of the system prompt get the strongest recency attention (charter §11.3), so the
@@ -361,10 +371,16 @@ export function annotateReply(text: string, repliedToText?: string): string {
   return `[replying to your earlier text: "${snippet}"]\n${text}`;
 }
 
-export function formatHistory(messages: StoredMessage[], isGroupChat: boolean): LlmMessage[] {
+// Each turn is stamped with its wall-clock marker (from the stored `at`, rendered at format time)
+// so the model can read the thread's rhythm — see src/pipeline/chatTime.ts. Stamp precedes the
+// group handle so the handle stays adjacent to the content it attributes. `nowMs` is a test seam.
+export function formatHistory(messages: StoredMessage[], isGroupChat: boolean, nowMs = Date.now()): LlmMessage[] {
   return messages.map(msg => ({
     role: msg.role,
-    content: isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
+    content: stampContent(
+      isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
+      msg.at, nowMs,
+    ),
   }));
 }
 

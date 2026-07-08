@@ -22,6 +22,7 @@ import { withChatLock } from './state/sendQueue.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
 import { mergeBurst } from './state/burstMerge.js';
 import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
+import { stripTimestampMarker } from './pipeline/chatTime.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { createAdminDashboardRouter } from './diagnostics/adminDashboard.js';
@@ -315,8 +316,15 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
   // reply target; without it we fall back to replyToFirst.
   const prepared: { text: string; replyTo?: ReplyTo }[] = [];
   for (let i = 0; i < rawBubbles.length; i++) {
-    const stripped = stripReplyTag(rawBubbles[i]);
+    let stripped = stripReplyTag(rawBubbles[i]);
     if (stripped !== rawBubbles[i]) console.warn('[guardrail] stripped a reply-routing tag from a user-facing bubble');
+    // History turns now carry `[9:14 AM]`-style timestamp markers (chatTime.ts); a model slip that
+    // echoes one at the head of a bubble is scrubbed here, same rationale as the [[re:N]] backstop.
+    const unstamped = stripTimestampMarker(stripped);
+    if (unstamped !== stripped) {
+      console.warn('[guardrail] stripped an echoed timestamp marker from a user-facing bubble');
+      stripped = unstamped;
+    }
     const text = stripOpsScaffolding(redactInternalTools(stripped));
     if (!text) continue;
     const replyTo = opts.targets?.[i] ?? (i === 0 ? opts.replyToFirst : undefined);

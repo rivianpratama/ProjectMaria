@@ -13,26 +13,31 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { stampContent, conversationTimingLine } from '../../pipeline/chatTime.js';
 import type { LlmMessage } from '../../llm/types.js';
 import { fallfirmFloor, type Outcome } from './floor.js';
 
 export type { Outcome, OutcomeKind } from './floor.js';
 
 // Recent turns prepended for voice/continuity ONLY — never a fact source (facts come from the
-// outcome). Mirrors the composer/autonome window.
+// outcome). Mirrors the composer/autonome window. Each turn carries its wall-clock stamp
+// (src/pipeline/chatTime.ts) so a cold thread isn't voiced like a live one.
 const HISTORY_WINDOW = 8;
 
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
 }
 
 // The dynamic block: who they are, the recent ask for continuity, and the outcome to voice. Hard
 // facts (a time, the consent URL) are labeled "relay exactly" — fidelity, same as the Composer.
-function buildOutcomeBrief(o: Outcome, userCtx: string): string {
+// `timingLine`, when set, says how cold the thread is — this voicer can fire out-of-band (Judge/
+// Autonome fallbacks) long after the last exchange.
+function buildOutcomeBrief(o: Outcome, userCtx: string, timingLine?: string): string {
   const lines: string[] = [
     `## What just happened — voice THIS as the next text in the thread (kind: ${o.kind})`,
     o.summary,
   ];
+  if (timingLine) lines.push(timingLine);
   if (o.facts) lines.push(`Exact details to relay word-for-word (never round or reword these): ${o.facts}`);
   if (o.consentUrl) lines.push(`Read-only consent link — put it on its OWN line, exactly as-is: ${o.consentUrl}`);
   if (o.nextStep) lines.push(`A next move to leave in their hands — say it as something you can do or that's within reach, never as a "want me to?" question: ${o.nextStep}`);
@@ -65,7 +70,7 @@ export async function voiceOutcome(o: Outcome, chatId: string, handle?: string):
       jsonBubbles: true, // tool-less; structured outputs guarantee the envelope
       messages: [
         ...formatHistory(history),
-        { role: 'user', content: buildOutcomeBrief(o, userCtx) },
+        { role: 'user', content: buildOutcomeBrief(o, userCtx, conversationTimingLine(history)) },
       ],
       trace: { chatId, handle, label: `fallfirm:${o.kind}` },
     });

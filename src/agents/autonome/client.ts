@@ -18,6 +18,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { stampContent, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -111,8 +112,10 @@ async function fallbackText(a: Automation, result: OpsResult | null): Promise<st
   return a.instruction;
 }
 
+// Turns carry their wall-clock stamps (chatTime.ts) so the reach-out can read how the thread has
+// been breathing, not just what was said.
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
 }
 
 /**
@@ -151,7 +154,10 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
   // address them, plus their style preferences. It's per-user data, so it rides inside the <prompt>
   // block; the system prompt stays the static autonome persona.
   const userCtx = await buildUserContextBlock(a.agentHandle);
-  const dynamic = [brief, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
+  // Precomputed timing read in outreach framing (Maria is the one knocking): how cold the thread
+  // is and what the clock says for them — tone only; inQuietHours still governs WHETHER to send.
+  const timing = renderConversationTiming(history, Date.now(), undefined, 'outreach');
+  const dynamic = [brief, timing, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
   // JSON bubble contract last (recency, charter §11.3). A reach-out always says something, so never
   // an empty envelope here.
   const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something. always include \`"confidence_level"\`: 0-100, how sure you are of what you're relaying (a verified result is high, a \`~\`/hedged one is mid); never put the number in a bubble's text.`;

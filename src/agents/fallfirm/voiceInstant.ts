@@ -15,6 +15,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { stampContent } from '../../pipeline/chatTime.js';
 import type { LlmMessage } from '../../llm/types.js';
 import type { TaskKind } from '../types.js';
 import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from './floor.js';
@@ -22,10 +23,12 @@ import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from '
 // Recent turns prepended for VOICE/continuity ONLY — never a fact source (this voice carries no
 // facts). This is the window that lets it see its own last holding line / ping so it never repeats.
 // Mirrors the composer/fallfirm windows; a touch wider so a prior ping stays in view on a busy thread.
+// Turns carry their wall-clock stamps (chatTime.ts) like every other voice window; no timing block
+// here though — a progress ping is always seconds into a look, the regime never varies.
 const HISTORY_WINDOW = 10;
 
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: m.content }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
 }
 
 export interface VoiceInstantOpts {

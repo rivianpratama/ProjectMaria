@@ -106,7 +106,7 @@ export async function chat(
   try {
     const res = await callConvoLLM({
       role: 'convo_mm',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools, history),
       tools,
       jsonBubbles: true,
       toolsViaJson: true, // tools ride the envelope (tool_calls), never the native param
@@ -132,7 +132,7 @@ export async function chat(
           ];
           const res = await callConvoLLM({
             role: 'convo',
-            system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools),
+            system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, loadContext('convomm'), tools, history),
             tools,
             jsonBubbles: true,
             toolsViaJson: true,
