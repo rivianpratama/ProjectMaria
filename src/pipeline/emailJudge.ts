@@ -16,6 +16,7 @@ import { getUserProfile } from '../db/repositories/profiles.js';
 import { getConversation } from '../state/conversation.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { GmailReauthRequired } from '../oauth/google.js';
+import { startWatchForHandle } from './gmailWatch.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
 import { indexEmailIntoIndex, indexMode } from './indexEmail.js';
 
@@ -110,17 +111,25 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   let emails: DealEmail[];
   let fromHistory = false;
   let newHistoryId: string | null = null;
+  let fetchGap = false;
   try {
     if (storedHistoryId) {
       try {
         const res = await listNewMessageIds(handle, storedHistoryId);
         newHistoryId = res.newHistoryId;
-        emails = await fetchMessagesByIds(handle, res.messageIds);
+        const fetched = await fetchMessagesByIds(handle, res.messageIds);
+        emails = fetched.emails;
+        fetchGap = fetched.hadFetchGap;
         fromHistory = true;
       } catch (err) {
         const status = (err as { code?: number; status?: number })?.code ?? (err as { status?: number })?.status;
         console.warn(`[judge] ${handle}: history sync failed (status ${status ?? '?'}), falling back to watermark scan`, err);
-        if (status === 404) await setPreferences(handle, { gmail_watch_history_id: '' }); // stale cursor; let renewal refresh it
+        if (status === 404) {
+          // Stale cursor: blank it, then re-seed immediately from a fresh watch registration —
+          // otherwise the capped fallback scan carries discovery until the next daily renewal.
+          await setPreferences(handle, { gmail_watch_history_id: '' });
+          await startWatchForHandle(handle);
+        }
         emails = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
       }
     } else {
@@ -208,10 +217,13 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   }
   if (!hadFailure) {
     if (newest > watermark) updates.email_watermark = newest;
-    if (newHistoryId) updates.gmail_watch_history_id = newHistoryId;
+    // A fetch gap means history.list named a message we couldn't hydrate — hold the cursor so
+    // the next push/backstop re-lists it (the dedupe ring keeps the already-judged ones quiet).
+    if (newHistoryId && !fetchGap) updates.gmail_watch_history_id = newHistoryId;
   }
   if (Object.keys(updates).length) await setPreferences(handle, updates);
-  if (emails.length) console.log(`[judge] ${handle}: judged ${emails.length} email(s), surfaced ${flagged}${hadFailure ? ' (a send failed; cursor held for retry)' : ''}`);
+  const held = hadFailure ? ' (a send failed; cursor held for retry)' : fetchGap ? ' (a fetch failed; history cursor held for retry)' : '';
+  if (emails.length || fetchGap) console.log(`[judge] ${handle}: judged ${emails.length} email(s), surfaced ${flagged}${held}`);
 }
 
 /** Backstop sweep: re-runs the Judge for every connected agent to catch dropped push notifications. */

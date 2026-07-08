@@ -302,20 +302,40 @@ export async function fetchThread(handle: string, threadId: string): Promise<Dea
   return messages.sort((a, b) => a.internalDate - b.internalDate);
 }
 
+export interface FetchByIdsResult {
+  emails: DealEmail[];
+  // True when at least one id failed to hydrate for a TRANSIENT reason. The caller must not
+  // advance its history cursor past this batch, or the missed message is skipped forever.
+  hadFetchGap: boolean;
+}
+
 /** Fetch full messages by id and hydrate them into DealEmails (bounded concurrency). */
-export async function fetchMessagesByIds(handle: string, ids: string[]): Promise<DealEmail[]> {
-  if (!ids.length) return [];
+export async function fetchMessagesByIds(handle: string, ids: string[]): Promise<FetchByIdsResult> {
+  if (!ids.length) return { emails: [], hadFetchGap: false };
   const gmail = await getGmailClientForHandle(handle);
   const results: DealEmail[] = [];
+  let hadFetchGap = false;
   for (let i = 0; i < ids.length; i += 5) {
     const batch = ids.slice(i, i + 5);
-    const fetched = await Promise.all(batch.map(id =>
-      gmail.users.messages.get({ userId: 'me', id, format: 'full' }).catch(() => null)));
+    const fetched = await Promise.all(batch.map(async id => {
+      try {
+        return await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
+      } catch (err) {
+        const status = (err as { code?: number; status?: number })?.code ?? (err as { status?: number })?.status;
+        // 404/410 = the message is gone (deleted between history.list and now) — safe to skip
+        // for good. Anything else is transient; flag it so the cursor holds and a retry re-lists it.
+        if (status !== 404 && status !== 410) {
+          console.warn(`[gmail] transient fetch failure for message ${id} (status ${status ?? '?'})`);
+          hadFetchGap = true;
+        }
+        return null;
+      }
+    }));
     for (const f of fetched) {
       if (f?.data?.id) results.push(messageToDealEmail(f.data));
     }
   }
-  return results;
+  return { emails: results, hadFetchGap };
 }
 
 export async function getAttachment(handle: string, messageId: string, attachmentId: string): Promise<Buffer> {

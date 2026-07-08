@@ -82,6 +82,11 @@ export function startWatchRenewal(): void {
     console.log('[watch] GMAIL_PUBSUB_TOPIC not set — Gmail push disabled (backstop poll only)');
     return;
   }
+  // The webhook fails closed (403) in production without the shared secret — a topic with no
+  // token means Google delivers pushes that we silently reject. Shout about it at boot.
+  if (!process.env.GMAIL_PUSH_VERIFY_TOKEN && process.env.NODE_ENV === 'production') {
+    console.error('[watch] GMAIL_PUBSUB_TOPIC is set but GMAIL_PUSH_VERIFY_TOKEN is empty — /webhook/gmail will 403 every push; set it in /opt/maria/.env');
+  }
   console.log(`[watch] renewal sweep starting — every ${Math.round(RENEWAL_INTERVAL_MS / 3_600_000)}h`);
   const tick = async () => {
     try {

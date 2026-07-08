@@ -47,6 +47,7 @@ echo ">> Scaffolding /opt/maria/.env (only API keys are left for you to fill)...
 sudo install -d -m 0755 /opt/maria
 if [ ! -f /opt/maria/.env ]; then
   TOKEN_KEY="$(openssl rand -base64 32)"
+  PUSH_TOKEN="$(openssl rand -hex 24)"
   sudo cp /tmp/env.vm.example /opt/maria/.env
   sudo sed -i \
     -e "s|^IMAGE=.*|IMAGE=${IMAGE}|" \
@@ -54,9 +55,10 @@ if [ ! -f /opt/maria/.env ]; then
     -e "s|^PUBLIC_BASE_URL=.*|PUBLIC_BASE_URL=https://${VM_IP}.nip.io|" \
     -e "s|^GOOGLE_OAUTH_REDIRECT_URI=.*|GOOGLE_OAUTH_REDIRECT_URI=https://${VM_IP}.nip.io/oauth/google/callback|" \
     -e "s|^TOKEN_ENCRYPTION_KEY=.*|TOKEN_ENCRYPTION_KEY=${TOKEN_KEY}|" \
+    -e "s|^GMAIL_PUSH_VERIFY_TOKEN=.*|GMAIL_PUSH_VERIFY_TOKEN=${PUSH_TOKEN}|" \
     /opt/maria/.env
   sudo chmod 600 /opt/maria/.env
-  echo "   wrote /opt/maria/.env (IMAGE, SITE_ADDRESS, URLs, and TOKEN_ENCRYPTION_KEY filled in)"
+  echo "   wrote /opt/maria/.env (IMAGE, SITE_ADDRESS, URLs, TOKEN_ENCRYPTION_KEY, and GMAIL_PUSH_VERIFY_TOKEN filled in)"
 fi
 
 # Seed the committed config (the deploy overwrites /opt/maria/app.env on every push).
