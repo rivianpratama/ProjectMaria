@@ -23,7 +23,7 @@ const mariaRun: StoredMessage[] = [
 // ── renderReplyOrder ─────────────────────────────────────────────────────────
 
 test('a run of Maria bubbles + a short inbound → ordering line WITH the closure hint', () => {
-  const out = renderReplyOrder(mariaRun, 'ok', false, NOW);
+  const out = renderReplyOrder(mariaRun, 'ok', false);
   assert.match(out, /run of 3 bubbles/);
   assert.match(out, /9:12 PM/); // last assistant bubble's stamp
   assert.match(out, /not necessarily your very last bubble/);
@@ -31,7 +31,7 @@ test('a run of Maria bubbles + a short inbound → ordering line WITH the closur
 });
 
 test('a longer inbound gets the ordering line but NOT the closure hint', () => {
-  const out = renderReplyOrder(mariaRun, 'can you check the other months too please', false, NOW);
+  const out = renderReplyOrder(mariaRun, 'can you check the other months too please', false);
   assert.match(out, /run of 3 bubbles/);
   assert.ok(!out.includes('CLOSES THE LOOP'));
 });
@@ -41,12 +41,12 @@ test('no line when their last turn was theirs (nothing of Maria\'s to land on)',
     { role: 'assistant', content: 'anytime', at: NOW - 5 * MIN },
     { role: 'user', content: 'one more thing', at: NOW - MIN },
   ];
-  assert.equal(renderReplyOrder(history, 'ok', false, NOW), '');
+  assert.equal(renderReplyOrder(history, 'ok', false), '');
 });
 
 test('a tapped reply silences the line (the explicit target wins) and so does empty history', () => {
-  assert.equal(renderReplyOrder(mariaRun, 'ok', true, NOW), '');
-  assert.equal(renderReplyOrder([], 'ok', false, NOW), '');
+  assert.equal(renderReplyOrder(mariaRun, 'ok', true), '');
+  assert.equal(renderReplyOrder([], 'ok', false), '');
 });
 
 test('a single trailing bubble reads as "one bubble" and survives a missing timestamp', () => {
@@ -54,7 +54,7 @@ test('a single trailing bubble reads as "one bubble" and survives a missing time
     { role: 'user', content: 'thanks', at: NOW - 4 * MIN },
     { role: 'assistant', content: 'anytime' }, // no `at`
   ];
-  const out = renderReplyOrder(history, 'ok', false, NOW);
+  const out = renderReplyOrder(history, 'ok', false);
   assert.match(out, /run of one bubble/);
   assert.ok(!out.includes('NaN'));
 });

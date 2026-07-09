@@ -1,8 +1,8 @@
 // Temporal awareness for the user-facing voices. Two feeds come out of here:
 //
-//  1. timestampMarker() — a compact `[9:14 AM]` / `[Mon, Jul 6, 9:14 PM]` prefix rendered onto every
-//     history turn at FORMAT time (storage untouched), so the model can see the thread's rhythm:
-//     what sat for hours, what was a live volley, what went cold for days.
+//  1. timestampMarker() — a `[Mon, Jul 6, 9:14 PM]` (full date + clock, always) prefix rendered
+//     onto every history turn at FORMAT time (storage untouched), so the model can see the thread's
+//     rhythm: what sat for hours, what was a live volley, what went cold for days.
 //  2. renderConversationTiming() — a precomputed "Conversation timing" prose block for the system
 //     prompt / brief. LLMs are unreliable at date arithmetic, so the gap math, whose-wait-it-is,
 //     and the regime call (live / same-day / overnight / multi-day) are decided in code and
@@ -35,19 +35,18 @@ function hourInZone(ms: number, tz: string): number {
 }
 
 /**
- * "9:14 AM" for a message from today (the system prompt's "Current time" already anchors the
- * date), "Mon, Jul 6, 9:14 PM" for any other day — weekday because people reason socially in
- * weekdays, month+day because a weekday alone is ambiguous at the 7-day retention boundary.
- * '' when `at` is missing/invalid: the message simply goes untimed. This is the value carried on
- * LlmMessage.timestamp (the structured field); timestampMarker below is its bracketed in-band form.
+ * "Mon, Jul 6, 9:14 PM" — always the FULL date + clock, today included. Weekday because people
+ * reason socially in weekdays; month+day so the model never has to infer a date from context (the
+ * clock alone proved insufficient for order/gap reasoning); no year (7-day retention makes it
+ * unambiguous). '' when `at` is missing/invalid: the message simply goes untimed. This is the value
+ * carried on LlmMessage.timestamp (the structured field); timestampMarker below is its bracketed
+ * in-band form.
  */
-export function timestampLabel(at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
+export function timestampLabel(at: number | undefined, tz = DEFAULT_TZ): string {
   if (at == null || !Number.isFinite(at)) return '';
   try {
-    const sameDay = dayKey(at, tz) === dayKey(nowMs, tz);
     return fmtInZone(at, tz, {
-      hour: 'numeric', minute: '2-digit',
-      ...(sameDay ? {} : { weekday: 'short', month: 'short', day: 'numeric' }),
+      weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
     });
   } catch {
     return '';
@@ -55,14 +54,14 @@ export function timestampLabel(at: number | undefined, nowMs = Date.now(), tz = 
 }
 
 /** The bracketed `[label]` form used where the timestamp rides inside prose/text (fenced transcripts, wire content). */
-export function timestampMarker(at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
-  const label = timestampLabel(at, nowMs, tz);
+export function timestampMarker(at: number | undefined, tz = DEFAULT_TZ): string {
+  const label = timestampLabel(at, tz);
   return label ? `[${label}]` : '';
 }
 
 /** Prefix `body` with the marker for `at`; body passes through untouched when there's no marker. */
-export function stampContent(body: string, at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
-  const stamp = timestampMarker(at, nowMs, tz);
+export function stampContent(body: string, at: number | undefined, tz = DEFAULT_TZ): string {
+  const stamp = timestampMarker(at, tz);
   return stamp ? `${stamp} ${body}` : body;
 }
 

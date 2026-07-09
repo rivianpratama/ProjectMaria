@@ -4,8 +4,8 @@
 // diagnostics/traces record, and what the dashboard shows. But both provider APIs (Anthropic and
 // the OpenAI-compatible OpenRouter) reject unknown keys on message objects, so the timestamp can't
 // travel as its own wire field. This renderer is the single place it becomes in-band:
-//   - string content   → `[9:14 AM] the text`
-//   - block content    → a leading `{ type: 'text', text: '[9:14 AM]' }` block before the rest
+//   - string content   → `[Mon, Jul 6, 9:14 PM] the text`
+//   - block content    → a leading `{ type: 'text', text: '[Mon, Jul 6, 9:14 PM]' }` block before the rest
 // Pure and side-effect-free; called by both provider adapters (callLLM.ts / openrouterRequest.ts).
 import type { LlmMessage } from './types.js';
 

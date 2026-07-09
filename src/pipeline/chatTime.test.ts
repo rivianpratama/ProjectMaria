@@ -19,44 +19,38 @@ const DAY = 86_400_000;
 
 // ── timestampLabel / timestampMarker ─────────────────────────────────────────
 
-test('timestampLabel is the unbracketed form carried on LlmMessage.timestamp', () => {
-  const morning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });
-  assert.equal(timestampLabel(morning, NOW), '9:14 AM');
+test('every timestamp carries the FULL date + clock, today included', () => {
+  const todayMorning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });
+  assert.equal(timestampLabel(todayMorning), 'Mon, Jul 6, 9:14 AM');
   const friday = dateTimeInZone('2026-07-03', { hour: 21, minute: 5 });
-  assert.equal(timestampLabel(friday, NOW), 'Fri, Jul 3, 9:05 PM');
-  assert.equal(timestampLabel(undefined, NOW), '');
+  assert.equal(timestampLabel(friday), 'Fri, Jul 3, 9:05 PM');
+  assert.equal(timestampLabel(undefined), '');
 });
 
-test('same-calendar-day message gets the short time-only form', () => {
-  const morning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });
-  assert.equal(timestampMarker(morning, NOW), '[9:14 AM]');
-});
-
-test('a message from another day gets weekday + date + time', () => {
+test('the marker is the bracketed label', () => {
   const friday = dateTimeInZone('2026-07-03', { hour: 21, minute: 5 });
-  assert.equal(timestampMarker(friday, NOW), '[Fri, Jul 3, 9:05 PM]');
+  assert.equal(timestampMarker(friday), '[Fri, Jul 3, 9:05 PM]');
 });
 
-test('the day boundary is the USER zone midnight, not UTC midnight', () => {
-  // 11:30 PM Chicago Jul 5 = 04:30 UTC Jul 6 — same UTC day as NOW but a different Chicago day,
-  // so it must render as cross-day. A UTC dayKey would wrongly call it "today".
+test('the render is anchored to the USER zone, not the host/UTC clock', () => {
+  // 11:30 PM Chicago Jul 5 = 04:30 UTC Jul 6 — a UTC render would wrongly say Jul 6.
   const lateNight = dateTimeInZone('2026-07-05', { hour: 23, minute: 30 });
-  assert.equal(timestampMarker(lateNight, NOW), '[Sun, Jul 5, 11:30 PM]');
+  assert.equal(timestampMarker(lateNight), '[Sun, Jul 5, 11:30 PM]');
 });
 
 test('missing or invalid `at` renders no marker and stampContent passes body through', () => {
-  assert.equal(timestampMarker(undefined, NOW), '');
-  assert.equal(timestampMarker(NaN, NOW), '');
-  assert.equal(stampContent('hello', undefined, NOW), 'hello');
+  assert.equal(timestampMarker(undefined), '');
+  assert.equal(timestampMarker(NaN), '');
+  assert.equal(stampContent('hello', undefined), 'hello');
 });
 
 test('stampContent prefixes marker + single space', () => {
   const morning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });
-  assert.equal(stampContent('comps pls', morning, NOW), '[9:14 AM] comps pls');
+  assert.equal(stampContent('comps pls', morning), '[Mon, Jul 6, 9:14 AM] comps pls');
 });
 
 test('markers never contain the narrow no-break space some ICU builds emit', () => {
-  const m = timestampMarker(NOW, NOW);
+  const m = timestampMarker(NOW);
   assert.ok(!m.includes(' '), `marker "${m}" carries U+202F`);
 });
 

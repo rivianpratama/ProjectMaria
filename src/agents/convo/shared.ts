@@ -278,12 +278,12 @@ function renderActiveOps(activeOps: ActiveOps[]): string {
  * a bare ack after a delivered answer is closing the loop, never consent to the dangled offer.
  * Skipped when they tapped reply (that explicit target wins). Exported for unit tests.
  */
-export function renderReplyOrder(history: StoredMessage[], incomingText: string, hasTappedReply: boolean, nowMs = Date.now()): string {
+export function renderReplyOrder(history: StoredMessage[], incomingText: string, hasTappedReply: boolean): string {
   if (hasTappedReply) return '';
   let tail = 0;
   for (let i = history.length - 1; i >= 0 && history[i].role === 'assistant'; i--) tail++;
   if (tail === 0) return '';
-  const stamp = timestampLabel(history[history.length - 1].at, nowMs);
+  const stamp = timestampLabel(history[history.length - 1].at);
   const lines = [
     '## What their new message is landing on',
     `Their message arrived after your run of ${tail === 1 ? 'one bubble' : `${tail} bubbles`}${stamp ? ` (your last one at ${stamp})` : ''} — read it against those, in send order. It answers what was already on their screen, and not necessarily your very last bubble.`,
@@ -406,7 +406,7 @@ export function buildSystemPrompt(
   // Message-order read: which of Maria's bubbles this turn's message is landing on. Tapped replies
   // skip it (their explicit target wins, handled above).
   if (history?.length && incomingText) {
-    const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText, now.getTime());
+    const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText);
     if (orderLine) dyn.push(orderLine);
   }
 
@@ -435,14 +435,14 @@ export function annotateReply(text: string, repliedToText?: string): string {
   return `[replying to your earlier text: "${snippet}"]\n${text}`;
 }
 
-// Each turn carries its wall-clock label as the structured `timestamp` field (from the stored `at`,
-// rendered at format time — see src/pipeline/chatTime.ts) so the model can read the thread's
+// Each turn carries its full date+clock label as the structured `timestamp` field (from the stored
+// `at`, rendered at format time — see src/pipeline/chatTime.ts) so the model can read the thread's
 // rhythm. The provider boundary (llm/timedMessages.ts) folds it into wire content; content itself
-// stays clean here. `nowMs` is a test seam.
-export function formatHistory(messages: StoredMessage[], isGroupChat: boolean, nowMs = Date.now()): LlmMessage[] {
+// stays clean here.
+export function formatHistory(messages: StoredMessage[], isGroupChat: boolean): LlmMessage[] {
   return messages.map(msg => ({
     role: msg.role,
-    timestamp: timestampLabel(msg.at, nowMs) || undefined,
+    timestamp: timestampLabel(msg.at) || undefined,
     content: isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
   }));
 }
