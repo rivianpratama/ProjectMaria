@@ -67,7 +67,9 @@ const HOLDING: Partial<Record<TaskKind, readonly string[]>> = {
   contact_enrich: ['looking that up, one sec', 'checking into that now', 'digging that up, hang on'],
   email_draft: ['drafting that now', 'writing that up now', 'putting that draft together'],
   client_history: ['pulling their history, one sec', 'checking their history now', 'looking back through their file, hang on'],
-  vision_escalation: ['taking a closer look at that photo', 'zooming in on that photo', 'giving that photo a closer look'],
+  // MM read — deliberately a tiny human beat (not a "pulling records" line), matching the minimal
+  // holding register for a media delegation. Fallback-only; the LLM voicer usually writes its own.
+  media_read: ['one sec, looking at that', 'lemme open this up', 'taking a look at that now'],
 };
 
 const HOLDING_DEFAULT: readonly string[] = ['on it, give me a sec', 'on it, one sec', 'give me a sec on that'];
@@ -124,6 +126,28 @@ export function heartbeatText(task?: HeartbeatHint): string {
   const hint = task?.addressHint || task?.dealHint;
   if (hint && Math.random() < 0.6) return pick(HEARTBEAT_WITH_HINT)(hint);
   return pick(HEARTBEAT_GENERIC);
+}
+
+// "Taking a harder look" beat — sent when a first Ops pass came up short and the orchestrator kicks
+// off a second, deeper look. Frames it as thoroughness, never as a failure (the user never learns a
+// pass came up empty). Hint-aware like the heartbeat so it names the actual thing when there is one.
+const DEEPER_LOOK_GENERIC: readonly string[] = [
+  "this one's taking more digging than usual — staying on it",
+  'taking a closer look at this one, hang tight',
+  'going a little deeper on this one, give me a bit',
+  "still on it — this one needs a closer look",
+];
+const DEEPER_LOOK_WITH_HINT: readonly ((hint: string) => string)[] = [
+  hint => `taking a closer look at ${hint}, hang tight`,
+  hint => `going a bit deeper on ${hint}, give me a sec`,
+  hint => `${hint}'s taking more digging than usual — staying on it`,
+];
+
+/** Floor for the deeper-look ping fired when a first Ops pass came up short and a second look starts. */
+export function deeperLookText(task?: HeartbeatHint): string {
+  const hint = task?.addressHint || task?.dealHint;
+  if (hint && Math.random() < 0.6) return pick(DEEPER_LOOK_WITH_HINT)(hint);
+  return pick(DEEPER_LOOK_GENERIC);
 }
 
 /** Label floor for the whimsical text that accompanies an iMessage effect, when the tiny classifier

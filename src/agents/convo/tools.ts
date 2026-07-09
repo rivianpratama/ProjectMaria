@@ -45,15 +45,15 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
     'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the user\'s Gmail, cross-deal data, or current market data,',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for market/business reasoning, anything needing several sources combined, and anything else with no specific tool).',
     'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. The holding text is YOU digging in yourself — never mention ops, an engine, a model, a system, delegating, or handing anything off; to the user there is only you. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the specs on 412 Maple now", "lemme check your inbox for that contract", "digging through that thread now", "looking into who owns it 🙌". Do NOT reuse the same canned phrase every time. An emoji here is optional and occasional, so most of these need none, and when one fits, vary it rather than always using 👍.',
-    'Do NOT use for quick math, terminology/definitions, simple photo reads, onboarding, or casual chit-chat. Answer those yourself, like a person would. Never delegate a property-worth opinion or investor underwriting — that is a warm deflect (offer the raw inputs instead; see SCOPE).',
+    'Do NOT use for quick math, terminology/definitions, onboarding, or casual chit-chat. Answer those yourself, like a person would. Anything INSIDE a file the user sent (a photo, PDF, voice memo, video) goes to delegate_to_mm, not here — you can\'t open attachments. Never delegate a property-worth opinion or investor underwriting — that is a warm deflect (offer the raw inputs instead; see SCOPE).',
   ].join(' '),
   inputSchema: {
     type: 'object',
     properties: {
       kind: {
         type: 'string',
-        enum: ['dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'vision_escalation', 'general'],
-        description: 'dealmachine=property specs/owner/lot/sale-history/equity + people/owner contact info from public property data via DealMachine (Gmail-free), and searching/ranking real properties; contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the user\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; vision_escalation=hard/safety photo read; general=market/business reasoning, anything combining several sources (their email + public records + web), or any substantive request with no specific tool (Ops carries the full toolset; your meta_prompt drives it).',
+        enum: ['dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich', 'email_draft', 'client_history', 'general'],
+        description: 'dealmachine=property specs/owner/lot/sale-history/equity + people/owner contact info from public property data via DealMachine (Gmail-free), and searching/ranking real properties; contract_intel=contract/PDF facts from THEIR Gmail; pipeline_view=deadlines/status across deals; party_map=who is on one of THEIR deals (from their email); contact_enrich=identify a number/person from the user\'s OWN contacts/Gmail; email_draft=write a message; client_history=past deals/contact from their records; general=market/business reasoning, anything combining several sources (their email + public records + web), or any substantive request with no specific tool (Ops carries the full toolset; your meta_prompt drives it).',
       },
       request: { type: 'string', description: "The user's underlying ask, distilled." },
       meta_prompt: {
@@ -64,6 +64,27 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
       deal_ref: { type: 'string', description: 'Deal nickname/reference if mentioned (e.g. "the Johnson deal").' },
     },
     required: ['kind', 'request'],
+  },
+};
+
+export const DELEGATE_TO_MM_TOOL: LlmToolDef = {
+  name: 'delegate_to_mm',
+  description: [
+    'Send the attachment(s) the user texted — photos, videos, voice memos, PDFs, documents — to be actually opened and read.',
+    'You CANNOT see or hear any attachment yourself: the bracketed [they attached …] note is all you get. ANY question whose answer lives INSIDE a file goes here — "what\'s in this?", "read the fine print", "what does the memo say", a contract photo, a screenshot to pull numbers off.',
+    'You will NOT get the answer this turn. Your holding line for this is a tiny human beat in your OWN words — a "hmm", a "one sec, looking at that", "lemme open this" energy — ONE short bubble at most, sometimes none at all. Never the bigger "pulling the records" research line, never the same phrase twice, never an explanation that you\'re handing it off (to the user there is only you, taking a look).',
+    'Use media_scope "earlier" when they\'re pointing back at a file they sent BEFORE this turn ("that photo from before", "reread the doc i sent"); otherwise "this_turn" (the default).',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      request: { type: 'string', description: 'What they want to know from the file, distilled.' },
+      meta_prompt: { type: 'string', description: 'Brief the reader like a sharp colleague: what to look for, the context you know (which deal, which address), what a great answer looks like.' },
+      media_scope: { type: 'string', enum: ['this_turn', 'earlier'], description: 'this_turn = the file(s) on this message (default); earlier = a file they sent previously that this message refers back to.' },
+      address: { type: 'string', description: 'Property address if relevant to the file.' },
+      deal_ref: { type: 'string', description: 'Deal nickname/reference if the file is about one of their deals.' },
+    },
+    required: ['request'],
   },
 };
 

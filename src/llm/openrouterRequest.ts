@@ -135,7 +135,7 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     } as OpenAI.Chat.Completions.ChatCompletionCreateParams['response_format'];
     params.provider = { ...(params.provider ?? {}), require_parameters: true };
   }
-  // Plugins are MERGED (a convo_mm turn can carry a PDF and need both):
+  // Plugins are MERGED (an mm turn can carry a PDF and need both):
   //   - response-healing: free server-side repair of near-JSON replies (non-streaming only, which is
   //     all we do) — belt-and-braces under the toolsViaJson never-non-JSON guarantee. It can't help
   //     when a provider drops response_format entirely, so the client-side retry still backstops it.

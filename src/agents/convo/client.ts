@@ -1,34 +1,52 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { transcribeAudio } from '../../llm/transcribe.js';
 import {
-  REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
+  REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, DELEGATE_TO_MM_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, DISCONNECT_GMAIL_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
   SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
 } from './tools.js';
+import { rememberMedia } from './mediaRecall.js';
 import { getPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
 import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
 import { timestampLabel } from '../../pipeline/chatTime.js';
-import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
+import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
+import type { LlmMessage, LlmToolDef } from '../../llm/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { effectLabelFloor } from '../fallfirm/floor.js';
-import type { ChatContext, ImageInput, AudioInput, ChatResponse, Reaction } from './shared.js';
+import type { ChatContext, ChatResponse, Reaction } from './shared.js';
 
-// Shared front-line types/helpers live in ./shared.js (used by both Convo and the Convo-MM
-// multimodal subagent). Re-export the types so existing imports of `./convo/client.js` still resolve.
+// Shared front-line types/helpers live in ./shared.js. Re-export the types so existing imports of
+// `./convo/client.js` still resolve.
 export type {
   StandardReactionType, ReactionType, MessageEffect, MessageService, Reaction,
   ChatContext, ImageInput, AudioInput, ChatResponse,
 } from './shared.js';
 
+/**
+ * Convo can't open attachments, so a media turn gets a bracketed text note telling it a file exists
+ * and to reach for delegate_to_mm. Audio is folded in as a transcript (the cheap fast path) UNLESS
+ * transcription failed, in which case the note flags the voice memo for MM to listen to. The note
+ * rides textToSend so it persists in history and the model sees it every turn.
+ */
+function describeAttachments(media: IncomingMedia, opts: { transcriptionFailed: boolean }): string {
+  const bits: string[] = [];
+  const n = (c: number, one: string, many: string) => (c === 1 ? one : `${c} ${many}`);
+  if (media.images.length) bits.push(n(media.images.length, 'a photo', 'photos'));
+  if (media.video.length) bits.push(n(media.video.length, 'a video', 'videos'));
+  if (media.docs.length) bits.push(n(media.docs.length, 'a document', 'documents'));
+  if (opts.transcriptionFailed) bits.push('a voice memo (transcription failed — delegate_to_mm to listen)');
+  if (!bits.length) return '';
+  return `[they attached ${bits.join(' + ')} — you can't open attachments yourself. if answering needs what's inside, use delegate_to_mm (media_scope "this_turn").]`;
+}
+
 export async function chat(
   chatId: string,
   userMessage: string,
-  images: ImageInput[] = [],
-  audio: AudioInput[] = [],
+  media: IncomingMedia,
   chatContext?: ChatContext,
 ): Promise<ChatResponse> {
   const cmd = userMessage.toLowerCase().trim();
@@ -60,8 +78,9 @@ export async function chat(
       ])
     : [false, false, ''];
 
-  // Transcribe audio (in parallel) and fold into the text.
-  const transcriptionResults = await Promise.all(audio.map(a => transcribeAudio(a.url, a.mimeType)));
+  // Transcribe audio (in parallel) and fold into the text — the cheap fast path for voice memos, so
+  // Convo answers them at text-model latency without a background MM read.
+  const transcriptionResults = await Promise.all(media.audio.map(a => transcribeAudio(a.url, a.mimeType)));
   const transcriptions = transcriptionResults.filter((t): t is string => Boolean(t));
   const transcriptionFailed = transcriptionResults.some(t => !t);
 
@@ -69,11 +88,13 @@ export async function chat(
   if (transcriptions.length) {
     const t = transcriptions.join('\n');
     textToSend = textToSend ? `[Voice memo transcript: "${t}"]\n\n${textToSend}` : `[Voice memo transcript: "${t}"]\n\nRespond naturally.`;
-  } else if (audio.length && transcriptionFailed) {
-    textToSend = textToSend || "[A voice memo came in but transcription failed. Ask them to retype it.]";
-  } else if (!textToSend && images.length) {
-    textToSend = "what's in this photo? (real-estate read if relevant)";
   }
+
+  // Convo can't SEE images/video/docs (or hear a memo whose transcription failed). A bracketed note
+  // tells it a file exists and to reach for delegate_to_mm; on a caption-less media turn the note
+  // stands in as the whole message so the model still has something to act on.
+  const attachNote = describeAttachments(media, { transcriptionFailed });
+  if (attachNote) textToSend = textToSend ? `${textToSend}\n\n${attachNote}` : attachNote;
 
   // If they tapped reply on an earlier Maria bubble, fold that quote into the message itself so
   // it persists in history and reaches the API — not just this turn's system prompt.
@@ -81,13 +102,8 @@ export async function chat(
 
   if (textToSend) await addMessage(chatId, 'user', textToSend, chatContext?.senderHandle);
 
-  // Build the current user message content (images + text).
-  const content: LlmContentBlock[] = [];
-  for (const img of images) content.push({ type: 'image', url: img.url, mimeType: img.mimeType });
-  if (textToSend) content.push({ type: 'text', text: textToSend });
-
   const tools: LlmToolDef[] = [
-    REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
+    REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, DELEGATE_TO_MM_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
     SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
   ];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
@@ -95,8 +111,9 @@ export async function chat(
 
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false),
-    // The current turn is timed too (it just arrived, so "now" is its wall-clock label).
-    { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content: content.length ? content : (textToSend || '...') },
+    // The current turn is timed too (it just arrived, so "now" is its wall-clock label). Text-only:
+    // Convo never ingests media natively — that's MM's job.
+    { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content: textToSend || '...' },
   ];
 
   // Synchronous read of what Ops is working on for this chat RIGHT NOW (in-memory, race-free).
@@ -112,7 +129,13 @@ export async function chat(
       messages,
       trace: { chatId, handle, label: 'convo' },
     });
-    return await processConvoResult({ res, chatId, handle, chatContext, textToSend, history, imageUrls: images.map(i => i.url) });
+    const result = await processConvoResult({ res, chatId, handle, chatContext, textToSend, history, media });
+    // Stash this turn's media for a LATER text follow-up to recall (delegate_to_mm media_scope
+    // "earlier"). Written AFTER processConvoResult so an "earlier" recall THIS turn still resolves to
+    // the PRIOR file — writing it before would let a new-media turn that references an earlier file
+    // recall the file just sent. URLs + mimeTypes only; overwrites the last stash.
+    if (handle && hasMedia(media)) void rememberMedia(handle, chatId, media);
+    return result;
   } catch (error) {
     console.error('[convo] API error:', error);
     throw error;

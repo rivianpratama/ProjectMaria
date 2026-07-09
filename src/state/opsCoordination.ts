@@ -71,6 +71,19 @@ export function isOpsCancelled(chatId: string, taskId: string): boolean {
   return inFlight.get(chatId)?.get(taskId)?.cancelled === true;
 }
 
+/**
+ * Extend an in-flight task's freshness window. An Ops escalation runs a SECOND leg, pushing total
+ * wall time past STALE_MS (5 min) — after which getActiveOps + isDuplicateDelegation would silently
+ * drop the task, so Convo would stop saying "still on it" and a duplicate re-ask could run mid-look.
+ * Resetting startedAt at the escalation's start restores the per-leg `timeout < STALE_MS` invariant.
+ * In-place, and MUST preserve `cancelled` — this is NOT markOpsStart, which would resurrect a
+ * cancelled entry and re-arm its dedupe key. No-op if the entry is already gone.
+ */
+export function refreshOpsStart(chatId: string, taskId: string): void {
+  const entry = inFlight.get(chatId)?.get(taskId);
+  if (entry && !entry.cancelled) entry.startedAt = Date.now();
+}
+
 /** Clear a single finished task. Call from runOpsAndFollowUp's finally, AFTER the result handoff. */
 export function markOpsDone(chatId: string, taskId: string): void {
   const byTask = inFlight.get(chatId);

@@ -301,7 +301,7 @@ var NODES = {
   autonome: {x:300, y:640, label:'Autonome',  sub:'proactive voice', color:'#7bd5f5', icon:'🔔'},
   classify: {x:520, y:105, label:'Classifier',sub:'group gate',      color:'#b58cf6', icon:'🔀'},
   convo:    {x:520, y:260, label:'Convo',     sub:'Maria · chat',    color:'#5bd6a0', icon:'💬'},
-  convomm:  {x:520, y:410, label:'Convo-MM',  sub:'media chat',      color:'#4cc9c0', icon:'🖼️'},
+  mm:       {x:520, y:410, label:'MM',        sub:'media reader',    color:'#4cc9c0', icon:'🖼️'},
   fallfirm: {x:520, y:565, label:'Fallfirm',  sub:'fallback voicer', color:'#d7a3ff', icon:'🛟'},
   memory:   {x:745, y:105, label:'Memory',    sub:'dossier · prefs', color:'#9aa5b1', icon:'🧠'},
   ops:      {x:745, y:300, label:'Ops',       sub:'research engine', color:'#ffb454', icon:'🔎'},
@@ -320,11 +320,13 @@ function mapEvent(ev){
     return out;
   }
   if (l==='turn:start'){ edges=[{from:'user',to:'router'}]; }
-  else if (l==='classify'||l==='classify:effect'||l==='reanalyze'||r==='classify'||r==='reanalyze'){ edges=[{from:'router',to:'classify'},{from:'classify',to:'router',ret:true}]; }
+  else if (l==='classify'||l==='classify:effect'||r==='classify'){ edges=[{from:'router',to:'classify'},{from:'classify',to:'router',ret:true}]; }
   else if (l==='convo'){ edges=[{from:'router',to:'convo'}]; if(ev.response!=null) edges.push({from:'convo',to:'user',ret:true}); }
-  else if (l.indexOf('convo_mm')===0 || r==='convo_mm'){ edges=[{from:'router',to:'convomm'}]; if(ev.response!=null) edges.push({from:'convomm',to:'user',ret:true}); }
+  else if (ev.type==='delegation' && l==='delegate:media_read'){ edges=[{from:'convo',to:'mm'}]; }
   else if (ev.type==='delegation' && l.indexOf('autonome')===0){ edges=[{from:'sched',to:'autonome'},{from:'autonome',to:'ops'}]; }
   else if (ev.type==='delegation'){ edges=[{from:'convo',to:'ops'}]; }
+  else if (l==='mm:consult_ops'){ edges=[{from:'mm',to:'ops'}]; }
+  else if (l.indexOf('mm:')===0 || r==='mm'){ node='mm'; }
   else if (l.indexOf('ops:')===0 || r==='ops'){ node='ops'; edges=toolEdges(); }
   else if (l==='composer'){ edges=[{from:'ops',to:'composer'}]; if(ev.response!=null) edges.push({from:'composer',to:'user',ret:true}); }
   else if (l.indexOf('fallfirm')===0 || l==='voiceInstant' || r==='fallfirm'){ node='fallfirm'; if(ev.response!=null) edges=[{from:'fallfirm',to:'user'}]; }

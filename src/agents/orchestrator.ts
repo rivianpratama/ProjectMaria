@@ -1,10 +1,14 @@
 import { callLLM } from '../llm/callLLM.js';
 import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
+import { runMmTask, CANNOT_OPEN } from './mm/client.js';
+import { withDeadline, DeadlineError } from './deadline.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { buildUserContextBlock } from '../memory/userContext.js';
-import { markOpsDone, isOpsCancelled } from '../state/opsCoordination.js';
+import { markOpsDone, isOpsCancelled, refreshOpsStart } from '../state/opsCoordination.js';
+import { detectCause, decide, splitMiss, buildEscalationMetaPrompt, type TriageDecision } from './ops/triage.js';
+import { OPS_ESCALATION_ENABLED, OPS_ESCALATION_TIMEOUT_MS, PROVIDERS, MODELS } from '../llm/models.js';
 import { selectInterveningUserMessages } from './interveningMessages.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
@@ -21,7 +25,7 @@ import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import type { ReplyTo } from '../webhook/types.js';
 import type { LlmMessage } from '../llm/types.js';
-import type { OpsTask, OpsResult } from './types.js';
+import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink, MmTask } from './types.js';
 
 // Shape Ops may (optionally) surface in result.data to request proactive follow-ups.
 // The primary path is Ops' schedule_followup tool (writes directly); this is a
@@ -75,25 +79,16 @@ export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: Rep
 // dedup stay truthful for the task's whole actual lifetime. On timeout the normal catch below
 // sends the honest snag line and `finally` clears the in-flight marker, so a re-ask runs fresh.
 const OPS_TASK_TIMEOUT_MS = Number(process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000);
-
-/** Reject after `ms` if `work` hasn't settled. The abandoned work keeps running harmlessly in the
- * background (an LLM loop can't be cancelled mid-flight); its late result is simply discarded. */
-function withDeadline<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms deadline`)), ms);
-    (timer as { unref?: () => void }).unref?.();
-    work.then(
-      v => { clearTimeout(timer); resolve(v); },
-      e => { clearTimeout(timer); reject(e); },
-    );
-  });
-}
+// Hard deadline on one MM media read (+ its inline consult_ops). Independent knob from Ops so the
+// media lane can be tuned separately. MM runs SILENTLY (no progress pings), so this is the only
+// backstop against a dangling holding line.
+const MM_TASK_TIMEOUT_MS = Number(process.env.MM_TASK_TIMEOUT_MS || 4 * 60_000);
 
 // What this turn actually is, from the agent's point of view (never the machinery's):
 // a real answer to hand over, a request that needs their Gmail, a look that came back with nothing
 // usable, or a transient snag (timeout / rate limit / crash) where the ASK was fine but the run
 // failed — that last one must NOT read as the miss re-aim ("which one did you mean?").
-type ComposeMoment = 'answer' | 'auth' | 'miss' | 'transient';
+type ComposeMoment = 'answer' | 'auth' | 'miss' | 'transient' | 'needs_info';
 
 // Ops's own "I came up empty" fallback strings (see ops/client.ts). When a summary IS one of
 // these — or is empty — there is no real answer to hand over, so it's a miss even though the
@@ -103,9 +98,12 @@ const OPS_NON_ANSWERS = new Set([
   'no result',
   'could not read the photo',
   'failed to analyze the photo',
-  // NOTE: 'ran into a problem completing that' (the runTask catch-all crash string) is deliberately
-  // NOT here — it always rides status:'error' and must classify as 'transient' (an infra snag), not
-  // a miss. The photo strings stay: an unreadable photo is a genuine miss (ask them to resend).
+  // MM's honest "I literally couldn't load that file" sentinel (see mm/client.ts). Like the photo
+  // strings, an unopenable attachment is a genuine MISS (ask them to resend), not an infra snag.
+  'could not open the attachment',
+  // NOTE: 'ran into a problem completing that' (the runTask/runMmTask catch-all crash string) is
+  // deliberately NOT here — it always rides status:'error' and must classify as 'transient' (an
+  // infra snag), not a miss. The photo/attachment strings stay: an unreadable file is a genuine miss.
   'i need access to your gmail to answer that',
 ]);
 
@@ -145,17 +143,30 @@ const BEAT_SECOND = "(couldn't get that one)";
  * behavior. This just hands over what came back as Maria's OWN finding, in machinery-free words,
  * and (for a miss) the inert beat note. Facts come only from `instruction`, placed last.
  */
-async function composeFollowUp(result: OpsResult, task: OpsTask, moment: ComposeMoment): Promise<string> {
+async function composeFollowUp(
+  result: OpsResult,
+  task: OpsTask,
+  moment: ComposeMoment,
+  extras: { missingFields?: string[]; giveUp?: boolean } = {},
+): Promise<string> {
   const { chatId, agentHandle: handle } = task;
   const attempt = task.attempt ?? 1;
 
   let instruction: string;
   if (moment === 'auth') {
     instruction = `this one lives in their own gmail, which isn't hooked up yet. tell them warm and short, like a 10-second favor to themselves. put this link on its own line, exactly as is, nothing else on that line:\n${result.authUrl}`;
+  } else if (moment === 'needs_info') {
+    // Triage found the ask is genuinely under-specified — only they can fill it in. Same two-strike
+    // marker as a miss (their reply flows back as the refinement), but the question is AIMED: ask for
+    // exactly these details. Framed as Maria mid-look needing a steer, never as anything failing.
+    const fields = (extras.missingFields ?? []).filter(Boolean).join('; ');
+    instruction = `${BEAT_FIRST}\nwhat they wanted you to look into: "${task.request}"\nto pin this down you need one specific thing only they can give you: ${fields}. ask for exactly that as your OWN natural question, like you're mid-look and just need their steer — "which address is the martinez one under?" energy. one short bubble, ending on the question. never mention anything not working, anything you tried, or any process behind the curtain.`;
   } else if (moment === 'miss') {
     // No failure content is handed over — only the inert beat note and their own ask, so the
     // composer can aim a steering question (first beat) or offer a real adjacent thing (second).
-    const beat = attempt >= 2 ? BEAT_SECOND : BEAT_FIRST;
+    // giveUp (a triage "no productive retry" verdict, e.g. unanswerable) takes the soft second beat
+    // regardless of attempt — never re-interrogate when we already know asking more won't help.
+    const beat = (attempt >= 2 || extras.giveUp) ? BEAT_SECOND : BEAT_FIRST;
     instruction = `${beat}\nwhat they wanted you to look into: "${task.request}"`;
   } else if (moment === 'transient') {
     // The run itself failed (timeout / rate limit / crash) — the ASK was fine. Tell them honestly
@@ -277,8 +288,11 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     let outcome: Outcome;
     if (moment === 'auth') {
       outcome = { kind: 'needs_auth', summary: 'this one lives in their own gmail, which isn’t hooked up yet', consentUrl: result.authUrl, originalRequest: task.request };
+    } else if (moment === 'needs_info') {
+      const fields = (extras.missingFields ?? []).filter(Boolean).join('; ');
+      outcome = { kind: 'nothing_found', summary: `you need one specific thing from them to finish: ${fields}`, nextStep: 'ask for exactly that, naturally, as your own question', originalRequest: task.request };
     } else if (moment === 'miss') {
-      outcome = attempt >= 2
+      outcome = (attempt >= 2 || extras.giveUp)
         ? { kind: 'nothing_found', summary: "couldn't track that one down after a couple looks", nextStep: 'mention you can come at it another way', originalRequest: task.request }
         : { kind: 'nothing_found', summary: 'you need them to narrow down which one they mean', nextStep: 'ask a short steering question (which deal/property)', originalRequest: task.request };
     } else if (moment === 'transient') {
@@ -304,48 +318,68 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   // behind the eventual answer, and the gate freezes the instant Ops settles.
   const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 120_000); // silence for the first 2 min
   const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 120_000);     // then once every 2 min
-  // A hard backstop, not the usual case: under the default triad (quiet=gap=120s, 4-min Ops timeout) at
-  // most ONE reassurance can fire — the second would need t>=4min, when the run is already done. This 2
-  // only becomes reachable if OPS_TASK_TIMEOUT_MS/gap are widened; it caps a very long run's chatter.
   const MAX_PROGRESS_PINGS = 2;
-  const gate = new ProgressGate({ quietMs: PROGRESS_QUIET_MS, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS });
 
-  // The gate throttles FIRST, then the voice reads the recent thread and blends in without repeating a
-  // reassurance already on screen. runPingCycle owns the exact ordering (allow → voice → drop-if-settled
-  // → send); see progressGate.ts. Sends go on the unpaced 'critical' path so they don't queue behind
-  // the eventual answer.
-  const voiceAndPing = (kind: VoiceInstantOpts['kind'], key: string): Promise<void> =>
-    runPingCycle(
-      gate, key,
-      () => voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle),
-      text => { void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ }); },
-    );
-  // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool and
-  // never hits a milestone. Tool milestones (runTask's onProgress) flow through the same gate.
-  const heartbeat = setTimeout(() => { void voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
-  (heartbeat as { unref?: () => void }).unref?.();
-  const stopPings = () => { gate.stop(); clearTimeout(heartbeat); };
+  // Per-leg ping machinery. Each leg (primary, then the escalation second look) gets its OWN gate, so
+  // when the primary run is abandoned by a timeout its still-running loop's late onProgress calls hit
+  // a stopped gate and are suppressed — they can never leak a ping for a discarded result. The gate
+  // throttles FIRST, then runPingCycle voices + re-checks isStopped before sending (see progressGate).
+  const makePings = (quietMs: number) => {
+    const gate = new ProgressGate({ quietMs, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS });
+    const voiceAndPing = (kind: VoiceInstantOpts['kind'], key: string): Promise<void> =>
+      runPingCycle(
+        gate, key,
+        () => voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle),
+        text => { void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ }); },
+      );
+    return { gate, voiceAndPing };
+  };
+  const pingStops: Array<() => void> = [];
+  const stopAllPings = () => { for (const s of pingStops) s(); };
 
+  let finalSent = false; // the double-send latch: never voice a failure after an answer already shipped
   try {
     record({
       type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
       label: `delegate:${task.kind}`, detail: { request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint },
     });
-    // Ops signals a milestone by tool name (its stable dedupe key); the gate decides whether this one
-    // is worth voicing, and voiceAndPing does the re-voicing only if it passes.
-    const result = await withDeadline(
-      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey); }, signal),
-      OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
-    );
-    stopPings(); // no more "still digging" once we have the answer, before the (slower) compose+send
+
+    // ── Primary leg ──────────────────────────────────────────────────────────
+    const primary = makePings(PROGRESS_QUIET_MS);
+    // Fallback reassurance the moment the wait crosses "long", in case Ops is deep in one slow tool.
+    const primaryHeartbeat = setTimeout(() => { void primary.voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
+    (primaryHeartbeat as { unref?: () => void }).unref?.();
+    const stopPrimary = () => { primary.gate.stop(); clearTimeout(primaryHeartbeat); };
+    pingStops.push(stopPrimary);
+
+    // The sink lets us read the (partial) debrief even if the run is abandoned by the deadline below.
+    const sink: OpsDebriefSink = {};
+    let timedOut = false;
+    let result: OpsResult;
+    try {
+      result = await withDeadline(
+        runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, signal, sink),
+        OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
+      );
+    } catch (err) {
+      // Only a deadline becomes a triageable synthetic result; a genuine throw goes to the outer catch.
+      if (!(err instanceof DeadlineError)) throw err;
+      timedOut = true;
+      // Snapshot the sink NOW (deep-copy the arrays): the abandoned run keeps mutating them in place.
+      const snap: OpsDebrief | undefined = sink.debrief
+        ? { ...sink.debrief, toolsRun: [...sink.debrief.toolsRun], corpus: [...sink.debrief.corpus], endedAt: Date.now(), failure: { cause: 'timeout' } }
+        : undefined;
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:timeout', detail: { ms: OPS_TASK_TIMEOUT_MS, steps: snap?.steps, tools: snap?.toolsRun.map(t => t.name) } });
+      result = { taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that', debrief: snap };
+    }
+    stopPrimary(); // freeze primary pings before triage; the escalation leg gets its own gate
 
     // User cancelled this lookup (cancel_research). Deliver NOTHING — Convo already confirmed the
-    // drop in the live turn, so a late follow-up (answer, miss beat, or consent link) would land as
-    // a contradiction. This guard, not the loop's abort check, is the load-bearing half: it also
-    // catches a cancel that arrived after the run finished but before this handoff.
+    // drop in the live turn, so a late follow-up would land as a contradiction. This guard, not the
+    // loop's abort check, is the load-bearing half.
     if (isOpsCancelled(task.chatId, task.id)) {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
-      return; // finally still runs stopPings + markOpsDone
+      return;
     }
 
     if (result.status === 'needs_auth' && !result.authUrl) {
@@ -354,55 +388,120 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       });
     }
 
-    const moment = classifyResult(result);
+    let moment = classifyResult(result);
+    let triage: TriageDecision | undefined;
+
+    // ── Triage + one-shot escalation ─────────────────────────────────────────
+    // Only for failing outcomes (a real answer / auth prompt is already good). Triage reasons about
+    // the cause; an escalate verdict runs ONE second look on the stronger model with an enriched brief.
+    if (moment !== 'answer' && moment !== 'auth') {
+      const cause = detectCause(result, timedOut);
+      // Only a genuine empty miss needs the LLM splitter; every other cause is deterministic.
+      triage = cause === 'empty_miss' ? await splitMiss(result, task) : decide(cause, task);
+      record({
+        type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:triage',
+        detail: { cause: triage.cause, action: triage.action, missingFields: triage.missingFields, directive: triage.researchDirective, deterministic: triage.deterministic, attempt: task.attempt ?? 1 },
+      });
+
+      if (triage.action === 'escalate' && !isOpsCancelled(task.chatId, task.id)) {
+        const escProvider = PROVIDERS.ops_escalation;
+        const escModel = MODELS.ops_escalation[escProvider];
+        const metaPrompt = buildEscalationMetaPrompt(task, result, triage);
+        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:escalate', detail: { cause: triage.cause, provider: escProvider, model: escModel, debriefChars: metaPrompt.length } });
+        // Keep the in-flight marker fresh through the (up to 4 more min) second leg so getActiveOps +
+        // dedupe stay truthful past STALE_MS.
+        refreshOpsStart(task.chatId, task.id);
+
+        // Escalation pings: fresh gate that allows an immediate first ping (quietMs=0) so the honest
+        // "taking a harder look" beat lands right at the start; gapMs then throttles the rest. It
+        // rides runPingCycle, so if the second look finishes before the beat is voiced it's dropped.
+        const esc = makePings(0);
+        pingStops.push(() => esc.gate.stop());
+        void esc.voiceAndPing('deeper_look', 'deeper_look');
+        const escHeartbeat = setTimeout(() => { void esc.voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_GAP_MS);
+        (escHeartbeat as { unref?: () => void }).unref?.();
+        pingStops.push(() => clearTimeout(escHeartbeat));
+
+        // Same task.id + same signal → cancel, dedupe, trace continuity, markOpsDone all keep working;
+        // escalationOf flips the run to the ops_escalation model and is the never-escalate-again guard.
+        const escTask: OpsTask = { ...task, escalationOf: task.id, metaPrompt };
+        const t0 = Date.now();
+        try {
+          result = await withDeadline(
+            runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, signal),
+            OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`,
+          );
+        } catch (err) {
+          // Second look died too (deadline or throw) — keep the FIRST result and its classification.
+          console.warn('[orchestrator] escalation run failed; keeping first result', err);
+        }
+        esc.gate.stop(); clearTimeout(escHeartbeat);
+        moment = classifyResult(result);
+        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:escalate-result', detail: { status: result.status, moment, ms: Date.now() - t0 } });
+      }
+    }
+
+    // Info-hole → a TARGETED question (rides the two-strike marker). ask_user is only ever returned for
+    // attempt 1 (triage downgrades it to give_up on ≥2), so this only fires on a first look.
+    if (triage?.action === 'ask_user' && moment === 'miss' && (task.attempt ?? 1) < 2) moment = 'needs_info';
+    const giveUp = triage?.action === 'give_up';
+
+    stopAllPings(); // final result in hand — no more "still on it" before the (slower) compose+send
+
+    // Authoritative delivery guard, checked as LATE as possible: triage (a ~1-2s classify call) and the
+    // escalation leg (up to another 4 min) opened async windows AFTER the primary cancel-check above, so
+    // a cancel_research landing in either window must still suppress everything — no marker, no send.
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
+      return;
+    }
+
     const attempt = task.attempt ?? 1;
 
-    // Two-strike state. A first look that came up thin stashes a marker so the agent's NEXT
-    // message is treated as the answer to Maria's steering question (Convo re-delegates with
-    // attempt+1). A refinement run (attempt>=2) clears the marker either way — two looks, then
-    // we reset. Fire-and-forget; never blocks the reply. (TTL-bounded on the read side.)
-    // AWAIT these handoff writes (not fire-and-forget) so the durable marker the NEXT turn reads
-    // is committed BEFORE we clear the in-flight flag in `finally`. Otherwise a fast "ok" could
-    // land in the window where in-flight is already cleared but recent_research/pending_clarification
-    // hasn't persisted yet — and Convo would re-delegate. Errors are swallowed (never-rejects).
-    if (moment === 'miss' && attempt < 2) {
+    // Two-strike state — stored ONLY when we actually asked them to narrow (a BEAT_FIRST miss or a
+    // needs_info question), so their next reply is read as the refinement. A give_up (soft BEAT_SECOND)
+    // is terminal, so no marker. AWAIT so the durable marker is committed BEFORE the in-flight flag
+    // clears in `finally` — otherwise a fast "ok" could land in the gap and Convo would re-delegate.
+    const askedToNarrow = moment === 'needs_info' || (moment === 'miss' && !giveUp);
+    if (askedToNarrow && attempt < 2) {
       await setPreference(task.agentHandle, 'pending_clarification', {
         request: task.request, kind: task.kind, metaPrompt: task.metaPrompt, attempt, at: Date.now(),
+        missingFields: triage?.missingFields,
       }).catch(err => console.error('[orchestrator] failed to persist pending_clarification', err));
     } else if (attempt >= 2) {
       await setPreference(task.agentHandle, 'pending_clarification', null)
         .catch(err => console.error('[orchestrator] failed to clear pending_clarification', err));
     }
 
-    // Stash the research so Convo can answer same-topic follow-ups without re-delegating
-    // (buildContextBlock injects it while fresh). ONLY on a real answer — never stash a miss,
-    // or Convo would "reuse" garbage next turn.
+    // Stash the research so Convo can answer same-topic follow-ups without re-delegating. ONLY on a
+    // real answer — never a miss. On an escalated answer this stores the (stronger) second look.
     if (moment === 'answer') {
-      // Scrub internal tool names from the summary before stashing: recent_research is
-      // injected back into Convo's user-facing prompt, so this keeps the brand out of the
-      // model's own context (the facts/numbers it needs for follow-ups are untouched).
       await setPreference(task.agentHandle, 'recent_research', {
         request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
       }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
-
-      // Materialize any structured follow-ups Ops surfaced (defensive; Ops' own
-      // schedule_followup tool already writes directly during its loop). Never blocks.
       void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
     }
 
-    const text = await composeFollowUp(result, task, moment);
+    const text = await composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
     // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively quotes
     // the message that asked (replyToMessageId was set to that, never a trailing "thanks"), then the
     // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
+    finalSent = true;
   } catch (err) {
-    // A cancelled run that errored/timed out needs no voicing either — they asked for silence.
+    // A cancelled run that errored needs no voicing either — they asked for silence.
     if (isOpsCancelled(task.chatId, task.id)) {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterError: true } });
       return;
     }
-    // Includes the timeout from withDeadline: the ASK was fine, the run didn't finish. Fallfirm voices
-    // the transient snag in-character (never asks them to rephrase); floor underneath if it fails too.
+    // The answer already shipped — a late failure (e.g. a post-send throw) must NOT voice a "snag"
+    // on top of a delivered answer. Record it and stay silent.
+    if (finalSent) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:late-error-after-send', detail: { error: String((err as Error)?.message ?? err) } });
+      return;
+    }
+    // The ASK was fine, the run/handoff didn't finish. Fallfirm voices the transient snag in-character
+    // (never asks them to rephrase); floor underneath if it fails too.
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
       const text = await voiceOutcome(
@@ -412,10 +511,110 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       await sendFollowUp(task.chatId, text);
     } catch { /* give up silently */ }
   } finally {
-    stopPings(); // safety: kill the heartbeat on every exit path (error/timeout included)
+    stopAllPings(); // safety: kill every gate + heartbeat on every exit path
     // Clear this task's in-flight marker LAST, so it outlives the result handoff above. Per-taskId
-    // clear means a concurrent distinct task's marker survives. This is what lets Convo stop saying
-    // "still on it" once the answer is actually out.
+    // clear means a concurrent distinct task's marker survives.
+    markOpsDone(task.chatId, task.id);
+  }
+}
+
+/**
+ * Fire-and-forget: run a delegated MM (media-analysis) task, then send the re-voiced follow-up.
+ * A slim sibling of runOpsAndFollowUp — it reuses classifyResult, composeFollowUp and the whole
+ * Fallfirm/cancellation machinery verbatim (MM returns a plain OpsResult). The DELIBERATE
+ * differences from the Ops path, each load-bearing:
+ *   • SILENT — no ProgressGate, no heartbeat, no "still on it" pings. A media read is a quick look;
+ *     the holding beat was Convo's own minimal bubble at delegation time. This is the Ops-vs-MM
+ *     progress split the whole revamp turns on, and it lives right here at the runner level.
+ *   • No triage / escalation — there is no second-model leg for a media read.
+ *   • No pending_clarification two-strike — a media miss is "resend it", not a steer-and-refine loop.
+ * Kept verbatim from the Ops path: the isOpsCancelled delivery-suppression guard, the needs_auth
+ * consent-link block, the recent_research stash on a real answer, replyToMessageId threading, and
+ * the finally { markOpsDone }. Never rejects: all errors are handled so the floating promise is safe.
+ */
+export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp, signal?: AbortSignal): Promise<void> {
+  let finalSent = false;
+  try {
+    record({
+      type: 'delegation', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+      label: 'delegate:media_read',
+      detail: {
+        request: task.request, metaPrompt: task.metaPrompt, addressHint: task.addressHint, dealHint: task.dealHint,
+        // Counts only — never the raw CDN URLs.
+        media: { images: task.media.images.length, video: task.media.video.length, audio: task.media.audio.length, docs: task.media.docs.length },
+      },
+    });
+
+    let result: OpsResult;
+    try {
+      result = await withDeadline(runMmTask(task, signal), MM_TASK_TIMEOUT_MS, `mm task ${task.id}`);
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:timeout', detail: { ms: MM_TASK_TIMEOUT_MS } });
+      // A timeout is an infra snag, not a miss — the crash sentinel classifies as 'transient'.
+      result = { taskId: task.id, kind: 'media_read', status: 'error', summary: 'ran into a problem completing that' };
+    }
+
+    // User cancelled (cancel_research). Deliver NOTHING — Convo already confirmed the drop live, so a
+    // late follow-up would land as a contradiction. This guard, not the loop's abort check, is the
+    // load-bearing half.
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
+      return;
+    }
+
+    if (result.status === 'needs_auth' && !result.authUrl) {
+      result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
+        kind: 'reply_in_chat', chatId: task.chatId, agentHandle: task.agentHandle, request: task.request,
+      });
+    }
+
+    // A file MM literally couldn't open is a distinct beat from an Ops "which one did you mean?" miss:
+    // the ASK was clear, the FILE didn't come through. The composer's miss beat is tuned to narrow a
+    // data question and would wrongly re-aim ("which contract?"), and an MmTask is always attempt 1 so
+    // it can never reach the soft give-up wording either. Voice an honest resend request directly via
+    // Fallfirm instead. (Matches both the exact sentinel and the persona's "NO RESULT: could not open
+    // the attachment" phrasing.)
+    if (result.status !== 'needs_auth' && (result.summary ?? '').toLowerCase().includes(CANNOT_OPEN)) {
+      const text = await voiceOutcome(
+        { kind: 'nothing_found', summary: "that file didn't come through — you couldn't open it on your end", nextStep: 'ask them warmly to resend it (or describe it in a text)', originalRequest: task.request },
+        task.chatId, task.agentHandle,
+      );
+      await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
+      finalSent = true;
+      return;
+    }
+
+    const moment = classifyResult(result);
+
+    // Stash a real answer so Convo can field same-topic follow-ups about the file without re-delegating.
+    if (moment === 'answer') {
+      await setPreference(task.agentHandle, 'recent_research', {
+        request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
+      }).catch(err => console.error('[orchestrator] failed to persist recent_research (mm)', err));
+    }
+
+    const text = await composeFollowUp(result, task, moment);
+    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
+    finalSent = true;
+  } catch (err) {
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterError: true } });
+      return;
+    }
+    if (finalSent) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:late-error-after-send', detail: { error: String((err as Error)?.message ?? err) } });
+      return;
+    }
+    console.error('[orchestrator] runMmAndFollowUp failed', err);
+    try {
+      const text = await voiceOutcome(
+        { kind: 'failed', summary: 'you hit a snag opening that on your end (not their fault)', nextStep: "tell them to resend it in a bit and you'll take a look", originalRequest: task.request },
+        task.chatId, task.agentHandle,
+      );
+      await sendFollowUp(task.chatId, text);
+    } catch { /* give up silently */ }
+  } finally {
     markOpsDone(task.chatId, task.id);
   }
 }

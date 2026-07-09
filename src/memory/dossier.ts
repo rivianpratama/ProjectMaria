@@ -34,7 +34,7 @@ const PENDING_EMAIL_TTL_MS = 12 * 60 * 60 * 1000;
 const PENDING_EMAIL_SHOW = 3; // render at most the few most-recent flagged emails
 
 interface RecentResearch { request?: string; kind?: string; summary?: string; at?: number }
-interface PendingClarificationCtx { request?: string; kind?: string; attempt?: number; at?: number }
+interface PendingClarificationCtx { request?: string; kind?: string; attempt?: number; at?: number; missingFields?: string[] }
 interface PendingEmailContext {
   emailId?: string; from?: string; subject?: string; summary?: string; severity?: string;
   category?: string; deadlineDate?: string | null; deadlineLabel?: string | null;
@@ -123,7 +123,8 @@ export async function buildContextBlock(handle: string): Promise<string> {
   // narrowing that ask — so re-run the look, don't answer from memory or treat it as a new topic.
   const pc = prefs.pending_clarification as PendingClarificationCtx | undefined;
   if (pc?.request && typeof pc.at === 'number' && Date.now() - pc.at <= PENDING_CLARIFICATION_TTL_MS) {
-    parts.push(`## You just asked them to narrow something down (their next reply likely answers it)\nA recent look at "${pc.request}" came back thin, so you asked them a quick steering question instead of telling them.\nWhen they reply, treat it as them narrowing THAT ask. delegate_to_ops again with the original ask plus what they just clarified, combined. Do NOT answer it from memory, and do NOT treat it as a brand-new topic. If they clearly changed the subject instead, handle the new thing normally.`);
+    const asked = pc.missingFields?.length ? `\nYou specifically asked them for: ${pc.missingFields.join('; ')}.` : '';
+    parts.push(`## You just asked them to narrow something down (their next reply likely answers it)\nA recent look at "${pc.request}" came back thin, so you asked them a quick steering question instead of telling them.${asked}\nWhen they reply, treat it as them narrowing THAT ask. delegate_to_ops again with the original ask plus what they just clarified, combined. Do NOT answer it from memory, and do NOT treat it as a brand-new topic. If they clearly changed the subject instead, handle the new thing normally.`);
   }
 
   // Emails the Judge recently flagged to them, unprompted. This is the FACT channel for the

@@ -1,0 +1,274 @@
+// Ops failure triage + escalation brief-building.
+//
+// When an Ops run fails, the orchestrator asks this module WHY and WHAT TO DO. The reasoning is
+// deterministic wherever the failure carries a machine-readable cause (timeout, needs_auth, cancelled,
+// fidelity suppression, vision fetch fail); only a genuine empty miss needs one small LLM call to
+// decide whether the ask has an information hole (only the user can fill it), a research gap (a
+// stronger second look could answer it), or is simply unanswerable.
+//
+// Nothing here throws: every path degrades to `action: 'none'` (today's behavior — the generic miss
+// steering question / transient snag line), so a triage bug can never block or crash a follow-up.
+
+import { callLLM } from '../../llm/callLLM.js';
+import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { OPS_ESCALATION_ENABLED } from '../../llm/models.js';
+import type { OpsResult, OpsTask, OpsFailureCause } from '../types.js';
+
+// What triage decides to do with a failed run:
+//   escalate  → run a second look on the ops_escalation model with an enriched brief
+//   ask_user  → the composer asks the user for a specific missing detail (the two-strike path)
+//   give_up   → soft "couldn't get that" + adjacent offer; don't re-interrogate (no productive retry)
+//   none      → today's behavior (the classifyResult moment stands: miss steering / transient snag)
+export type TriageAction = 'escalate' | 'ask_user' | 'give_up' | 'none';
+
+export interface TriageDecision {
+  cause: OpsFailureCause;
+  action: TriageAction;
+  missingFields?: string[];    // ask_user: the detail(s) only the user can supply
+  researchDirective?: string;  // escalate: what the second look should do differently
+  deterministic: boolean;      // false when the empty-miss splitter (an LLM call) decided
+}
+
+/** One escalation per attempt: the escalation leg (escalationOf set) can never escalate again; a
+ *  two-strike refinement is a fresh task and earns its own. */
+export function canEscalate(task: OpsTask): boolean {
+  return OPS_ESCALATION_ENABLED && !task.escalationOf;
+}
+
+/**
+ * Deterministic failure classification from the result + the orchestrator's timeout flag. No LLM.
+ */
+export function detectCause(result: OpsResult, timedOut: boolean): OpsFailureCause {
+  if (timedOut) return 'timeout';
+  if (result.status === 'needs_auth') return 'needs_auth';
+  const s = (result.summary ?? '').trim().toLowerCase();
+  if (s === 'cancelled') return 'cancelled';
+  const fail = result.debrief?.failure?.cause;
+  if (fail === 'fidelity_suppressed') return 'fidelity_suppressed';
+  if (fail === 'tool_errors') return 'tool_errors';
+  if (result.status === 'rate_limited') return 'rate_limited';
+  if (result.status === 'error') return 'llm_error';
+  return 'empty_miss'; // status ok but classified as a miss, and not a fidelity suppression
+}
+
+/**
+ * The decision matrix for a KNOWN (deterministic) cause. An empty miss is NOT decided here — the
+ * orchestrator routes that to splitMiss() (the one LLM call) instead.
+ */
+export function decide(cause: OpsFailureCause, task: OpsTask): TriageDecision {
+  const escalate = canEscalate(task);
+  const d = (action: TriageAction, extra: Partial<TriageDecision> = {}): TriageDecision =>
+    ({ cause, action, deterministic: true, ...extra });
+
+  switch (cause) {
+    case 'needs_auth':   // user must connect Gmail — the auth moment handles it, no model fixes it
+    case 'cancelled':    // user asked for silence
+      return d('none');
+    case 'timeout':
+    case 'llm_error':
+    case 'rate_limited':
+    case 'tool_errors':
+    case 'fidelity_suppressed':
+      // Researchable failures — a different model/route is the fix. If escalation is off/spent, fall
+      // back to today's behavior (transient snag or miss steering).
+      return escalate ? d('escalate') : d('none');
+    default:
+      return d('none');
+  }
+}
+
+// ── The one LLM call: split a genuine empty miss into info-hole / research-gap / unanswerable ──
+
+function firstJsonObject(text: string | null): Record<string, unknown> | null {
+  if (!text) return null;
+  const m = text.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(m[0]);
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanFields(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    .slice(0, 3)
+    .map(s => s.trim().slice(0, 120));
+}
+
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('triage timeout')), ms);
+    (timer as { unref?: () => void }).unref?.();
+    work.then(v => { clearTimeout(timer); resolve(v); }, e => { clearTimeout(timer); reject(e); });
+  });
+}
+
+/**
+ * Decide why an empty miss came back empty. One small `classify`-role call, bounded and defensive:
+ * ANY failure (parse, timeout, throw) returns `action: 'none'` so the follow-up degrades to today's
+ * generic steering question. `llm` is injectable for tests.
+ */
+export async function splitMiss(
+  result: OpsResult,
+  task: OpsTask,
+  llm: typeof callLLM = callLLM,
+): Promise<TriageDecision> {
+  const cause: OpsFailureCause = 'empty_miss';
+  const attempt = task.attempt ?? 1;
+  const none: TriageDecision = { cause, action: 'none', deterministic: false };
+
+  const ledger = (result.debrief?.toolsRun ?? [])
+    .map(t => `${t.name}(${t.argsSummary}) -> ${t.ok ? 'ok' : 'FAILED'}: ${t.resultPreview}`)
+    .join('\n') || '(no tools ran)';
+  const digest = (result.debrief?.corpus ?? []).join('\n\n').slice(0, 2000) || '(the tools returned nothing)';
+
+  const system = 'You are triaging a failed research task for a real-estate assistant. A look ran but produced no usable answer. Decide WHY, choosing exactly one verdict. Reply with ONLY a JSON object, nothing else.';
+  const user = `${wrapPrompt([
+    dataTag('user_request', task.request),
+    `the brief given to the researcher: ${task.metaPrompt ?? '(none)'}`,
+    `task kind: ${task.kind}`,
+    `tools it ran:\n${ledger}`,
+    dataTag('tool_output_digest', digest),
+  ].filter(Boolean).join('\n\n'))}
+
+Choose ONE verdict:
+- INFO_HOLE: the ask is under-specified — only the USER can supply the missing piece (which property/deal/person, a date range, which document). The tools found nothing or ambiguous candidates because the target was not pinned down.
+- RESEARCH_GAP: the ask was specific enough, but the research did not go deep enough or took the wrong route; a more thorough second pass could plausibly answer it.
+- UNANSWERABLE: the answer is not reachable from the available tools/data, and neither clarification nor a deeper search would change that.
+
+Reply with ONLY one JSON object:
+{"verdict":"INFO_HOLE","missing":["short detail the user must supply","..."],"directive":""}
+or {"verdict":"RESEARCH_GAP","missing":[],"directive":"one or two sentences: what to research further or differently"}
+or {"verdict":"UNANSWERABLE","missing":[],"directive":""}`;
+
+  let obj: Record<string, unknown> | null = null;
+  try {
+    const res = await withTimeout(
+      llm({ role: 'classify', system, maxTokens: 500, messages: [{ role: 'user', content: user }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:triage' } }),
+      15_000,
+    );
+    obj = firstJsonObject(res.text);
+  } catch (err) {
+    console.warn('[triage] splitMiss failed — degrading to today’s behavior', err);
+    return none;
+  }
+  if (!obj) return none;
+
+  const verdict = String(obj.verdict ?? '').toUpperCase();
+  if (verdict === 'INFO_HOLE') {
+    // Never re-interrogate on a second look: the user already answered one steering question.
+    if (attempt >= 2) return { cause, action: 'give_up', deterministic: false };
+    const missing = cleanFields(obj.missing);
+    return missing.length
+      ? { cause, action: 'ask_user', missingFields: missing, deterministic: false }
+      : none; // no concrete field to ask for → fall back to the generic steering question
+  }
+  if (verdict === 'RESEARCH_GAP') {
+    if (!canEscalate(task)) return none;
+    const directive = typeof obj.directive === 'string' ? obj.directive.trim().slice(0, 500) : '';
+    return { cause, action: 'escalate', researchDirective: directive || undefined, deterministic: false };
+  }
+  if (verdict === 'UNANSWERABLE') {
+    return { cause, action: 'give_up', deterministic: false };
+  }
+  return none;
+}
+
+// ── Escalation meta-prompt ──────────────────────────────────────────────────
+
+/** Keep the head and tail of a long tool result — the query framing and the extracted conclusion —
+ *  and drop the quoted-reply sludge in the middle. */
+function capEntry(entry: string, headKeep = 1500, tailKeep = 400): string {
+  if (entry.length <= headKeep + tailKeep) return entry;
+  return `${entry.slice(0, headKeep)}\n…[trimmed ${entry.length - headKeep - tailKeep} chars]…\n${entry.slice(-tailKeep)}`;
+}
+
+/** Assemble the corpus digest for the escalation brief: cap each entry, then — if still over the
+ *  total cap — drop MIDDLE entries outward (keep the first, the framing, and the last, the most
+ *  refined attempt), replacing each contiguous dropped run with one omission marker. */
+function buildCorpusDigest(corpus: string[], totalCap = 24_000): string {
+  const capped = corpus.map(e => capEntry(e));
+  const keep = capped.map(() => true);
+  const render = (): string => {
+    const parts: string[] = [];
+    let omitted = 0;
+    const flush = () => { if (omitted) { parts.push(`[${omitted} tool result(s) omitted]`); omitted = 0; } };
+    for (let i = 0; i < capped.length; i++) {
+      if (keep[i]) { flush(); parts.push(capped[i]); } else omitted++;
+    }
+    flush();
+    return parts.join('\n\n');
+  };
+  if (render().length <= totalCap) return render();
+  // Drop droppable entries (everything but the first and last) closest-to-the-middle first, until
+  // the rendered digest fits. Finite list → always terminates.
+  const mid = (capped.length - 1) / 2;
+  const droppable = capped.map((_, i) => i)
+    .filter(i => i !== 0 && i !== capped.length - 1)
+    .sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+  for (const i of droppable) {
+    if (render().length <= totalCap) break;
+    keep[i] = false;
+  }
+  return render().slice(0, totalCap);
+}
+
+function whyItFailed(result: OpsResult, decision: TriageDecision): string {
+  const f = result.debrief?.failure;
+  switch (decision.cause) {
+    case 'timeout':
+      return 'it ran out of time mid-research. pick up from the trail above instead of starting over, and go straight at the answer.';
+    case 'rate_limited':
+    case 'llm_error':
+      return 'the model lane itself failed, not the research plan — the plan above may be sound, so continue it.';
+    case 'tool_errors': {
+      const failed = (result.debrief?.toolsRun ?? []).filter(t => !t.ok).map(t => t.name);
+      return `these tools failed: ${failed.join(', ') || '(some tools)'}. find a different route to the same data.`;
+    }
+    case 'fidelity_suppressed': {
+      const ung = f?.ungrounded?.length ? f.ungrounded.join('; ') : '(some facts)';
+      const draft = f?.withheldSummary ? `\nits withheld draft (UNVERIFIED — do not trust it; verify or correct EVERY fact against a primary source):\n${f.withheldSummary.slice(0, 2000)}` : '';
+      return `it drafted an answer, but these specific facts could not be confirmed against any source it gathered: ${ung}.${draft}`;
+    }
+    default:
+      return 'it finished cleanly but found nothing usable.';
+  }
+}
+
+/**
+ * Build the enriched brief the escalation leg runs on. Rides as escTask.metaPrompt, which
+ * buildTaskPrompt (ops/client.ts) treats as the trusted front-line instruction. Carries: the ask,
+ * the original brief, the full tool ledger, a capped digest of what the tools returned, why the first
+ * pass failed, the user's clarification if this ask was already refined (attempt≥2), and the directive.
+ */
+export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, decision: TriageDecision): string {
+  const toolsRun = result.debrief?.toolsRun ?? [];
+  const ledger = toolsRun.length
+    ? toolsRun.map(t => `- ${t.name}(${t.argsSummary}) -> ${t.ok ? 'ok' : 'FAILED'}: ${t.resultPreview}`).join('\n')
+    : '- (no tools ran before it failed)';
+  const digest = buildCorpusDigest(result.debrief?.corpus ?? []);
+  const refined = (task.attempt ?? 1) >= 2
+    ? '\nthe user has ALREADY answered a clarifying question since the first thin look — the ask above is the refined version. do NOT ask for more clarification; answer it.\n'
+    : '';
+  const job = decision.researchDirective || 'take the ask apart again from the trail above and answer it properly.';
+
+  return [
+    '(second look — a first research pass on this ask did not produce a usable answer. you are taking it over on a stronger model. do not repeat the first pass blindly: its trail is below. go deeper or take a different route, and hold yourself to the same source discipline.)',
+    '',
+    `what the user asked: "${task.request}"`,
+    '',
+    `the original brief from the front-line assistant:\n${task.metaPrompt ?? '(none — the request above is the whole brief)'}`,
+    '',
+    `what the first pass already did (${result.debrief?.steps ?? 0} steps, ${toolsRun.length} tool calls):\n${ledger}`,
+    '',
+    `digest of what those tools returned (raw, may be partial — reuse it, but re-verify anything you relay):\n${digest || '(nothing was captured)'}`,
+    '',
+    `why the first pass failed: ${whyItFailed(result, decision)}`,
+    refined,
+    `your job now: ${job}`,
+  ].join('\n');
+}

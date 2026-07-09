@@ -3,10 +3,9 @@ import express from 'express';
 import { createWebhookHandler } from './webhook/handler.js';
 import { sendMessage, markAsRead, startTyping, stopTyping, sendReaction, shareContactCard, getChat, renameGroupChat, setGroupChatIcon, removeParticipant } from './linq/client.js';
 import * as convoClient from './agents/convo/client.js';
-import * as routerClient from './agents/router/client.js';
 import * as deepseekClient from './deepseek/client.js';
 import { getUserProfile, addMessage } from './state/conversation.js';
-import { runOpsAndFollowUp } from './agents/orchestrator.js';
+import { runOpsAndFollowUp, runMmAndFollowUp } from './agents/orchestrator.js';
 import { voiceOutcome } from './agents/fallfirm/client.js';
 import { createOAuthRouter } from './oauth/routes.js';
 import type { DeferredTask } from './oauth/google.js';
@@ -30,7 +29,7 @@ import { beginTurn } from './diagnostics/trace.js';
 import { loadContext } from './agents/loadContext.js';
 import { redactInternalTools, stripOpsScaffolding } from './agents/guardrails.js';
 import { splitIntoBubbles } from './pipeline/bubbles.js';
-import type { OpsTask } from './agents/types.js';
+import { isMmTask, type OpsTask } from './agents/types.js';
 
 // Short, stable fingerprint of a persona body so /health can confirm which version is live.
 function personaFingerprint(body: string): { chars: number; hash: string } {
@@ -67,7 +66,7 @@ app.get('/health', (_req, res) => {
     timestamp: new Date().toISOString(),
     persona: {
       convo: personaFingerprint(loadContext('convo')),
-      convomm: personaFingerprint(loadContext('convomm')),
+      mm: personaFingerprint(loadContext('mm')),
       ops: personaFingerprint(loadContext('ops')),
       composer: personaFingerprint(loadContext('composer')),
       autonome: personaFingerprint(loadContext('autonome')),
@@ -77,7 +76,7 @@ app.get('/health', (_req, res) => {
 });
 
 // Types for debounce queue
-import { IncomingMedia, MessageEffect, ReplyTo, hasMedia } from './webhook/types.js';
+import { IncomingMedia, MessageEffect, ReplyTo, hasMedia, emptyMedia } from './webhook/types.js';
 import { MessageService } from './webhook/handler.js';
 
 interface PendingMessage {
@@ -389,19 +388,20 @@ async function sendFollowUp(chatId: string, text: string, opts: { record?: boole
 async function runDeferredTask(task: DeferredTask): Promise<boolean> {
   try {
     const profile = await getUserProfile(task.agentHandle);
-    const result = await convoClient.chat(task.chatId, task.request, [], [], {
+    const result = await convoClient.chat(task.chatId, task.request, emptyMedia(), {
       isGroupChat: false, participantNames: [], chatName: null,
       senderHandle: task.agentHandle, senderProfile: profile,
     });
     if (result.delegatedTask) {
-      // Delegating stays quiet for PROGRESS_QUIET_MS before Ops speaks, so the holding line MUST land
-      // now — it is the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
+      // Delegating stays quiet before the back-line speaks, so the holding line MUST land now — it is
+      // the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
       if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
       // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1). The
       // AbortController is registered alongside so a user cancel can reach the running loop.
       const cancel = new AbortController();
       markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request }, cancel);
-      void runOpsAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
+      if (isMmTask(result.delegatedTask)) void runMmAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
+      else void runOpsAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
       return !!result.text;
     }
     if (result.text) {
@@ -631,15 +631,17 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   }
   }); // end withChatLock — the whole reply has gone out as one ordered, uninterleaved unit
 
-  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp.
+  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp. A media_read
+  // task goes to MM (silent run), everything else to Ops (progress-pinged).
   if (delegatedTask) {
-    console.log(`[main] Delegating ${delegatedTask.kind} task to Ops`);
+    console.log(`[main] Delegating ${delegatedTask.kind} task to ${isMmTask(delegatedTask) ? 'MM' : 'Ops'}`);
     // Mark in-flight SYNCHRONOUSLY before firing (INV-1), so a follow-up message in the very next
     // turn sees it and Convo neither re-delegates nor repeats the holding line. The AbortController
     // is registered alongside so a user cancel (cancel_research) can reach the running loop.
     const cancel = new AbortController();
     markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request }, cancel);
-    void runOpsAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
+    if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
+    else void runOpsAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
   }
 
   console.log(`[main] Reply sent to ${from}`);
@@ -710,9 +712,10 @@ app.use(createDiagnosticsRouter());
 // agent-to-agent prompt flow graph per chat/user (password: DASHBOARD_PASSWORD).
 app.use(createAdminDashboardRouter());
 
-// Primary webhook — Maria via the media router: text → Convo, media → Convo-MM (delegates to Ops).
-// The casts bridge each agent's concrete client to the relaxed AgentClient contract.
-app.post('/webhook', createAgentWebhookHandler(routerClient as unknown as AgentClient));
+// Primary webhook — Maria's front line is Convo (text-only); it adaptively delegates to Ops
+// (research) or MM (reads any non-text file the user texted). The cast bridges the concrete client
+// to the relaxed AgentClient contract.
+app.post('/webhook', createAgentWebhookHandler(convoClient as unknown as AgentClient));
 
 // Legacy webhook — original Deepseek persona, kept as a regression anchor. It predates the media bag
 // and native multimodal, so adapt the bag back to its (images, audio) signature (video/docs dropped).

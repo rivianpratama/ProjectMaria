@@ -3,7 +3,7 @@
 // image input + inlined text). Office files (docx/xlsx/pptx/odt/ods/odp) are converted to plain
 // text server-side (officeparser) and inlined the same way. Audio/video can't enter the Ops
 // models, so they route to the ops_mm role — Ops's own native-media lane (a file-native model on
-// OpenRouter, tuned independently from the convo_mm chat voice). Formats no lane can open (legacy
+// OpenRouter, tuned independently from the MM agent). Formats no lane can open (legacy
 // .doc/.xls, archives, executables) fail honestly with a reason the agent can relay — never a
 // hallucinated "read".
 import { parseOfficeAsync } from 'officeparser';

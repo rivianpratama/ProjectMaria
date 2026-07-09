@@ -178,7 +178,9 @@ const KIND_TOOLS: Record<TaskKind, string[]> = {
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
   email_draft: ['draft_email', 'search_deal_emails', 'read_email', 'get_deal_facts'],
   client_history: ['client_history', 'search_deal_emails', 'read_email', 'gmail_docs', 'recall_history'],
-  vision_escalation: [],
+  // MM-only kind: a media_read task never enters the Ops loop (it runs runMmTask). The entry exists
+  // only because Record<TaskKind, …> is total.
+  media_read: [],
   general: Object.keys(ALL_OPS_TOOLS), // full union — see note above
 };
 
@@ -188,7 +190,7 @@ export function toolsForKind(kind: TaskKind): LlmToolDef[] {
 
 /** The kind's primary tools, for the task prompt ("lead with these, reach wider if needed"). */
 export function primaryToolNamesForKind(kind: TaskKind): string[] {
-  if (kind === 'general' || kind === 'vision_escalation') return [];
+  if (kind === 'general') return [];
   return KIND_TOOLS[kind] ?? [];
 }
 

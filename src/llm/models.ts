@@ -16,11 +16,20 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.OPS_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
   },
-  // Ops-MM: the Ops engine's media reader — audio/video email attachments (read_attachment tool).
-  // The Ops-tier models can't take native audio/video, so this role runs a file-native model on
-  // OpenRouter (same lane class as convo_mm, but tuned/priced independently: changing the chat
-  // voice's model must never silently change what Ops can hear/watch). OpenRouter-only, no
-  // fallback (hasNativeMedia blocks it — Anthropic can't run these). The anthropic slug is a
+  // Ops-Escalation: the "second opinion" engine. When a first Ops run FAILS (times out, hits a
+  // provider snag, or comes back ungrounded/empty for a researchable reason), the orchestrator runs
+  // ONE more look on THIS role — deliberately a DIFFERENT lane from Ops by default (Ops primary is
+  // OpenRouter/gpt-5.4; this is Anthropic/Opus-4.8) so the second look isn't the same model that just
+  // failed. Fully env-tunable at deploy (OPS_ESCALATION_*). Provider defaults to anthropic (below).
+  ops_escalation: {
+    anthropic: process.env.OPS_ESCALATION_MODEL || 'claude-opus-4-8',
+    openrouter: process.env.OPS_ESCALATION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
+  },
+  // Ops-MM: the Ops engine's OWN media reader — audio/video email attachments (read_attachment
+  // tool). This is independent of the MM agent: Ops stays multimodal for attachments it pulls from
+  // Gmail itself. The Ops-tier models can't take native audio/video, so this role runs a file-native
+  // model on OpenRouter (same lane class as the mm role, but tuned/priced independently). OpenRouter-
+  // only, no fallback (hasNativeMedia blocks it — Anthropic can't run these). The anthropic slug is a
   // required placeholder.
   ops_mm: {
     anthropic: process.env.OPS_MM_MODEL || 'claude-haiku-4-5',
@@ -44,21 +53,15 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.JUDGE_MODEL || 'claude-sonnet-4-6',
     openrouter: process.env.JUDGE_MODEL_OPENROUTER || 'anthropic/claude-sonnet-4.6',
   },
-  // Convo-MM: the multimodal chat voice. Same tools/persona as Convo, but runs on a model that
-  // ingests image/audio/video/PDF NATIVELY (default Gemini flash). The `anthropic` slug is a
-  // required placeholder — this role runs on OpenRouter and never falls back (Anthropic has no
-  // native audio/video; see hasNativeMedia in callLLM). NOTE: role id is `convo_mm`, persona folder
-  // is `convomm` (matches src/agents/<name>/Context.md); the split is intentional.
-  convo_mm: {
-    anthropic: process.env.CONVO_MM_MODEL || 'claude-haiku-4-5',
-    openrouter: process.env.CONVO_MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
-  },
-  // Reanalyze: a tiny YES/NO classifier — does a text follow-up need a previously-sent attachment
-  // re-examined? Runs on DeepSeek (text-only, cheap); OpenRouter in practice. The anthropic slug is
-  // a required placeholder.
-  reanalyze: {
-    anthropic: process.env.REANALYZE_MODEL || 'claude-haiku-4-5',
-    openrouter: process.env.REANALYZE_MODEL_OPENROUTER || 'deepseek/deepseek-v4-flash',
+  // MM: the media-analysis engine. Convo (text-only) delegates any non-text file the user texts —
+  // photo/video/voice memo/PDF/document — to this Ops-level back-line agent, which ingests media
+  // NATIVELY (default Gemini flash) and reflects a plain-text ANSWER/SOURCE/FLAGS summary back
+  // through the composer, exactly like Ops. The `anthropic` slug is a required placeholder — this
+  // role runs on OpenRouter and never falls back (Anthropic has no native audio/video; see
+  // hasNativeMedia in callLLM). Role id and persona folder are both `mm` (src/agents/mm/Context.md).
+  mm: {
+    anthropic: process.env.MM_MODEL || 'claude-haiku-4-5',
+    openrouter: process.env.MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
   },
   // Fallfirm: the fallback+confirm voicer. When a primary agent couldn't voice a failure or a
   // confirmation itself (Convo is single-shot and never sees a tool result; or the composer/autonome/
@@ -76,16 +79,16 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // (deepseek-v4-flash) spend chain-of-thought tokens AGAINST max_tokens before any content —
   // a "right-sized" budget (the old 512/2560) got fully eaten by reasoning (finish_reason=length,
   // content=null) and the reply degraded to Fallfirm. Output only costs what's generated, so 8192
-  // is a runaway backstop, not a tuning knob. classify/reanalyze keep tiny caps ON PURPOSE:
-  // they're output constraints (one word), not budgets.
+  // is a runaway backstop, not a tuning knob. classify keeps a tiny cap ON PURPOSE:
+  // it's an output constraint (one word), not a budget.
   convo: 8192,
   ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). 64k is the max safe on both lanes non-streaming — 128K (Opus 4.8's cap) needs streaming, and gpt-5.4 may cap lower.
+  ops_escalation: Number(process.env.OPS_ESCALATION_MAX_TOKENS) || Number(process.env.OPS_MAX_TOKENS) || 64000, // mirrors ops (env: OPS_ESCALATION_MAX_TOKENS, falls back to OPS_MAX_TOKENS)
   ops_mm: 8192, // describes/transcribes one attachment — voicer-tier budget is plenty
   classify: 20,
   autonome: 8192,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
-  convo_mm: 8192, // same tier as convo — same tools, same envelope budget
-  reanalyze: 8, // one word: YES / NO
+  mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the ANSWER/SOURCE/FLAGS summary (env: MM_MAX_TOKENS)
   fallfirm: 8192,
 };
 
@@ -127,27 +130,31 @@ function parseTemp(raw: string | undefined, fallback: number | null): number | n
   return fallback;
 }
 
-/** Adaptive extended thinking, per role. Ops only (env: OPS_THINKING). */
+/** Adaptive extended thinking, per role. Ops + Ops-Escalation (env: OPS_THINKING / OPS_ESCALATION_THINKING). */
 export const THINKING: Record<LlmRole, boolean> = {
-  convo: false, ops: parseThinking(process.env.OPS_THINKING, true), ops_mm: false, classify: false,
-  autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
+  convo: false, ops: parseThinking(process.env.OPS_THINKING, true),
+  ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true), ops_mm: false, classify: false,
+  autonome: false, judge: false, mm: false, fallfirm: false,
 };
-/** Reasoning effort, per role. Ops only (env: OPS_EFFORT). null = don't send the param. */
+/** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT). null = don't send. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
-  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'), ops_mm: null, classify: null,
-  autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
+  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
+  ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh'), ops_mm: null, classify: null,
+  autonome: null, judge: null, mm: null, fallfirm: null,
 };
-/** Cache the large, stable system prefix, per role. Ops only (env: OPS_CACHE_SYSTEM). */
+/** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM). */
 export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
-  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true), ops_mm: false, classify: false,
-  autonome: false, judge: false, convo_mm: false, reanalyze: false, fallfirm: false,
+  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true),
+  ops_escalation: parseBoolEnv(process.env.OPS_ESCALATION_CACHE_SYSTEM, true), ops_mm: false, classify: false,
+  autonome: false, judge: false, mm: false, fallfirm: false,
 };
-/** Sampling temperature, per role. Ops only (env: OPS_TEMPERATURE). null = don't send it.
+/** Sampling temperature, per role. Ops + Ops-Escalation (env: OPS_TEMPERATURE / OPS_ESCALATION_TEMPERATURE). null = don't send it.
  *  NOTE: temperature and extended thinking are mutually exclusive on Claude 4.x — the Anthropic path
  *  drops temperature when thinking is on (set OPS_THINKING=off to use it there). */
 export const TEMPERATURE: Record<LlmRole, number | null> = {
-  convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null), ops_mm: null, classify: null,
-  autonome: null, judge: null, convo_mm: null, reanalyze: null, fallfirm: null,
+  convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null),
+  ops_escalation: parseTemp(process.env.OPS_ESCALATION_TEMPERATURE, null), ops_mm: null, classify: null,
+  autonome: null, judge: null, mm: null, fallfirm: null,
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
@@ -171,19 +178,27 @@ function parseProvider(envName: string, fallback: LlmProvider = 'anthropic'): Ll
 export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   convo: parseProvider('CONVO_PROVIDER'),
   ops: parseProvider('OPS_PROVIDER'),
+  // Escalation defaults to Anthropic even if OPS_ESCALATION_PROVIDER is unset — the whole point is a
+  // different lane from the OpenRouter-primary Ops run that just failed.
+  ops_escalation: parseProvider('OPS_ESCALATION_PROVIDER', 'anthropic'),
   classify: parseProvider('CLASSIFY_PROVIDER'),
   autonome: parseProvider('AUTONOME_PROVIDER'),
   judge: parseProvider('JUDGE_PROVIDER'),
-  // Multimodal route is OpenRouter-only (native audio/video), so default this role to openrouter
-  // even if CONVO_MM_PROVIDER is unset.
-  convo_mm: parseProvider('CONVO_MM_PROVIDER', 'openrouter'),
-  // Ops-MM (audio/video attachment reader) is native-media like convo_mm: OpenRouter-only default.
+  // MM's media route is OpenRouter-only (native audio/video), so default this role to openrouter
+  // even if MM_PROVIDER is unset.
+  mm: parseProvider('MM_PROVIDER', 'openrouter'),
+  // Ops-MM (audio/video attachment reader) is native-media like mm: OpenRouter-only default.
   ops_mm: parseProvider('OPS_MM_PROVIDER', 'openrouter'),
-  // Reanalyze runs on DeepSeek (OpenRouter) — default to openrouter even if the env line is missing.
-  reanalyze: parseProvider('REANALYZE_PROVIDER', 'openrouter'),
   // Fallfirm: Anthropic primary like the other Haiku voicers, OpenRouter as transient fallback.
   fallfirm: parseProvider('FALLFIRM_PROVIDER'),
 };
+
+// ── Ops failure escalation (orchestration knobs; the model/provider live in the role above) ──
+// When true, a failed Ops run can trigger ONE second look on the ops_escalation role. When false,
+// triage still runs and records ops:triage events (shadow mode) but never spends a second run.
+export const OPS_ESCALATION_ENABLED = parseBoolEnv(process.env.OPS_ESCALATION_ENABLED, true);
+// Fresh deadline for the escalation leg (the first run already spent OPS_TASK_TIMEOUT_MS). Default 4m.
+export const OPS_ESCALATION_TIMEOUT_MS = Number(process.env.OPS_ESCALATION_TIMEOUT_MS) || 4 * 60_000;
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to
 // Anthropic at call time, which can mask a config typo. Warn once at boot.

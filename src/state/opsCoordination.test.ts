@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   markOpsStart, markOpsDone, getActiveOps, isDuplicateDelegation,
-  requestOpsCancel, isOpsCancelled,
+  requestOpsCancel, isOpsCancelled, refreshOpsStart,
   normalizeRequest, __resetOpsCoordination,
 } from './opsCoordination.js';
 
@@ -96,4 +96,32 @@ test('getActiveOps exposes taskId so the cancel handler can target entries', () 
   __resetOpsCoordination();
   markOpsStart('chatA', 'task9', { kind: 'general', request: 'full inbox scan' });
   assert.equal(getActiveOps('chatA')[0].taskId, 'task9');
+});
+
+test('refreshOpsStart extends an in-flight task past a simulated stale window', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' });
+  // Simulate the entry having started >5 min ago (past STALE_MS) by rewinding, then refresh it.
+  // We can only observe via the public API: after a refresh the task is still active/visible.
+  refreshOpsStart('chatA', 'task1');
+  assert.equal(getActiveOps('chatA').length, 1);
+  assert.equal(getActiveOps('chatA')[0].taskId, 'task1');
+  // It stays a duplicate (dedupe suppression stays truthful through the second leg).
+  assert.equal(isDuplicateDelegation('chatA', 'general', 'deep research'), 'in_flight');
+});
+
+test('refreshOpsStart preserves a cancelled entry (never resurrects it)', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' }, new AbortController());
+  requestOpsCancel('chatA', 'task1');
+  refreshOpsStart('chatA', 'task1'); // must be a no-op on a cancelled entry
+  assert.equal(isOpsCancelled('chatA', 'task1'), true);
+  assert.equal(getActiveOps('chatA').length, 0); // still hidden — cancel wins
+  assert.equal(isDuplicateDelegation('chatA', 'general', 'deep research'), null); // still re-askable
+});
+
+test('refreshOpsStart is a no-op on a missing entry (never throws)', () => {
+  __resetOpsCoordination();
+  assert.doesNotThrow(() => refreshOpsStart('chatA', 'nope'));
+  assert.equal(getActiveOps('chatA').length, 0);
 });

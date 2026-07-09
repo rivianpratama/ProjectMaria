@@ -17,6 +17,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { processConvoResult, type ChatContext } from './shared.js';
+import { emptyMedia } from '../../webhook/types.js';
 import { markOpsStart, __resetOpsCoordination } from '../../state/opsCoordination.js';
 import type { LlmResult, LlmToolCall } from '../../llm/types.js';
 
@@ -57,7 +58,7 @@ const baseArgs = () => {
     handle: chatContext.senderHandle!,
     chatContext,
     history: [],
-    imageUrls: [] as string[],
+    media: emptyMedia(),
   };
 };
 

@@ -1,4 +1,6 @@
-// Orchestration contract shared by the Convo (front-line) and Ops (back-line) agents.
+// Orchestration contract shared by the Convo (front-line), Ops (back-line research) and MM
+// (back-line media-analysis) agents.
+import type { IncomingMedia } from '../webhook/types.js';
 
 export type TaskKind =
   | 'dealmachine'        // DealMachine property/people/owner/comps/contact intel (Gmail-free)
@@ -8,7 +10,8 @@ export type TaskKind =
   | 'contact_enrich'     // S3 identify a contact
   | 'email_draft'        // S7 draft a message
   | 'client_history'     // S8 prior deals / last contact / timeline
-  | 'vision_escalation'  // S4 hard photo read escalated to Opus
+  | 'media_read'         // MM-only: read the non-text file(s) the user texted. Never offered to
+                         // delegate_to_ops and never enters the Ops tool loop — it runs runMmTask.
   | 'general';           // arbitrary substantive reasoning, driven by a meta-prompt (no tools)
 
 export interface OpsTask {
@@ -20,8 +23,13 @@ export interface OpsTask {
   metaPrompt?: string;      // Convo-authored instruction for Ops (what's needed + relevant context)
   addressHint?: string;
   dealHint?: string;
-  imageUrls?: string[];
   replyToMessageId?: string; // inbound message that triggered this task; the follow-up threads back to it
+  // Set ONLY by the orchestrator's escalation leg — the id of the ORIGINAL task this is a second,
+  // stronger-model look at (see src/agents/ops/triage.ts). Its presence is the hard "one escalation
+  // per attempt" guard: an escalated run never triage-escalates again, and inside runTask it flips the
+  // LLM role to `ops_escalation` and prefixes trace labels `ops-esc:`. A two-strike refinement
+  // (attempt≥2) is a fresh task WITHOUT this field, so it can earn its own single escalation.
+  escalationOf?: string;
   // Which attempt this is for the same underlying ask. 1 = first look; 2+ = a re-run after the
   // agent answered a steering question. Drives the composer's two-strike miss behavior (first
   // miss = invisible re-aim; second miss = soft "couldn't find it" + an adjacent offer).
@@ -44,7 +52,71 @@ export interface OpsTask {
   createdAt: number;
 }
 
+/**
+ * An MM (media-analysis) task. Structurally an OpsTask with `kind` pinned to 'media_read' plus the
+ * actual attachments to open. Because it extends OpsTask and MM returns a plain OpsResult, the whole
+ * back-line — markOpsStart/Done, isDuplicateDelegation, cancellation, classifyResult, the composer
+ * and Fallfirm fallback — is reused verbatim; only the runner (runMmTask/runMmAndFollowUp) is new.
+ */
+export interface MmTask extends OpsTask {
+  kind: 'media_read';
+  media: IncomingMedia;      // the files the user texted (remote CDN URLs + mimeTypes)
+  recalledAgeMs?: number;    // set when the media came from the 24h stash (drives recall framing)
+}
+
+/** Narrows an OpsTask to an MmTask so the launch site can pick runMmAndFollowUp over runOpsAndFollowUp. */
+export function isMmTask(task: OpsTask): task is MmTask {
+  return task.kind === 'media_read';
+}
+
 export type OpsStatus = 'ok' | 'not_found' | 'needs_auth' | 'rate_limited' | 'error';
+
+// Machine-readable reason a run failed, so the orchestrator's triage step can reason about it
+// (src/agents/ops/triage.ts) WITHOUT re-inspecting prose. Set by runTask on every failing path.
+export type OpsFailureCause =
+  | 'timeout'              // withDeadline fired (set by the orchestrator, not runTask)
+  | 'llm_error'            // runTask's catch-all ("ran into a problem completing that")
+  | 'rate_limited'         // provider cap (no current producer, kept for completeness)
+  | 'fidelity_suppressed'  // groundOrDowngrade withheld the answer (NO RESULT)
+  | 'empty_miss'           // finished clean but found nothing usable
+  | 'tool_errors'          // most tool calls came back error-shaped
+  | 'needs_auth'           // Gmail not connected — user action, never escalate
+  | 'cancelled';           // user killed the run
+
+/** One tool call the run made, for the escalation debrief's "what was already tried" ledger. */
+export interface OpsToolRun {
+  name: string;
+  argsSummary: string;   // JSON.stringify(input), capped ~200 chars
+  ok: boolean;           // false when the result read error-shaped (looksLikeToolError)
+  resultPreview: string; // first ~120 chars of the tool output
+}
+
+/**
+ * What the run actually did — filled by runTask on EVERY path (ok and failed) so a failure-
+ * escalation prompt can say "here is what was already researched". In-memory only: it flows into
+ * the escalation meta-prompt and diagnostics traces, NEVER to the user. Carried on OpsResult, and
+ * also written into a caller-held OpsDebriefSink so a partial trail survives a withDeadline timeout
+ * (the abandoned runTask keeps filling the sink).
+ */
+export interface OpsDebrief {
+  steps: number;                 // LLM turns consumed (of MAX_STEPS)
+  toolsRun: OpsToolRun[];
+  corpus: string[];              // raw TOOL RESULT entries (caps applied at prompt-build time)
+  failure?: {
+    cause: OpsFailureCause;
+    detail?: string;             // e.g. String(err) for llm_error
+    ungrounded?: string[];       // fidelity: "family: raw" list
+    withheldSummary?: string;    // fidelity: the suppressed draft answer
+  };
+  startedAt: number;
+  endedAt: number;
+}
+
+/** A mutable handle the orchestrator passes into runTask so it can read the (partial) debrief even
+ *  when the run is abandoned by a withDeadline timeout. runTask assigns `debrief` immediately. */
+export interface OpsDebriefSink {
+  debrief?: OpsDebrief;
+}
 
 export interface OpsResult {
   taskId: string;
@@ -53,6 +125,7 @@ export interface OpsResult {
   summary: string;          // accurate plain text; Convo re-voices this
   data?: Record<string, unknown>;
   authUrl?: string;         // set when status === 'needs_auth'
+  debrief?: OpsDebrief;     // what the run did + why it failed; fuels triage + escalation
 }
 
 /**
@@ -67,4 +140,8 @@ export interface PendingClarification {
   metaPrompt?: string;
   attempt: number;          // the attempt number that just missed (1 = the first look)
   at: number;               // when this was stored (ms epoch), for the TTL
+  // When triage found the miss was an information hole, the specific detail(s) only the user can
+  // supply (which property, which date range). The composer asks for exactly these, and the
+  // attempt-2 refinement folds them into Ops's brief so the second look aims right.
+  missingFields?: string[];
 }

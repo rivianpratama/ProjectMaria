@@ -21,14 +21,16 @@ import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
 import { voiceInstant } from '../fallfirm/voiceInstant.js';
+import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
+import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmRequest, LlmResult, LlmMessage, LlmToolDef } from '../../llm/types.js';
-import type { OpsTask, TaskKind, PendingClarification } from '../types.js';
+import type { OpsTask, MmTask, TaskKind, PendingClarification } from '../types.js';
 
 // ── Shared Convo types & logic ──────────────────────────────────────────────
-// The front-line chat surface (voice, tools, tool-result handling) lives here so BOTH the text Convo
-// agent (convo/client.ts) and the multimodal Convo-MM subagent (convomm/client.ts) share it verbatim
-// and can never drift. Each agent's own client.ts only differs in how it builds the message content
-// (text-only vs native media) and which LLM role it calls.
+// The front-line chat surface (voice, tools, tool-result handling) lives here for the Convo agent
+// (convo/client.ts). Convo is the ONLY front line — a text model (DeepSeek) that adaptively delegates
+// to Ops (research) or MM (reads any non-text file the user texted). It never opens attachments
+// itself; a bracketed [they attached …] note tells it a file exists so it can delegate_to_mm.
 
 export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question';
 export type ReactionType = StandardReactionType | 'custom';
@@ -89,9 +91,11 @@ const DEFAULT_TZ = 'America/Chicago';
 // Every valid delegation kind, for validating the model-written value (the envelope schema can't
 // enforce per-arg enums — see buildEnvelopeSchema). An unknown/missing kind coerces to 'general'
 // (the full-toolset catch-all) instead of poisoning the task with a bogus TaskKind.
+// NOTE: 'media_read' is deliberately NOT here — delegate_to_ops must never take it (the coercion to
+// 'general' guards a model slip). Media goes through delegate_to_mm, which builds the MmTask directly.
 const OPS_KINDS: readonly TaskKind[] = [
   'dealmachine', 'contract_intel', 'pipeline_view', 'party_map', 'contact_enrich',
-  'email_draft', 'client_history', 'vision_escalation', 'general',
+  'email_draft', 'client_history', 'general',
 ];
 
 function formatWhen(iso: string, tz: string): string {
@@ -486,10 +490,10 @@ export async function callConvoLLM(req: LlmRequest): Promise<LlmResult> {
 
 /**
  * Process an LLM result into a ChatResponse: fold text, run every tool call (reactions, effects,
- * remember_user, delegate_to_ops, gmail consent/disconnect, scheduling, directives), apply the
- * never-go-silent fallbacks, and persist history + refresh the dossier. Shared verbatim by Convo and
- * Convo-MM. `imageUrls` is the only media the loop needs — it's handed to Ops vision on a delegation
- * (Ops reads image blocks only; audio/video/docs aren't forwarded to Ops here).
+ * remember_user, delegate_to_ops, delegate_to_mm, gmail consent/disconnect, scheduling, directives),
+ * apply the never-go-silent fallbacks, and persist history + refresh the dossier. `media` is this
+ * turn's attachments — the delegate_to_mm handler forwards them to MM (media_scope "this_turn") or
+ * recalls the stashed earlier file (media_scope "earlier").
  */
 export async function processConvoResult(args: {
   res: LlmResult;
@@ -498,9 +502,9 @@ export async function processConvoResult(args: {
   chatContext: ChatContext | undefined;
   textToSend: string;
   history: StoredMessage[];
-  imageUrls: string[];
+  media: IncomingMedia;
 }): Promise<ChatResponse> {
-  const { res, chatId, handle, chatContext, textToSend, history, imageUrls } = args;
+  const { res, chatId, handle, chatContext, textToSend, history, media } = args;
 
   // The model now replies with a JSON bubble envelope; parseReply turns it back into the legacy
   // `[[re:N]]…\n---\n…` wire format the rest of this function (and the send path) already speak, and
@@ -572,6 +576,11 @@ export async function processConvoResult(args: {
         if (saved) noteConfirmation = { kind: 'confirmed', summary: "their note is saved — you'll keep it in mind" };
       } else if (input.key) await setPreference(handle, String(input.key), input.value);
     } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
+      // One delegation per turn wins (deterministic first-wins). delegatedTask is a single slot;
+      // without this guard a turn that emits BOTH a delegate_to_ops and a delegate_to_mm would build
+      // two tasks and silently drop whichever came first, leaving a holding promise nothing keeps.
+      // A file that also needs facts is still ONE delegate_to_mm (MM pulls them via consult_ops).
+      if (delegatedTask) continue;
       // If a recent look came up thin and Maria asked a steering question, this delegation is
       // the refined second look: bump the attempt (so the composer does its soft "couldn't find
       // it" + offer on a second miss, not another re-aim) and fold the original ask into the
@@ -583,7 +592,11 @@ export async function processConvoResult(args: {
       const isRefinement = !!(pending && typeof pending.at === 'number' && Date.now() - pending.at <= PENDING_CLARIFICATION_TTL_MS);
       if (isRefinement) {
         attempt = (pending!.attempt ?? 1) + 1;
-        const refine = `(this refines an earlier ask that came back thin: "${pending!.request}". the user has now narrowed it down — combine both and look properly.)`;
+        // If triage identified the exact hole last time, name it so Ops confirms their reply fills it.
+        const asked = pending!.missingFields?.length
+          ? ` you specifically needed from them: ${pending!.missingFields.join('; ')} — their reply supplies it.`
+          : '';
+        const refine = `(this refines an earlier ask that came back thin: "${pending!.request}".${asked} the user has now narrowed it down — combine both and look properly.)`;
         metaPrompt = metaPrompt ? `${refine}\n\n${metaPrompt}` : refine;
       }
 
@@ -634,7 +647,6 @@ export async function processConvoResult(args: {
         metaPrompt,
         addressHint: input.address ? String(input.address) : undefined,
         dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
-        imageUrls: imageUrls.length ? imageUrls : undefined,
         replyToMessageId: chatContext?.incomingMessageId,
         attempt,
         // This turn's comprehension score rides the task (in-flight, never persisted) so the
@@ -642,6 +654,51 @@ export async function processConvoResult(args: {
         originConfidence: reply.confidenceLevel,
         createdAt: Date.now(),
       };
+    } else if (call.name === 'delegate_to_mm' && chatContext?.senderHandle) {
+      // One delegation per turn wins (see delegate_to_ops guard above).
+      if (delegatedTask) continue;
+      // MM opens the ACTUAL file. Prefer this turn's attachments; media_scope "earlier" (or a turn
+      // that carries no attachment of its own) pulls the stashed prior file within the recall window.
+      const wantEarlier = String(input.media_scope ?? '') === 'earlier' || !hasMedia(media);
+      let mmMedia: IncomingMedia | null = !wantEarlier ? media : null;
+      let recalledAgeMs: number | undefined;
+      if (!mmMedia && handle) {
+        const rec = await recallMedia(handle, chatId);
+        if (rec && Date.now() - rec.at <= MEDIA_RECALL_TTL_MS) { mmMedia = rec.media; recalledAgeMs = Date.now() - rec.at; }
+      }
+      if (!mmMedia) {
+        // Nothing to read — the earlier file is gone / past the recall window. Honest nothing_found;
+        // Fallfirm voices it (ask them to resend). No task, no holding line.
+        outcomeParts.push({ kind: 'nothing_found', summary: "the attachment they're pointing back to is older than you can pull up again", nextStep: 'ask them to send it again' });
+        continue;
+      }
+      const mmRequest = String(input.request ?? textToSend);
+      // Same in-flight dedup as Ops: don't open the same file twice while a read is already running.
+      if (isDuplicateDelegation(chatId, 'media_read', mmRequest) === 'in_flight') {
+        suppressedDuplicate = true;
+        console.log('[convo] suppressing duplicate delegate_to_mm — already in flight');
+        continue;
+      }
+      modelDelegated = true;
+      // Build as a typed MmTask (it has the media/recalledAgeMs fields OpsTask doesn't), then assign
+      // to the OpsTask-typed delegatedTask — index.ts narrows it back with isMmTask() to pick runMmAndFollowUp.
+      const mmTask: MmTask = {
+        id: randomUUID(),
+        chatId,
+        agentHandle: chatContext.senderHandle,
+        kind: 'media_read',
+        request: mmRequest,
+        metaPrompt: input.meta_prompt ? String(input.meta_prompt) : undefined,
+        media: mmMedia,
+        recalledAgeMs,
+        addressHint: input.address ? String(input.address) : undefined,
+        dealHint: input.deal_ref ? String(input.deal_ref) : undefined,
+        replyToMessageId: chatContext?.incomingMessageId,
+        attempt: 1,
+        originConfidence: reply.confidenceLevel,
+        createdAt: Date.now(),
+      };
+      delegatedTask = mmTask;
     } else if (call.name === 'request_gmail_access' && chatContext?.senderHandle) {
       gmailConsentUrl = await createConsentLink(chatContext.senderHandle, chatId, {
         kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,

@@ -1,16 +1,35 @@
 import { callLLM } from '../../llm/callLLM.js';
-import { fetchImageAsDataUrl } from '../../llm/inlineImages.js';
 import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import type { OpsTask, OpsResult } from '../types.js';
-import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
+import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink } from '../types.js';
+import type { LlmMessage, LlmRole } from '../../llm/types.js';
 
 // Room for real multi-source chains (docs -> search -> read -> extract -> cross-check) now that
 // kinds carry wider toolsets; the final no-tools summary turn still backstops step exhaustion.
 const MAX_STEPS = 8;
+
+/** Compact a tool call's args for the debrief ledger (the escalation prompt shows what was tried). */
+function summarizeArgs(input: Record<string, unknown>): string {
+  try {
+    const s = JSON.stringify(input ?? {});
+    return s.length > 200 ? `${s.slice(0, 200)}…` : s;
+  } catch {
+    return '{}';
+  }
+}
+
+/** Heuristic: did a tool RESULT read as an actual error (the tool broke / access denied), as opposed
+ *  to a clean "found nothing" (which is a legitimate empty result, not a failure)? Used only to tag
+ *  OpsToolRun.ok for the debrief; erring toward `ok: true` is fine — triage escalates either way.
+ *  Exported for unit tests. */
+export function looksLikeToolError(result: string): boolean {
+  const first = (result || '').trim().split('\n')[0].toLowerCase();
+  if (!first) return false;
+  return /(^|\b)(error|failed|failure|unable to|not configured|unauthorized|forbidden|rate limit|rejected|invalid|http [45]\d\d|gmail_not_connected|not connected|unknown tool)\b/.test(first);
+}
 
 function buildTaskPrompt(task: OpsTask): string {
   const hints = [
@@ -56,35 +75,20 @@ const PROGRESS_PHRASE_TOOLS = new Set([
  *  @param onProgress optional milestone SIGNAL, fired when a user-noticeable tool starts. The arg is
  *  the tool name — a stable dedupe key. The caller (orchestrator) owns the throttle AND the voicing:
  *  Ops just reports that a milestone happened; whether it becomes a "still on it" text is not Ops's call. */
-export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void, signal?: AbortSignal): Promise<OpsResult> {
-  // Vision escalation: no tools, just re-examine the image(s) with Opus.
-  if (task.kind === 'vision_escalation') {
-    // Inline the images up front. Messaging-CDN URLs (Linq) expire quickly and aren't reliably
-    // fetchable by the model provider — a dead URL would make the model "analyze" an image it
-    // can't see. If none of the images can be fetched, fail honestly so the composer's miss
-    // beat asks the user to resend, instead of shipping a hallucinated read.
-    const urls = task.imageUrls ?? [];
-    const imageBlocks: LlmContentBlock[] = [];
-    for (const url of urls) {
-      const dataUrl = url.startsWith('data:') ? url : await fetchImageAsDataUrl(url);
-      if (dataUrl) imageBlocks.push({ type: 'image', url: dataUrl });
-      else console.warn(`[ops] vision_escalation: image no longer fetchable (${url.slice(0, 80)})`);
-    }
-    if (urls.length && !imageBlocks.length) {
-      return { taskId: task.id, kind: task.kind, status: 'error', summary: 'could not read the photo' };
-    }
-    const content: LlmContentBlock[] = [
-      { type: 'text', text: `${task.request}\n\nGive a careful, accurate read. If this is an electrical panel, foundation crack, or anything safety-related, be explicit about risk and recommend the right licensed professional.` },
-      ...imageBlocks,
-    ];
-    try {
-      const res = await callLLM({ role: 'ops', system: loadContext('ops'), messages: [{ role: 'user', content }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:vision' } });
-      return { taskId: task.id, kind: task.kind, status: 'ok', summary: res.text ?? 'could not read the photo' };
-    } catch (err) {
-      console.error('[ops] vision_escalation failed', err);
-      return { taskId: task.id, kind: task.kind, status: 'error', summary: 'failed to analyze the photo' };
-    }
-  }
+export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void, signal?: AbortSignal, sink?: OpsDebriefSink): Promise<OpsResult> {
+  // Escalation leg: a task the orchestrator re-launched on the stronger "second opinion" model after
+  // a failed first pass (task.escalationOf carries the original id). It flips the LLM role — which
+  // selects the ops_escalation model/provider/tuning — and prefixes trace labels so the dashboard
+  // can tell the two legs apart. Everything else (toolset, grounding, loop) is identical.
+  const role: LlmRole = task.escalationOf ? 'ops_escalation' : 'ops';
+  const tracePrefix = task.escalationOf ? 'ops-esc' : 'ops';
+
+  // The debrief accumulates what the run did + why it failed, for the orchestrator's triage /
+  // escalation. Assign it into the caller's sink IMMEDIATELY so a withDeadline timeout that abandons
+  // this promise still leaves the partial trail readable. `done()` stamps endedAt on every exit.
+  const debrief: OpsDebrief = { steps: 0, toolsRun: [], corpus: [], startedAt: Date.now(), endedAt: 0 };
+  if (sink) sink.debrief = debrief;
+  const done = (r: OpsResult): OpsResult => { debrief.endedAt = Date.now(); return { ...r, debrief }; };
 
   const tools = toolsForKind(task.kind);
   // forceGrounding (routing-gate tasks) turns web search OFF as well as enforcement ON: server-side
@@ -107,21 +111,33 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       enforce: enforceGroundingForKind(task.kind) || task.forceGrounding === true,
       label: `${task.kind}:${task.id}`,
     });
+    const ungrounded = g.report.ungrounded.map(f => `${f.family}: ${f.raw}`);
     // A suppressed answer routes to the Composer's miss beat, which reads as "found nothing" —
     // record WHY in the turn trace so the dashboard doesn't show a silent, inexplicable miss.
     if (g.report.ungrounded.length) {
       record({
         type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
-        label: g.downgraded ? 'ops:fidelity-suppressed' : 'ops:fidelity-flagged',
+        label: g.downgraded ? `${tracePrefix}:fidelity-suppressed` : `${tracePrefix}:fidelity-flagged`,
         detail: {
           downgraded: g.downgraded,
-          ungrounded: g.report.ungrounded.map(f => `${f.family}: ${f.raw}`),
+          ungrounded,
           softUngrounded: g.report.softUngrounded.map(f => `${f.family}: ${f.raw}`),
           withheldSummary: text,
         },
       });
     }
-    return { taskId: task.id, kind: task.kind, status: 'ok', summary: g.summary };
+    // Classify the failure for triage: a suppressed answer is fidelity_suppressed (carry the exact
+    // ungrounded facts + the withheld draft so the escalation prompt can re-verify them); an
+    // empty/NO-RESULT summary is empty_miss unless most tool calls came back broken (tool_errors).
+    const lower = g.summary.trim().toLowerCase();
+    const isMiss = g.summary.trim().length < 3 || lower.startsWith('no result') || lower.startsWith('answer: no result');
+    if (g.downgraded) {
+      debrief.failure = { cause: 'fidelity_suppressed', ungrounded, withheldSummary: text ?? undefined };
+    } else if (isMiss) {
+      const failed = debrief.toolsRun.filter(t => !t.ok).length;
+      debrief.failure = failed > 0 && failed > debrief.toolsRun.length / 2 ? { cause: 'tool_errors' } : { cause: 'empty_miss' };
+    }
+    return done({ taskId: task.id, kind: task.kind, status: 'ok', summary: g.summary });
   };
 
   // Completeness guard for cross-deal ("all my deals", "which deals...", "listings vs buyer") asks:
@@ -142,9 +158,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       // 'cancelled' summary is a distinct sentinel — the orchestrator's suppression guard is the
       // real gate (this early-out is the token-saving half; delivery is suppressed either way).
       if (signal?.aborted) {
-        return { taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' };
+        debrief.failure = { cause: 'cancelled' };
+        return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' });
       }
-      const res = await callLLM({ role: 'ops', system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
+      debrief.steps = step + 1;
+      const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
 
       if (res.toolCalls.length === 0) {
         // One-time completeness nudge: a cross-deal question answered without enumerating first is
@@ -166,10 +184,19 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
         if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);
         const outcome = await runOpsTool(call.name, call.input, task);
         if (outcome.needsAuth) {
-          return { taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' };
+          debrief.failure = { cause: 'needs_auth' };
+          return done({ taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' });
         }
-        lines.push(`TOOL ${call.name} RESULT:\n${outcome.result}`);
-        toolCorpus.push(`TOOL ${call.name} RESULT:\n${outcome.result}`);
+        const entry = `TOOL ${call.name} RESULT:\n${outcome.result}`;
+        lines.push(entry);
+        toolCorpus.push(entry);
+        debrief.corpus.push(entry);
+        debrief.toolsRun.push({
+          name: call.name,
+          argsSummary: summarizeArgs(call.input),
+          ok: !looksLikeToolError(outcome.result),
+          resultPreview: outcome.result.slice(0, 120),
+        });
       }
       messages.push({
         role: 'user',
@@ -177,10 +204,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       });
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
-    const final = await callLLM({ role: 'ops', system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:final' } });
+    const final = await callLLM({ role, system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:final` } });
     return await finalize(final.text);
   } catch (err) {
     console.error('[ops] runTask failed', err);
-    return { taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that' };
+    debrief.failure = { cause: 'llm_error', detail: String((err as Error)?.message ?? err).slice(0, 300) };
+    return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that' });
   }
 }

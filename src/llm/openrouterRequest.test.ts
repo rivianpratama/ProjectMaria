@@ -44,12 +44,12 @@ test('an un-inlined audio/video block (no data) is dropped rather than emitting 
 });
 
 test('hasNativeMedia is true for audio/video, false for image/text/document', () => {
-  const mk = (block: Any): LlmRequest => ({ role: 'convo_mm', messages: [{ role: 'user', content: [block] }] });
+  const mk = (block: Any): LlmRequest => ({ role: 'mm', messages: [{ role: 'user', content: [block] }] });
   assert.equal(hasNativeMedia(mk({ type: 'audio', mimeType: 'audio/mp4', data: 'x' })), true);
   assert.equal(hasNativeMedia(mk({ type: 'video', mimeType: 'video/mp4', data: 'x' })), true);
   assert.equal(hasNativeMedia(mk({ type: 'image', url: 'u' })), false);
   assert.equal(hasNativeMedia(mk({ type: 'document', mediaType: 'application/pdf', data: 'x' })), false);
-  assert.equal(hasNativeMedia({ role: 'convo_mm', messages: [{ role: 'user', content: 'plain' }] }), false);
+  assert.equal(hasNativeMedia({ role: 'mm', messages: [{ role: 'user', content: 'plain' }] }), false);
 });
 
 test('a plain string content is passed through untouched', () => {
@@ -104,11 +104,11 @@ test('model + max_tokens default from the role tables; modelOverride wins', () =
   assert.equal(overridden.model, 'openai/gpt-4o');
 });
 
-test('convo_mm role resolves to its OpenRouter model + max_tokens from the role tables', () => {
-  const params = buildOpenRouterParams({ role: 'convo_mm', messages: [{ role: 'user', content: 'x' }] });
-  assert.equal(params.model, MODELS.convo_mm.openrouter);
-  assert.equal(params.max_tokens, MAX_TOKENS.convo_mm);
-  assert.equal(MAX_TOKENS.convo_mm, 8192); // high non-binding ceiling — reasoning tokens count against max_tokens on OpenRouter
+test('mm role resolves to its OpenRouter model + max_tokens from the role tables', () => {
+  const params = buildOpenRouterParams({ role: 'mm', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(params.model, MODELS.mm.openrouter);
+  assert.equal(params.max_tokens, MAX_TOKENS.mm);
+  assert.equal(MAX_TOKENS.mm, 8192); // high non-binding ceiling — reasoning tokens count against max_tokens on OpenRouter
 });
 
 test('jsonBubbles adds a strict json_schema response_format + require_parameters routing', () => {
@@ -173,7 +173,7 @@ test('toolsViaJson omits the native tools param and swaps in the extended envelo
 
 test('toolsViaJson attaches the response-healing plugin, merged with file-parser when a PDF rides along', () => {
   const base: LlmRequest = {
-    role: 'convo_mm', jsonBubbles: true, toolsViaJson: true, tools: CONVO_LIKE_TOOLS,
+    role: 'convo', jsonBubbles: true, toolsViaJson: true, tools: CONVO_LIKE_TOOLS,
     messages: [{ role: 'user', content: 'x' }],
   };
   const plugins = buildOpenRouterParams(base).plugins as Any[];
@@ -199,13 +199,6 @@ test('without jsonBubbles there is no response_format (plain call unaffected)', 
   const params = buildOpenRouterParams({ role: 'convo', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(params.response_format, undefined);
   assert.equal(params.provider, undefined);
-});
-
-test('reanalyze role resolves to its OpenRouter (DeepSeek) model + tiny max_tokens', () => {
-  const params = buildOpenRouterParams({ role: 'reanalyze', messages: [{ role: 'user', content: 'x' }] });
-  assert.equal(params.model, MODELS.reanalyze.openrouter);
-  assert.equal(params.max_tokens, MAX_TOKENS.reanalyze);
-  assert.equal(MAX_TOKENS.reanalyze, 8);
 });
 
 // ── Ops tuning on the OpenRouter path (assumes default env: thinking on, effort xhigh, cache on) ──
