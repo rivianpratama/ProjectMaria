@@ -10,6 +10,7 @@ import { getGmailToken } from '../../db/repositories/tokens.js';
 import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
+import { timestampLabel } from '../../pipeline/chatTime.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
@@ -94,7 +95,8 @@ export async function chat(
 
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false),
-    { role: 'user', content: content.length ? content : (textToSend || '...') },
+    // The current turn is timed too (it just arrived, so "now" is its wall-clock label).
+    { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content: content.length ? content : (textToSend || '...') },
   ];
 
   // Synchronous read of what Ops is working on for this chat RIGHT NOW (in-memory, race-free).

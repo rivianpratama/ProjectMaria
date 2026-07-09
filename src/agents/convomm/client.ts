@@ -12,6 +12,7 @@ import { getGmailToken } from '../../db/repositories/tokens.js';
 import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage } from '../../state/conversation.js';
+import { timestampLabel } from '../../pipeline/chatTime.js';
 import type { LlmMessage, LlmContentBlock, LlmToolDef } from '../../llm/types.js';
 import type { IncomingMedia } from '../../webhook/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from '../convo/shared.js';
@@ -98,7 +99,8 @@ export async function chat(
 
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false),
-    { role: 'user', content },
+    // The current turn is timed too (it just arrived, so "now" is its wall-clock label).
+    { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content },
   ];
 
   const activeOps = getActiveOps(chatId);
@@ -136,7 +138,7 @@ export async function chat(
             tools,
             jsonBubbles: true,
             toolsViaJson: true,
-            messages: [...formatHistory(history, chatContext?.isGroupChat ?? false), { role: 'user', content: fallbackContent }],
+            messages: [...formatHistory(history, chatContext?.isGroupChat ?? false), { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content: fallbackContent }],
             trace: { chatId, handle, label: 'convo_mm_audio_fallback' },
           });
           return await processConvoResult({ res, chatId, handle, chatContext, textToSend: historyText, history, imageUrls: media.images.map(i => i.url) });

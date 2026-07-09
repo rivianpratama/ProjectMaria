@@ -3,6 +3,7 @@ import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, PROVIDERS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import { BUBBLE_ENVELOPE_SCHEMA, buildEnvelopeSchema, parseReply } from '../pipeline/bubbleJson.js';
 import { buildOpenRouterParams, hasDocument, hasNativeMedia, isLengthStarved } from './openrouterRequest.js';
+import { renderTimestamps } from './timedMessages.js';
 import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
@@ -59,7 +60,8 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     tools.push({ type: 'web_search_20250305', name: 'web_search', max_uses: req.webSearchMaxUses ?? 3 } as unknown as Anthropic.Tool);
   }
 
-  const messages: Anthropic.MessageParam[] = req.messages.map(m => ({
+  // Structured message timestamps become in-band content here (the API rejects unknown keys).
+  const messages: Anthropic.MessageParam[] = renderTimestamps(req.messages).map(m => ({
     role: m.role,
     content: toAnthropicContent(m.content),
   }));

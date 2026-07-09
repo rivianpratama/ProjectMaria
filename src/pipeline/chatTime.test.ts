@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dateTimeInZone } from './zonedTime.js';
 import {
-  timestampMarker, stampContent, stripTimestampMarker,
+  timestampLabel, timestampMarker, stampContent, stripTimestampMarker,
   classifyGap, describeGap, renderConversationTiming, conversationTimingLine,
 } from './chatTime.js';
 
@@ -17,7 +17,15 @@ const MIN = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 
-// ── timestampMarker ──────────────────────────────────────────────────────────
+// ── timestampLabel / timestampMarker ─────────────────────────────────────────
+
+test('timestampLabel is the unbracketed form carried on LlmMessage.timestamp', () => {
+  const morning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });
+  assert.equal(timestampLabel(morning, NOW), '9:14 AM');
+  const friday = dateTimeInZone('2026-07-03', { hour: 21, minute: 5 });
+  assert.equal(timestampLabel(friday, NOW), 'Fri, Jul 3, 9:05 PM');
+  assert.equal(timestampLabel(undefined, NOW), '');
+});
 
 test('same-calendar-day message gets the short time-only form', () => {
   const morning = dateTimeInZone('2026-07-06', { hour: 9, minute: 14 });

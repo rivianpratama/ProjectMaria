@@ -35,22 +35,29 @@ function hourInZone(ms: number, tz: string): number {
 }
 
 /**
- * `[9:14 AM]` for a message from today (the system prompt's "Current time" already anchors the
- * date), `[Mon, Jul 6, 9:14 PM]` for any other day — weekday because people reason socially in
+ * "9:14 AM" for a message from today (the system prompt's "Current time" already anchors the
+ * date), "Mon, Jul 6, 9:14 PM" for any other day — weekday because people reason socially in
  * weekdays, month+day because a weekday alone is ambiguous at the 7-day retention boundary.
- * '' when `at` is missing/invalid: the turn simply renders unstamped.
+ * '' when `at` is missing/invalid: the message simply goes untimed. This is the value carried on
+ * LlmMessage.timestamp (the structured field); timestampMarker below is its bracketed in-band form.
  */
-export function timestampMarker(at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
+export function timestampLabel(at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
   if (at == null || !Number.isFinite(at)) return '';
   try {
     const sameDay = dayKey(at, tz) === dayKey(nowMs, tz);
-    return `[${fmtInZone(at, tz, {
+    return fmtInZone(at, tz, {
       hour: 'numeric', minute: '2-digit',
       ...(sameDay ? {} : { weekday: 'short', month: 'short', day: 'numeric' }),
-    })}]`;
+    });
   } catch {
     return '';
   }
+}
+
+/** The bracketed `[label]` form used where the timestamp rides inside prose/text (fenced transcripts, wire content). */
+export function timestampMarker(at: number | undefined, nowMs = Date.now(), tz = DEFAULT_TZ): string {
+  const label = timestampLabel(at, nowMs, tz);
+  return label ? `[${label}]` : '';
 }
 
 /** Prefix `body` with the marker for `at`; body passes through untouched when there's no marker. */

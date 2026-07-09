@@ -15,7 +15,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { stampContent } from '../../pipeline/chatTime.js';
+import { timestampLabel } from '../../pipeline/chatTime.js';
 import type { LlmMessage } from '../../llm/types.js';
 import type { TaskKind } from '../types.js';
 import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from './floor.js';
@@ -28,7 +28,7 @@ import { holdingFloor, stillOnItText, gmailConnectPrompt, heartbeatText } from '
 const HISTORY_WINDOW = 10;
 
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, timestamp: timestampLabel(m.at) || undefined, content: m.content }));
 }
 
 export interface VoiceInstantOpts {

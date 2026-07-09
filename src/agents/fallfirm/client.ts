@@ -13,7 +13,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { stampContent, conversationTimingLine } from '../../pipeline/chatTime.js';
+import { timestampLabel, conversationTimingLine } from '../../pipeline/chatTime.js';
 import type { LlmMessage } from '../../llm/types.js';
 import { fallfirmFloor, type Outcome } from './floor.js';
 
@@ -25,7 +25,7 @@ export type { Outcome, OutcomeKind } from './floor.js';
 const HISTORY_WINDOW = 8;
 
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, timestamp: timestampLabel(m.at) || undefined, content: m.content }));
 }
 
 // The dynamic block: who they are, the recent ask for continuity, and the outcome to voice. Hard

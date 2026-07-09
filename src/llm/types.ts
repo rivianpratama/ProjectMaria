@@ -25,6 +25,14 @@ export type LlmContentBlock =
 
 export interface LlmMessage {
   role: 'user' | 'assistant';
+  /**
+   * Human-readable local wall-clock label of when this message happened ("9:14 AM" for today,
+   * "Mon, Jul 6, 9:14 PM" otherwise — see chatTime.timestampLabel). INTERNAL structured field:
+   * the provider APIs reject unknown message keys, so renderTimestamps (llm/timedMessages.ts)
+   * folds it into the wire content at the provider boundary — a `[label]` prefix on string
+   * content, or a leading text block on block content. Diagnostics/traces see it structured.
+   */
+  timestamp?: string;
   content: string | LlmContentBlock[];
 }
 

@@ -18,7 +18,7 @@ import { buildUserContextBlock } from '../../memory/userContext.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { stampContent, renderConversationTiming } from '../../pipeline/chatTime.js';
+import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { record } from '../../diagnostics/trace.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -112,10 +112,10 @@ async function fallbackText(a: Automation, result: OpsResult | null): Promise<st
   return a.instruction;
 }
 
-// Turns carry their wall-clock stamps (chatTime.ts) so the reach-out can read how the thread has
-// been breathing, not just what was said.
+// Turns carry their wall-clock label as the structured `timestamp` field (chatTime.ts) so the
+// reach-out can read how the thread has been breathing, not just what was said.
 function formatHistory(messages: StoredMessage[]): LlmMessage[] {
-  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, content: stampContent(m.content, m.at) }));
+  return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, timestamp: timestampLabel(m.at) || undefined, content: m.content }));
 }
 
 /**

@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import { MODELS, MAX_TOKENS, THINKING, EFFORT, CACHE_SYSTEM, TEMPERATURE } from './models.js';
 import type { EffortLevel } from './models.js';
 import { BUBBLE_ENVELOPE_SCHEMA, buildEnvelopeSchema } from '../pipeline/bubbleJson.js';
+import { renderTimestamps } from './timedMessages.js';
 import type { LlmRequest, LlmContentBlock, LlmToolDef } from './types.js';
 
 // Pure OpenRouter request-shaping — no SDK client, no I/O, so it's unit-testable without keys.
@@ -88,7 +89,8 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
       ? { role: 'system', content: [{ type: 'text', text: req.system, cache_control: { type: 'ephemeral' } }] } as unknown as OpenAI.Chat.Completions.ChatCompletionMessageParam
       : { role: 'system', content: req.system });
   }
-  for (const m of req.messages) {
+  // Structured message timestamps become in-band content here (the API rejects unknown keys).
+  for (const m of renderTimestamps(req.messages)) {
     messages.push({ role: m.role, content: toOpenRouterContent(m.content) } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
   }
 

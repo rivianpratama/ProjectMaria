@@ -12,7 +12,7 @@ import { isValidCron } from '../pipeline/cron.js';
 import { redactInternalTools, stripEchoedHolding } from './guardrails.js';
 import { parseReply } from '../pipeline/bubbleJson.js';
 import { stripReplyTag } from '../state/replyThreading.js';
-import { stampContent, describeGap } from '../pipeline/chatTime.js';
+import { timestampLabel, describeGap } from '../pipeline/chatTime.js';
 import { voiceOutcome } from './fallfirm/client.js';
 import { type Outcome } from './fallfirm/floor.js';
 import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js';
@@ -222,8 +222,8 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
     const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one passing mention of the rest (a statement of what's in reach, never a "want me to?" question), stop. always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
 
     const messages: LlmMessage[] = [
-      // Wall-clock stamps on the voice window (chatTime.ts), same as every other agent's history.
-      ...history.slice(-10).map(m => ({ role: m.role, content: stampContent(m.content, m.at) })),
+      // Wall-clock timestamps on the voice window (chatTime.ts), same as every other agent's history.
+      ...history.slice(-10).map(m => ({ role: m.role, timestamp: timestampLabel(m.at) || undefined, content: m.content })),
       { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` },
     ];
     const system = loadContext('composer');

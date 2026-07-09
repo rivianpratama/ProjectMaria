@@ -16,7 +16,7 @@ import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from
 import { redactInternalTools } from '../guardrails.js';
 import { stripReplyTag } from '../../state/replyThreading.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
-import { stampContent, renderConversationTiming } from '../../pipeline/chatTime.js';
+import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
@@ -371,16 +371,15 @@ export function annotateReply(text: string, repliedToText?: string): string {
   return `[replying to your earlier text: "${snippet}"]\n${text}`;
 }
 
-// Each turn is stamped with its wall-clock marker (from the stored `at`, rendered at format time)
-// so the model can read the thread's rhythm — see src/pipeline/chatTime.ts. Stamp precedes the
-// group handle so the handle stays adjacent to the content it attributes. `nowMs` is a test seam.
+// Each turn carries its wall-clock label as the structured `timestamp` field (from the stored `at`,
+// rendered at format time — see src/pipeline/chatTime.ts) so the model can read the thread's
+// rhythm. The provider boundary (llm/timedMessages.ts) folds it into wire content; content itself
+// stays clean here. `nowMs` is a test seam.
 export function formatHistory(messages: StoredMessage[], isGroupChat: boolean, nowMs = Date.now()): LlmMessage[] {
   return messages.map(msg => ({
     role: msg.role,
-    content: stampContent(
-      isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
-      msg.at, nowMs,
-    ),
+    timestamp: timestampLabel(msg.at, nowMs) || undefined,
+    content: isGroupChat && msg.role === 'user' && msg.handle ? `[${msg.handle}]: ${msg.content}` : msg.content,
   }));
 }
 
