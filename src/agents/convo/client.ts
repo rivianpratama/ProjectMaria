@@ -16,7 +16,7 @@ import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmMessage, LlmToolDef } from '../../llm/types.js';
 import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
-import { effectLabelFloor } from '../fallfirm/floor.js';
+import { effectLabelFloor, helpText } from '../fallfirm/floor.js';
 import type { ChatContext, ChatResponse, Reaction } from './shared.js';
 
 // Shared front-line types/helpers live in ./shared.js. Re-export the types so existing imports of
@@ -52,7 +52,9 @@ export async function chat(
   const cmd = userMessage.toLowerCase().trim();
 
   if (cmd === '/help') {
-    return { text: "commands:\n/clear - reset our conversation\n/forget me - erase what i know about you\n/help - this message", ...emptyExtras() };
+    // A deterministic command card, not an outcome — served from the audited floor (see helpText),
+    // deliberately NOT routed through Fallfirm, which is instructed to hide system/command names.
+    return { text: helpText(), ...emptyExtras() };
   }
   if (cmd === '/clear') {
     await clearConversation(chatId);

@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { transcribeAudio } from '../llm/transcribe.js';
 import { getConversation, addMessage, clearConversation, getUserProfile, setUserName, addUserFact, clearUserProfile, UserProfile, StoredMessage } from '../state/conversation.js';
+import { effectLabelFloor } from '../agents/fallfirm/floor.js';
 
 // Legacy Deepseek client (only the /webhook/deepseek route). Lazy-init so a missing
 // DEEPSEEK_API_KEY doesn't crash the whole app at boot — Maria itself never uses this.
@@ -875,9 +876,9 @@ export async function getTextForEffect(effectName: string): Promise<string> {
       }],
       max_tokens: 100,
     });
-    return response.choices[0].message.content || `${effectName}`;
+    return response.choices[0].message.content || effectLabelFloor(effectName);
   } catch (e) {
-    return `${effectName}`;
+    return effectLabelFloor(effectName);
   }
 }
 

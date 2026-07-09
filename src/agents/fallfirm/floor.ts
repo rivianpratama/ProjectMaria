@@ -48,6 +48,21 @@ export function fallfirmFloor(o: Outcome): string {
   }
 }
 
+// ── Static command reference (deterministic, deliberately NOT voiced) ─────────────────────────
+// `/help` is a fixed reference card, not a failure or confirmation, so it does NOT route through
+// voiceOutcome: Fallfirm's anchor is told to "never name a tool, a system," but the whole point of
+// this text is to expose the slash-commands verbatim. It's hardcoded user-facing copy, so it lives
+// HERE — the one audited home for such copy — rather than inline in convo/client.ts. One bubble
+// (internal newlines, no `---` splits). Keep the command names byte-exact with the real handlers.
+export function helpText(): string {
+  return [
+    'commands:',
+    '/clear - reset our conversation',
+    '/forget me - erase what i know about you',
+    '/help - this message',
+  ].join('\n');
+}
+
 // ── Instant progress/reassurance floor (no model turn to voice it) ────────────────────────────
 // These are sent the INSTANT Convo delegates but wrote no line of its own (rare — the model normally
 // writes one), or mid-run. Unlike a failure/confirmation, they precede a background Ops run and must
