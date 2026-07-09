@@ -28,7 +28,17 @@ function summarizeArgs(input: Record<string, unknown>): string {
 export function looksLikeToolError(result: string): boolean {
   const first = (result || '').trim().split('\n')[0].toLowerCase();
   if (!first) return false;
-  return /(^|\b)(error|failed|failure|unable to|not configured|unauthorized|forbidden|rate limit|rejected|invalid|http [45]\d\d|gmail_not_connected|not connected|unknown tool)\b/.test(first);
+  // Anchor the GENERIC error words to the START of the first line: a legit result that merely
+  // CONTAINS one mid-sentence ("subj: Offer rejected", "no invalid dates found") must not read as a
+  // failure. Only unambiguous markers count anywhere — a tool-error prefix, an "error:" label, an
+  // HTTP 4xx/5xx, the Gmail-auth sentinel, or a DealMachine failure status line. Erring toward
+  // ok:true is fine — triage escalates a tool_errors and an empty_miss the same way.
+  return /^(error|failed|failure|unable to|not configured|unauthorized|forbidden|invalid|unknown tool|no access)\b/.test(first)
+    || /\btool \w+ error\b/.test(first)
+    || /\berror:/.test(first)
+    || /\bhttp [45]\d\d\b/.test(first)
+    || first.includes('gmail_not_connected')
+    || (/\bdealmachine\b/.test(first) && /(rejected|forbidden|rate limit|request failed|not configured|isn't configured|unauthorized|turned off)/.test(first));
 }
 
 function buildTaskPrompt(task: OpsTask): string {
@@ -75,7 +85,7 @@ const PROGRESS_PHRASE_TOOLS = new Set([
  *  @param onProgress optional milestone SIGNAL, fired when a user-noticeable tool starts. The arg is
  *  the tool name — a stable dedupe key. The caller (orchestrator) owns the throttle AND the voicing:
  *  Ops just reports that a milestone happened; whether it becomes a "still on it" text is not Ops's call. */
-export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void, signal?: AbortSignal, sink?: OpsDebriefSink): Promise<OpsResult> {
+export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void, signal?: AbortSignal, sink?: OpsDebriefSink, seedCorpus?: string[]): Promise<OpsResult> {
   // Escalation leg: a task the orchestrator re-launched on the stronger "second opinion" model after
   // a failed first pass (task.escalationOf carries the original id). It flips the LLM role — which
   // selects the ops_escalation model/provider/tuning — and prefixes trace labels so the dashboard
@@ -102,7 +112,13 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // authoritative grounding source (never the model's own turns). `softGround` grounds name/address
   // mentions only, and is USER-authored text (request + hints) — NOT metaPrompt, which is a
   // Convo/LLM turn that could itself carry a hallucinated name.
-  const toolCorpus: string[] = [];
+  //
+  // seedCorpus: on an ESCALATION leg the orchestrator passes the first pass's tool outputs. Those are
+  // real, authoritative tool results, so seeding them lets the stronger model ground a fact it reuses
+  // from the debrief digest WITHOUT re-fetching it — otherwise the escalation brief's "reuse the
+  // trail" instruction collides with the grounding check (empty fresh corpus) and every reused fact
+  // gets suppressed as ungrounded, turning a correct second look into a false miss for enforced kinds.
+  const toolCorpus: string[] = [...(seedCorpus ?? [])];
   const softGround = [task.request, task.addressHint, task.dealHint].filter(Boolean).join('\n');
   const finalize = async (text: string | null): Promise<OpsResult> => {
     const g = await groundOrDowngrade(text ?? 'no result', toolCorpus.join('\n\n'), softGround, {

@@ -178,4 +178,10 @@ test('looksLikeToolError: real errors are errors, clean "found nothing" is not',
   assert.equal(looksLikeToolError('no deals on record yet'), false);
   assert.equal(looksLikeToolError('matched address on record: 412 Maple St\nbeds: 3'), false);
   assert.equal(looksLikeToolError(''), false);
+  // Legit tool RESULTS that merely CONTAIN an error-ish word mid-line must not be mis-tagged (the
+  // word is only an error indicator when it ANCHORS the line) — else >half tripping it would flip an
+  // empty_miss to tool_errors and skip the ask_user/INFO_HOLE path.
+  assert.equal(looksLikeToolError('- id=abc | from: seller | subj: Offer rejected by buyer'), false);
+  assert.equal(looksLikeToolError('the inspection failed to surface any structural issues'), false);
+  assert.equal(looksLikeToolError('status: invalid contingency waiver on file'), false);
 });

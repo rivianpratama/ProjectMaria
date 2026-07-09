@@ -84,6 +84,24 @@ const OPS_TASK_TIMEOUT_MS = Number(process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000
 // backstop against a dangling holding line.
 const MM_TASK_TIMEOUT_MS = Number(process.env.MM_TASK_TIMEOUT_MS || 4 * 60_000);
 
+/** Combine the user-cancel signal with an internal one (a per-leg timeout abort) so aborting EITHER
+ *  stops the run. Used so a timed-out primary Ops leg is actually torn down at its next step check —
+ *  instead of running its tool loop concurrently with the escalation second look for minutes. */
+function combineSignals(user: AbortSignal | undefined, internal: AbortSignal): AbortSignal {
+  if (!user) return internal;
+  if (typeof (AbortSignal as { any?: (s: AbortSignal[]) => AbortSignal }).any === 'function') {
+    return AbortSignal.any([user, internal]);
+  }
+  const c = new AbortController();
+  if (user.aborted || internal.aborted) c.abort();
+  else {
+    const onAbort = () => c.abort();
+    user.addEventListener('abort', onAbort, { once: true });
+    internal.addEventListener('abort', onAbort, { once: true });
+  }
+  return c.signal;
+}
+
 // What this turn actually is, from the agent's point of view (never the machinery's):
 // a real answer to hand over, a request that needs their Gmail, a look that came back with nothing
 // usable, or a transient snag (timeout / rate limit / crash) where the ASK was fine but the run
@@ -330,7 +348,13 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       runPingCycle(
         gate, key,
         () => voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle),
-        text => { void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ }); },
+        text => {
+          // A cancel_research that landed while this ping was being voiced must suppress it too — a
+          // "still on it" / "taking a harder look" beat after the user asked for silence is a
+          // contradiction (the gate's isStopped check doesn't observe cancellation).
+          if (isOpsCancelled(task.chatId, task.id)) return;
+          void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
+        },
       );
     return { gate, voiceAndPing };
   };
@@ -356,16 +380,21 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     const sink: OpsDebriefSink = {};
     let timedOut = false;
     let result: OpsResult;
+    // Internal abort so a timed-out primary leg is torn down (its loop exits at the next step check)
+    // BEFORE the escalation leg starts — otherwise two Ops loops on the same task.id would run tools
+    // concurrently for minutes. Combined with the user-cancel signal so cancel_research still reaches it.
+    const primaryAbort = new AbortController();
     try {
       result = await withDeadline(
-        runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, signal, sink),
+        runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, primaryAbort.signal), sink),
         OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
       );
     } catch (err) {
       // Only a deadline becomes a triageable synthetic result; a genuine throw goes to the outer catch.
       if (!(err instanceof DeadlineError)) throw err;
       timedOut = true;
-      // Snapshot the sink NOW (deep-copy the arrays): the abandoned run keeps mutating them in place.
+      primaryAbort.abort(); // stop the abandoned loop so it doesn't keep hitting tools alongside the escalation
+      // Snapshot the sink NOW (deep-copy the arrays): the abandoned run may still mutate them in place.
       const snap: OpsDebrief | undefined = sink.debrief
         ? { ...sink.debrief, toolsRun: [...sink.debrief.toolsRun], corpus: [...sink.debrief.corpus], endedAt: Date.now(), failure: { cause: 'timeout' } }
         : undefined;
@@ -380,12 +409,6 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     if (isOpsCancelled(task.chatId, task.id)) {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
       return;
-    }
-
-    if (result.status === 'needs_auth' && !result.authUrl) {
-      result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
-        kind: 'reply_in_chat', chatId: task.chatId, agentHandle: task.agentHandle, request: task.request,
-      });
     }
 
     let moment = classifyResult(result);
@@ -422,13 +445,16 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         (escHeartbeat as { unref?: () => void }).unref?.();
         pingStops.push(() => clearTimeout(escHeartbeat));
 
-        // Same task.id + same signal → cancel, dedupe, trace continuity, markOpsDone all keep working;
-        // escalationOf flips the run to the ops_escalation model and is the never-escalate-again guard.
+        // Same task.id + same (user) signal → cancel, dedupe, trace continuity, markOpsDone all keep
+        // working; escalationOf flips the run to the ops_escalation model and is the never-escalate-again
+        // guard. Seed the second leg's grounding corpus with the first pass's tool outputs so a fact it
+        // reuses from the brief digest grounds without a redundant re-fetch (see runTask seedCorpus).
         const escTask: OpsTask = { ...task, escalationOf: task.id, metaPrompt };
+        const priorCorpus = result.debrief?.corpus ?? [];
         const t0 = Date.now();
         try {
           result = await withDeadline(
-            runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, signal),
+            runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, signal, undefined, priorCorpus),
             OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`,
           );
         } catch (err) {
@@ -454,6 +480,15 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     if (isOpsCancelled(task.chatId, task.id)) {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
       return;
+    }
+
+    // Mint the consent link on the FINAL result (needs_auth can come from either leg — e.g. the
+    // escalation touched Gmail while the primary never did). Was previously done only on the primary
+    // result, which shipped a literal "undefined" as the link when the escalation returned needs_auth.
+    if (result.status === 'needs_auth' && !result.authUrl) {
+      result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
+        kind: 'reply_in_chat', chatId: task.chatId, agentHandle: task.agentHandle, request: task.request,
+      });
     }
 
     const attempt = task.attempt ?? 1;
@@ -483,6 +518,13 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     }
 
     const text = await composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
+    // Final delivery guard — the load-bearing one. composeFollowUp is itself a multi-second LLM call,
+    // so a cancel_research can land between the guard above and here; re-check as the LAST thing before
+    // the send so a cancelled lookup never delivers after Convo confirmed the drop.
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
+      return;
+    }
     // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively quotes
     // the message that asked (replyToMessageId was set to that, never a trailing "thanks"), then the
     // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.

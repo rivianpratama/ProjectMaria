@@ -100,20 +100,22 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 // All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
-function parseThinking(raw: string | undefined, fallback: boolean): boolean {
+// `name` is the env var being parsed — used only in the warning, so an invalid OPS_ESCALATION_* value
+// blames the right variable instead of always saying OPS_THINKING/OPS_EFFORT/OPS_TEMPERATURE.
+function parseThinking(raw: string | undefined, fallback: boolean, name = 'OPS_THINKING'): boolean {
   const v = (raw || '').trim().toLowerCase();
   if (v === '') return fallback;
   if (['adaptive', 'on', 'true', '1', 'enabled', 'yes'].includes(v)) return true;
   if (['off', 'false', '0', 'disabled', 'no'].includes(v)) return false;
-  console.warn(`[llm] OPS_THINKING="${raw}" invalid — using ${fallback ? 'adaptive' : 'off'}`);
+  console.warn(`[llm] ${name}="${raw}" invalid — using ${fallback ? 'adaptive' : 'off'}`);
   return fallback;
 }
-function parseEffort(raw: string | undefined, fallback: EffortLevel | null): EffortLevel | null {
+function parseEffort(raw: string | undefined, fallback: EffortLevel | null, name = 'OPS_EFFORT'): EffortLevel | null {
   const v = (raw || '').trim().toLowerCase();
   if (v === '') return fallback;
   if (v === 'none' || v === 'off') return null;
   if (['low', 'medium', 'high', 'xhigh', 'max'].includes(v)) return v as EffortLevel;
-  console.warn(`[llm] OPS_EFFORT="${raw}" invalid — using ${fallback ?? 'none'}`);
+  console.warn(`[llm] ${name}="${raw}" invalid — using ${fallback ?? 'none'}`);
   return fallback;
 }
 function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
@@ -121,25 +123,25 @@ function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
   if (v === '') return fallback;
   return ['true', '1', 'on', 'yes'].includes(v);
 }
-function parseTemp(raw: string | undefined, fallback: number | null): number | null {
+function parseTemp(raw: string | undefined, fallback: number | null, name = 'OPS_TEMPERATURE'): number | null {
   const v = (raw || '').trim();
   if (v === '') return fallback;
   const n = Number(v);
   if (Number.isFinite(n)) return n;
-  console.warn(`[llm] OPS_TEMPERATURE="${raw}" is not a number — ignoring`);
+  console.warn(`[llm] ${name}="${raw}" is not a number — ignoring`);
   return fallback;
 }
 
 /** Adaptive extended thinking, per role. Ops + Ops-Escalation (env: OPS_THINKING / OPS_ESCALATION_THINKING). */
 export const THINKING: Record<LlmRole, boolean> = {
   convo: false, ops: parseThinking(process.env.OPS_THINKING, true),
-  ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true), ops_mm: false, classify: false,
+  ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true, 'OPS_ESCALATION_THINKING'), ops_mm: false, classify: false,
   autonome: false, judge: false, mm: false, fallfirm: false,
 };
 /** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT). null = don't send. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
   convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
-  ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh'), ops_mm: null, classify: null,
+  ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh', 'OPS_ESCALATION_EFFORT'), ops_mm: null, classify: null,
   autonome: null, judge: null, mm: null, fallfirm: null,
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM). */
@@ -153,7 +155,7 @@ export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
  *  drops temperature when thinking is on (set OPS_THINKING=off to use it there). */
 export const TEMPERATURE: Record<LlmRole, number | null> = {
   convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null),
-  ops_escalation: parseTemp(process.env.OPS_ESCALATION_TEMPERATURE, null), ops_mm: null, classify: null,
+  ops_escalation: parseTemp(process.env.OPS_ESCALATION_TEMPERATURE, null, 'OPS_ESCALATION_TEMPERATURE'), ops_mm: null, classify: null,
   autonome: null, judge: null, mm: null, fallfirm: null,
 };
 
