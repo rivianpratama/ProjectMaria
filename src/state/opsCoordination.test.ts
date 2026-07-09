@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   markOpsStart, markOpsDone, getActiveOps, isDuplicateDelegation,
+  requestOpsCancel, isOpsCancelled,
   normalizeRequest, __resetOpsCoordination,
 } from './opsCoordination.js';
 
@@ -50,4 +51,49 @@ test('one chat never sees another chat\'s in-flight work', () => {
 test('normalizeRequest is case/whitespace-insensitive and scoped by kind', () => {
   assert.equal(normalizeRequest('general', '  Hello   World '), normalizeRequest('general', 'hello world'));
   assert.notEqual(normalizeRequest('general', 'x'), normalizeRequest('dealmachine', 'x'));
+});
+
+test('requestOpsCancel signals a running task: flag set, controller aborted, hidden from getActiveOps', () => {
+  __resetOpsCoordination();
+  const cancel = new AbortController();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'full inbox scan' }, cancel);
+  assert.equal(requestOpsCancel('chatA', 'task1'), 'signalled');
+  assert.equal(isOpsCancelled('chatA', 'task1'), true);
+  assert.equal(cancel.signal.aborted, true);
+  assert.equal(getActiveOps('chatA').length, 0); // cancelled = no longer "still pulling"
+});
+
+test('requestOpsCancel on a finished/unknown task reports already_done', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'full inbox scan' });
+  markOpsDone('chatA', 'task1');
+  assert.equal(requestOpsCancel('chatA', 'task1'), 'already_done');
+  assert.equal(requestOpsCancel('chatA', 'never-existed'), 'already_done');
+  assert.equal(isOpsCancelled('chatA', 'task1'), false);
+});
+
+test('a cancelled run neither blocks a re-ask as in_flight nor as recent', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'full inbox scan' });
+  assert.equal(isDuplicateDelegation('chatA', 'general', 'full inbox scan'), 'in_flight');
+  requestOpsCancel('chatA', 'task1');
+  // "actually, run it again" right after a cancel must start fresh.
+  assert.equal(isDuplicateDelegation('chatA', 'general', 'full inbox scan'), null);
+});
+
+test('cancel is per-task: a concurrent distinct task keeps running', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'full inbox scan' }, new AbortController());
+  markOpsStart('chatA', 'task2', { kind: 'dealmachine', request: 'comps on 412 maple' }, new AbortController());
+  requestOpsCancel('chatA', 'task1');
+  const active = getActiveOps('chatA');
+  assert.equal(active.length, 1);
+  assert.equal(active[0].request, 'comps on 412 maple');
+  assert.equal(isOpsCancelled('chatA', 'task2'), false);
+});
+
+test('getActiveOps exposes taskId so the cancel handler can target entries', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task9', { kind: 'general', request: 'full inbox scan' });
+  assert.equal(getActiveOps('chatA')[0].taskId, 'task9');
 });

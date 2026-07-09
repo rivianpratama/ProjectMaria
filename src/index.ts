@@ -397,9 +397,11 @@ async function runDeferredTask(task: DeferredTask): Promise<boolean> {
       // Delegating stays quiet for PROGRESS_QUIET_MS before Ops speaks, so the holding line MUST land
       // now — it is the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
       if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
-      // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1).
-      markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request });
-      void runOpsAndFollowUp(result.delegatedTask, sendFollowUp);
+      // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1). The
+      // AbortController is registered alongside so a user cancel can reach the running loop.
+      const cancel = new AbortController();
+      markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request }, cancel);
+      void runOpsAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
       return !!result.text;
     }
     if (result.text) {
@@ -633,9 +635,11 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   if (delegatedTask) {
     console.log(`[main] Delegating ${delegatedTask.kind} task to Ops`);
     // Mark in-flight SYNCHRONOUSLY before firing (INV-1), so a follow-up message in the very next
-    // turn sees it and Convo neither re-delegates nor repeats the holding line.
-    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request });
-    void runOpsAndFollowUp(delegatedTask, sendFollowUp);
+    // turn sees it and Convo neither re-delegates nor repeats the holding line. The AbortController
+    // is registered alongside so a user cancel (cancel_research) can reach the running loop.
+    const cancel = new AbortController();
+    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request }, cancel);
+    void runOpsAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
   }
 
   console.log(`[main] Reply sent to ${from}`);

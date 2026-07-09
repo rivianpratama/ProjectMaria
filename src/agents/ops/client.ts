@@ -56,7 +56,7 @@ const PROGRESS_PHRASE_TOOLS = new Set([
  *  @param onProgress optional milestone SIGNAL, fired when a user-noticeable tool starts. The arg is
  *  the tool name — a stable dedupe key. The caller (orchestrator) owns the throttle AND the voicing:
  *  Ops just reports that a milestone happened; whether it becomes a "still on it" text is not Ops's call. */
-export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void): Promise<OpsResult> {
+export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string) => void, signal?: AbortSignal): Promise<OpsResult> {
   // Vision escalation: no tools, just re-examine the image(s) with Opus.
   if (task.kind === 'vision_escalation') {
     // Inline the images up front. Messaging-CDN URLs (Linq) expire quickly and aren't reliably
@@ -138,6 +138,12 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
+      // User-requested cancel (Convo's cancel_research): stop burning tokens between steps. The
+      // 'cancelled' summary is a distinct sentinel — the orchestrator's suppression guard is the
+      // real gate (this early-out is the token-saving half; delivery is suppressed either way).
+      if (signal?.aborted) {
+        return { taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' };
+      }
       const res = await callLLM({ role: 'ops', system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `ops:step${step}` } });
 
       if (res.toolCalls.length === 0) {

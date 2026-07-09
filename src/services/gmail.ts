@@ -131,7 +131,7 @@ export async function findDealEmails(handle: string, opts: FindEmailsOptions): P
 export async function fetchInbox(
   handle: string,
   opts: { newerThanDays?: number; afterEpochMs?: number; maxResults?: number },
-): Promise<DealEmail[]> {
+): Promise<FetchByIdsResult> {
   const gmail = await getGmailClientForHandle(handle);
   // is:unread — the Judge should only spend a Sonnet call on mail the agent hasn't seen yet, so we
   // never even fetch read mail on this fallback/backstop path (the pipeline applies the same gate
@@ -143,17 +143,33 @@ export async function fetchInbox(
   const ids = (list.data.messages ?? []).map(m => m.id!).filter(Boolean);
 
   const results: DealEmail[] = [];
+  let hadFetchGap = false;
   for (let i = 0; i < ids.length; i += 5) {
     const batch = ids.slice(i, i + 5);
-    const fetched = await Promise.all(batch.map(id => gmail.users.messages.get({ userId: 'me', id, format: 'full' })));
+    // Per-message resilience mirrors fetchMessagesByIds: one flaky get() must NOT abort the whole
+    // fallback scan (that would strand the entire backlog). 404/410 = gone; any other failure is a
+    // transient gap the caller must not advance its watermark past.
+    const fetched = await Promise.all(batch.map(async id => {
+      try {
+        return await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
+      } catch (err) {
+        const status = (err as { code?: number; status?: number })?.code ?? (err as { status?: number })?.status;
+        if (status !== 404 && status !== 410) {
+          console.warn(`[gmail] transient fetch failure for message ${id} (status ${status ?? '?'})`);
+          hadFetchGap = true;
+        }
+        return null;
+      }
+    }));
     for (const f of fetched) {
-      const msg = f.data;
+      const msg = f?.data;
+      if (!msg) continue;
       const internalDate = Number(msg.internalDate ?? 0);
       if (opts.afterEpochMs && internalDate <= opts.afterEpochMs) continue;
       if (msg.id) results.push(messageToDealEmail(msg, 8000));
     }
   }
-  return results;
+  return { emails: results, hadFetchGap };
 }
 
 /**

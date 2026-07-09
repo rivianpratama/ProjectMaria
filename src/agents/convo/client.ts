@@ -3,7 +3,7 @@ import { transcribeAudio } from '../../llm/transcribe.js';
 import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, DISCONNECT_GMAIL_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
-  SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
+  SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
 } from './tools.js';
 import { getPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
@@ -88,7 +88,7 @@ export async function chat(
 
   const tools: LlmToolDef[] = [
     REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
-    SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, UPDATE_DIRECTIVES_TOOL,
+    SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
   ];
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
   if (gmailConnected) tools.push(DISCONNECT_GMAIL_TOOL);
@@ -105,7 +105,7 @@ export async function chat(
   try {
     const res = await callConvoLLM({
       role: 'convo',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools, history),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools, history, textToSend),
       tools,
       jsonBubbles: true,   // force the schema-valid envelope at the API on BOTH providers
       toolsViaJson: true,  // tools are WRITTEN into that envelope (tool_calls), never sent natively

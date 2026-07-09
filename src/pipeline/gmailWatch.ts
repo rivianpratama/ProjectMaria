@@ -15,25 +15,32 @@ function topicName(): string | undefined {
 }
 
 /**
- * Register/refresh the push watch for one handle and persist what we learned. The historyId is
- * only written the FIRST time (it's our sync cursor); on renewals we leave the advancing cursor
- * alone and just refresh the email mapping + expiration.
+ * Register/refresh the push watch for one handle and persist what we learned. Returns the mailbox's
+ * current historyId (null if push is disabled or registration failed). The historyId is persisted as
+ * our sync cursor only the FIRST time (renewals leave the advancing cursor alone). Pass
+ * { persistCursor: false } to register + return the historyId WITHOUT writing the cursor — the
+ * stale-cursor recovery path (emailJudge) uses this to commit the cursor itself, but only after a
+ * clean run, so a mid-run failure can't strand the backlog behind a prematurely-advanced cursor.
  */
-export async function startWatchForHandle(handle: string): Promise<void> {
+export async function startWatchForHandle(handle: string, opts: { persistCursor?: boolean } = {}): Promise<string | null> {
   const topic = topicName();
-  if (!topic) return;
+  if (!topic) return null;
   try {
     const { emailAddress, historyId, expiration } = await watchMailbox(handle, topic);
     if (emailAddress) await setPreference(handle, 'gmail_address', emailAddress);
     if (expiration) await setPreference(handle, 'gmail_watch_expiration', expiration);
-    const memory = await getMemory(handle);
-    if (historyId && !memory?.prefs?.gmail_watch_history_id) {
-      await setPreference(handle, 'gmail_watch_history_id', historyId);
+    if (opts.persistCursor !== false) {
+      const memory = await getMemory(handle);
+      if (historyId && !memory?.prefs?.gmail_watch_history_id) {
+        await setPreference(handle, 'gmail_watch_history_id', historyId);
+      }
     }
     console.log(`[watch] registered Gmail push for ${handle} (expires ${expiration ?? '?'})`);
+    return historyId ?? null;
   } catch (err) {
-    if (err instanceof GmailReauthRequired) { console.log(`[watch] ${handle} needs re-auth; skipping watch`); return; }
+    if (err instanceof GmailReauthRequired) { console.log(`[watch] ${handle} needs re-auth; skipping watch`); return null; }
     console.error(`[watch] failed to register watch for ${handle}`, err);
+    return null;
   }
 }
 

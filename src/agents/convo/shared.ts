@@ -10,7 +10,7 @@ import {
 } from '../../db/repositories/memory.js';
 import { validateDirective } from '../../memory/preferences.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
-import { isDuplicateDelegation, getActiveOps, type ActiveOps } from '../../state/opsCoordination.js';
+import { isDuplicateDelegation, getActiveOps, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
 import { needsGrounding, salvageHoldingText } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
@@ -173,6 +173,32 @@ async function handleCancelAutomation(match: string, handle: string): Promise<Ou
   return ok ? null : { kind: 'failed', summary: 'canceling that reminder hit a snag', nextStep: 'ask them to try again' };
 }
 
+// Cancel in-flight Ops research (chat-scoped, in-memory — synchronous by design). Returns null on a
+// clean cancel (Convo's own "dropped it" text stands) or an OUTCOME to voice/correct:
+//  - nothing running → honest nothing_found (never a fake "dropped it"),
+//  - no match given while several run → 'failed' so the correction path makes Maria ask which one,
+//  - every match already finished (the answer is landing/on screen) → 'failed' correction.
+// Exported for unit tests.
+export function handleCancelResearch(match: string, chatId: string): Outcome | null {
+  const m = match.trim().toLowerCase();
+  const active = getActiveOps(chatId);
+  if (!active.length) {
+    return { kind: 'nothing_found', summary: "nothing's being looked up for them right now — either it already landed or nothing was started", nextStep: 'if they mean something else, ask what they want dropped' };
+  }
+  const matches = m ? active.filter(a => a.request.toLowerCase().includes(m)) : active;
+  if (matches.length === 0) {
+    return { kind: 'nothing_found', summary: "couldn't find a running lookup matching that", facts: `currently running: ${active.map(a => `"${a.request}"`).join(', ')}`, nextStep: 'ask which of those they mean' };
+  }
+  if (!m && matches.length > 1) {
+    return { kind: 'failed', summary: 'more than one lookup is running and it\'s unclear which to drop', facts: `currently running: ${active.map(a => `"${a.request}"`).join(', ')}`, nextStep: 'ask which one they mean' };
+  }
+  const results = matches.map(a => requestOpsCancel(chatId, a.taskId));
+  if (results.every(r => r === 'already_done')) {
+    return { kind: 'failed', summary: 'that lookup actually just finished — the answer is already landing on their screen', nextStep: 'tell them to just ignore it if they don\'t need it' };
+  }
+  return null; // clean cancel — Convo's own confirming text stands
+}
+
 // Save/change/remove a free-form user preference ("directive"). Returns null on a clean success
 // (Convo's own confirmation stands) or an OUTCOME to voice when it can't be done.
 // Validation is the write-time guard from the charter's data-vs-instructions boundary.
@@ -237,7 +263,32 @@ function renderToolDocs(tools: LlmToolDef[]): string {
 function renderActiveOps(activeOps: ActiveOps[]): string {
   if (!activeOps.length) return '';
   const items = activeOps.map(o => `"${o.request}"`).join(', ');
-  return `\n\n## You're already pulling something for them right now\nYou're mid-research on: ${items}. They haven't heard back yet — it's coming.\nIf their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Just reassure them briefly you're still on it. Only delegate if they've clearly asked for something genuinely different.`;
+  return `\n\n## You're already pulling something for them right now\nYou're mid-research on: ${items}.\nIf their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Check the thread and the timestamps first — if the answer already landed in a recent bubble of yours, their ack is just closing the loop: close it warmly (a tiny ack or a reaction) and say nothing about still working. Only if the result genuinely has NOT gone out yet does one short "still on it" beat fit. Either way, only delegate if they've clearly asked for something genuinely different.\nIf they tell you to STOP ("stop", "cancel that", "nevermind", "forget it"): call cancel_research. One lookup running → cancel it right away (empty match) and confirm lightly. Several running and they didn't say which → ask which one in ONE short bubble first (the list above names them), no cancel yet. A bare "ok"/"thanks" is NEVER a cancel.`;
+}
+
+/**
+ * Every incoming message answers the thread AS IT WAS when they typed it. When the tail of the
+ * thread is a run of Maria's own bubbles (she spoke last, possibly several sends), spell that
+ * ordering out in one computed line so the model doesn't have to infer it under a long dossier.
+ * A very short inbound additionally gets the closure hint — the "ok"-after-dangle bug this kills:
+ * a bare ack after a delivered answer is closing the loop, never consent to the dangled offer.
+ * Skipped when they tapped reply (that explicit target wins). Exported for unit tests.
+ */
+export function renderReplyOrder(history: StoredMessage[], incomingText: string, hasTappedReply: boolean, nowMs = Date.now()): string {
+  if (hasTappedReply) return '';
+  let tail = 0;
+  for (let i = history.length - 1; i >= 0 && history[i].role === 'assistant'; i--) tail++;
+  if (tail === 0) return '';
+  const stamp = timestampLabel(history[history.length - 1].at, nowMs);
+  const lines = [
+    '## What their new message is landing on',
+    `Their message arrived after your run of ${tail === 1 ? 'one bubble' : `${tail} bubbles`}${stamp ? ` (your last one at ${stamp})` : ''} — read it against those, in send order. It answers what was already on their screen, and not necessarily your very last bubble.`,
+  ];
+  const words = incomingText.trim().split(/\s+/).filter(Boolean).length;
+  if (words > 0 && words <= 4) {
+    lines.push('And it\'s only a few words: a reply this short most likely CLOSES THE LOOP on what you delivered — "thanks, got it" — not new work, and not consent to anything you left as a passing mention.');
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -257,6 +308,8 @@ export function buildSystemPrompt(
   tools?: LlmToolDef[],
   // The stored thread as fetched this turn (pre-append) — feeds the "Conversation timing" block.
   history?: StoredMessage[],
+  // This turn's inbound user text — feeds the reply-order line (which of Maria's bubbles it lands on).
+  incomingText?: string,
 ): string {
   const persona = loadContext('convo');
 
@@ -345,6 +398,13 @@ export function buildSystemPrompt(
   // text sat unanswered — Maria's wait; a trailing assistant turn means the user is coming back.
   // Sits right after "Current time" so all the clock facts land together near the recency anchor.
   if (history) dyn.push(renderConversationTiming(history, now.getTime()));
+
+  // Message-order read: which of Maria's bubbles this turn's message is landing on. Tapped replies
+  // skip it (their explicit target wins, handled above).
+  if (history?.length && incomingText) {
+    const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText, now.getTime());
+    if (orderLine) dyn.push(orderLine);
+  }
 
   if (extraSection) dyn.push(extraSection);
 
@@ -607,6 +667,11 @@ export async function processConvoResult(args: {
       outcomeParts.push(await renderAutomationsList(handle));
     } else if (call.name === 'cancel_automation' && handle) {
       const note = await handleCancelAutomation(String(input.match ?? ''), handle);
+      if (note) outcomeParts.push(note);
+    } else if (call.name === 'cancel_research') {
+      // Chat-scoped (works in groups, needs no handle) and synchronous — the in-flight map is the
+      // authority and the flag must be set before this turn's reply goes out.
+      const note = handleCancelResearch(String(input.match ?? ''), chatId);
       if (note) outcomeParts.push(note);
     } else if (call.name === 'update_directives' && handle) {
       const note = await handleUpdateDirectives(input, handle);

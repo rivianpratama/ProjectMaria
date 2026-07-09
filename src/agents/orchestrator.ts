@@ -4,7 +4,7 @@ import { runTask } from './ops/client.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { buildUserContextBlock } from '../memory/userContext.js';
-import { markOpsDone } from '../state/opsCoordination.js';
+import { markOpsDone, isOpsCancelled } from '../state/opsCoordination.js';
 import { selectInterveningUserMessages } from './interveningMessages.js';
 import { getConversation } from '../state/conversation.js';
 import { createAutomation } from '../db/repositories/automations.js';
@@ -294,7 +294,7 @@ async function composeFollowUp(result: OpsResult, task: OpsTask, moment: Compose
  * Fire-and-forget: run the delegated Ops task, then send a re-voiced follow-up.
  * Never rejects: all errors are handled so the floating promise is safe.
  */
-export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp): Promise<void> {
+export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp, signal?: AbortSignal): Promise<void> {
   // "Waiting on Ops" reassurances are for a GENUINELY long wait ONLY — the holding text ("one sec,
   // pulling that fresh") already covers short and normal runs. User directive: fire AT MOST once every
   // 2 minutes, and only once the wait itself has crossed 2 minutes. Without this restraint runTask
@@ -334,10 +334,19 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // Ops signals a milestone by tool name (its stable dedupe key); the gate decides whether this one
     // is worth voicing, and voiceAndPing does the re-voicing only if it passes.
     const result = await withDeadline(
-      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey); }),
+      runTask(task, milestoneKey => { void voiceAndPing('progress', milestoneKey); }, signal),
       OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
     );
     stopPings(); // no more "still digging" once we have the answer, before the (slower) compose+send
+
+    // User cancelled this lookup (cancel_research). Deliver NOTHING — Convo already confirmed the
+    // drop in the live turn, so a late follow-up (answer, miss beat, or consent link) would land as
+    // a contradiction. This guard, not the loop's abort check, is the load-bearing half: it also
+    // catches a cancel that arrived after the run finished but before this handoff.
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request } });
+      return; // finally still runs stopPings + markOpsDone
+    }
 
     if (result.status === 'needs_auth' && !result.authUrl) {
       result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
@@ -387,6 +396,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
     await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
   } catch (err) {
+    // A cancelled run that errored/timed out needs no voicing either — they asked for silence.
+    if (isOpsCancelled(task.chatId, task.id)) {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterError: true } });
+      return;
+    }
     // Includes the timeout from withDeadline: the ASK was fine, the run didn't finish. Fallfirm voices
     // the transient snag in-character (never asks them to rephrase); floor underneath if it fails too.
     console.error('[orchestrator] runOpsAndFollowUp failed', err);

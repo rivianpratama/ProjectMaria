@@ -146,6 +146,19 @@ export const CANCEL_AUTOMATION_TOOL: LlmToolDef = {
   },
 };
 
+export const CANCEL_RESEARCH_TOOL: LlmToolDef = {
+  name: 'cancel_research',
+  description: [
+    "Stop a lookup you're currently running for the user. ONLY on an explicit stop — \"stop\", \"cancel that\", \"nevermind\", \"forget it\", \"don't bother\". A bare \"ok\"/\"thanks\" is NEVER a cancel — that's them closing the loop, not stopping work.",
+    'If exactly one lookup is running, call it with match empty. If SEVERAL are running and they didn\'t say which, do NOT call this yet — ask which one in one short bubble first (the "already pulling" section names them), then call it with `match`: a few words identifying the one to drop.',
+    'You MUST also write a short confirming text ("dropped it" energy) — and leave the door open, as a statement, never a question.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: { match: { type: 'string', description: 'Words identifying which lookup to cancel. Empty when only one is running.' } },
+  },
+};
+
 export const UPDATE_DIRECTIVES_TOOL: LlmToolDef = {
   name: 'update_directives',
   description: [

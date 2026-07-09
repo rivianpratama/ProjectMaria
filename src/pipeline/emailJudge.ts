@@ -112,6 +112,8 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   let fromHistory = false;
   let newHistoryId: string | null = null;
   let fetchGap = false;
+  let staleCursor404 = false;
+  let reseedHistoryId: string | null = null;
   try {
     if (storedHistoryId) {
       try {
@@ -125,15 +127,24 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
         const status = (err as { code?: number; status?: number })?.code ?? (err as { status?: number })?.status;
         console.warn(`[judge] ${handle}: history sync failed (status ${status ?? '?'}), falling back to watermark scan`, err);
         if (status === 404) {
-          // Stale cursor: blank it, then re-seed immediately from a fresh watch registration —
-          // otherwise the capped fallback scan carries discovery until the next daily renewal.
-          await setPreferences(handle, { gmail_watch_history_id: '' });
-          await startWatchForHandle(handle);
+          // Stale cursor. Register a fresh watch NOW and CAPTURE its historyId — taken BEFORE the
+          // fallback scan below, so the cursor we eventually commit covers mail that arrives DURING
+          // this run — but do NOT persist it yet (persistCursor:false); commit it only at the clean
+          // checkpoint at the end. We also leave the old (stale) cursor in place rather than blanking
+          // it: if this run bails early or holds, the next run re-enters this same 404→fallback path
+          // and re-discovers, and a non-blank cursor stops the renewal sweep from seeding "now" over
+          // what would otherwise be a tombstone.
+          reseedHistoryId = await startWatchForHandle(handle, { persistCursor: false });
+          staleCursor404 = true;
         }
-        emails = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+        const fb = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+        emails = fb.emails;
+        fetchGap = fb.hadFetchGap;
       }
     } else {
-      emails = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+      const fb = await fetchInbox(handle, { afterEpochMs: watermark, maxResults: POLL_MAX });
+      emails = fb.emails;
+      fetchGap = fb.hadFetchGap;
     }
   } catch (err) {
     if (err instanceof GmailReauthRequired) { console.log(`[judge] ${handle} needs Gmail re-auth; skipping`); return; }
@@ -207,8 +218,8 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   }
 
   // Batch all pref writes into one upsert (fewer round-trips, smaller race window). Advance the
-  // watermark + history cursor ONLY if every important email was delivered; the dedupe ring and
-  // the flagged-context list always persist (they record what genuinely got through).
+  // discovery cursors ONLY on a clean run; the dedupe ring and the flagged-context list always
+  // persist (they record what genuinely got through).
   const updates: Record<string, unknown> = {};
   if (seen.size !== surfaced.length) updates.surfaced_email_ids = [...seen].slice(-SURFACED_RING);
   if (newContexts.length) {
@@ -216,13 +227,23 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
     updates.pending_email_contexts = [...prior, ...newContexts].slice(-PENDING_CONTEXTS);
   }
   if (!hadFailure) {
-    if (newest > watermark) updates.email_watermark = newest;
-    // A fetch gap means history.list named a message we couldn't hydrate — hold the cursor so
-    // the next push/backstop re-lists it (the dedupe ring keeps the already-judged ones quiet).
+    // A fetch gap means a message we were told about couldn't be hydrated (transient). Hold BOTH
+    // cursors: the history cursor so the next push re-lists it, AND the watermark — otherwise, if the
+    // held history cursor later 404s and discovery drops to the watermark scan, the gap message
+    // (which predates the advanced watermark) gets filtered out and lost for good.
+    if (newest > watermark && !fetchGap) updates.email_watermark = newest;
     if (newHistoryId && !fetchGap) updates.gmail_watch_history_id = newHistoryId;
   }
   if (Object.keys(updates).length) await setPreferences(handle, updates);
-  const held = hadFailure ? ' (a send failed; cursor held for retry)' : fetchGap ? ' (a fetch failed; history cursor held for retry)' : '';
+  // Commit the fresh history cursor (captured before the fallback scan, so it covers mail that
+  // arrived during the run) ONLY after a fully clean stale-cursor recovery — no send failure, no
+  // fetch gap. If the run bailed early or anything was held, we leave the old stale cursor untouched
+  // so the next run re-enters the 404→fallback path and re-discovers, instead of the history path
+  // skipping past un-surfaced mail.
+  if (staleCursor404 && !hadFailure && !fetchGap && reseedHistoryId) {
+    await setPreferences(handle, { gmail_watch_history_id: reseedHistoryId });
+  }
+  const held = hadFailure ? ' (a send failed; cursors held for retry)' : fetchGap ? ' (a fetch gap; cursors held for retry)' : '';
   if (emails.length || fetchGap) console.log(`[judge] ${handle}: judged ${emails.length} email(s), surfaced ${flagged}${held}`);
 }
 
