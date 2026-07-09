@@ -15,25 +15,49 @@ const MAX_MEDIA_BYTES = Number(process.env.LLM_MAX_MEDIA_BYTES || 10 * 1024 * 10
 export interface FetchedMedia { base64: string; mime: string; bytes: number }
 type MediaFetcher = (url: string, fallbackMime: string) => Promise<FetchedMedia | null>;
 
-/** Fetch a remote media URL and return its base64 + resolved mime, or null on failure/oversize. */
-export async function fetchMediaAsBase64(url: string, fallbackMime: string): Promise<FetchedMedia | null> {
+// Typed failure so callers can tell an expired/purged link (HTTP 4xx) from a transient network
+// error from an oversize file — a plain `null` conflated all three. `fetchVerified` (mm/fetchMedia.ts)
+// uses the HTTP status to decide whether a re-sign retry is worth it and what to tell the user.
+export type MediaFetchFailure =
+  | { ok: false; failure: 'http'; status: number }   // 403 expired sig, 404 purged, 5xx…
+  | { ok: false; failure: 'oversize'; bytes: number }
+  | { ok: false; failure: 'network' };
+export type MediaFetchOutcome = { ok: true; media: FetchedMedia } | MediaFetchFailure;
+
+/** Fetch a remote media URL, returning its base64 + resolved mime, or a TYPED failure. */
+export async function fetchMediaDetailed(url: string, fallbackMime: string): Promise<MediaFetchOutcome> {
+  let resp: Response;
   try {
-    const resp = await fetch(url);
-    if (!resp.ok) {
-      console.warn(`[llm] media fetch failed (${resp.status}) for ${url.slice(0, 80)}`);
-      return null;
-    }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.byteLength > MAX_MEDIA_BYTES) {
-      console.warn(`[llm] media ${Math.round(buf.byteLength / 1024)}KB exceeds ${Math.round(MAX_MEDIA_BYTES / 1024)}KB cap — skipping ${url.slice(0, 80)}`);
-      return null;
-    }
-    const mime = (resp.headers.get('content-type') || '').split(';')[0].trim() || fallbackMime;
-    return { base64: buf.toString('base64'), mime, bytes: buf.byteLength };
+    resp = await fetch(url);
   } catch (err) {
     console.warn('[llm] media fetch error:', err);
-    return null;
+    return { ok: false, failure: 'network' };
   }
+  if (!resp.ok) {
+    console.warn(`[llm] media fetch failed (${resp.status}) for ${url.slice(0, 80)}`);
+    return { ok: false, failure: 'http', status: resp.status };
+  }
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(await resp.arrayBuffer());
+  } catch (err) {
+    console.warn('[llm] media body read error:', err);
+    return { ok: false, failure: 'network' };
+  }
+  if (buf.byteLength > MAX_MEDIA_BYTES) {
+    console.warn(`[llm] media ${Math.round(buf.byteLength / 1024)}KB exceeds ${Math.round(MAX_MEDIA_BYTES / 1024)}KB cap — skipping ${url.slice(0, 80)}`);
+    return { ok: false, failure: 'oversize', bytes: buf.byteLength };
+  }
+  const mime = (resp.headers.get('content-type') || '').split(';')[0].trim() || fallbackMime;
+  return { ok: true, media: { base64: buf.toString('base64'), mime, bytes: buf.byteLength } };
+}
+
+/** Fetch a remote media URL and return its base64 + resolved mime, or null on failure/oversize.
+ *  Thin back-compat wrapper over fetchMediaDetailed (the OpenRouter-boundary inliner + its tests
+ *  only need the null-on-failure contract). */
+export async function fetchMediaAsBase64(url: string, fallbackMime: string): Promise<FetchedMedia | null> {
+  const out = await fetchMediaDetailed(url, fallbackMime);
+  return out.ok ? out.media : null;
 }
 
 /**

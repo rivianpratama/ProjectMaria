@@ -95,6 +95,8 @@ export function extractTextContent(parts: MessagePart[]): string {
 export interface ExtractedMedia {
   url: string;
   mimeType: string;
+  attachmentId?: string;   // Linq attachment id — enables the re-sign retry (GET /v3/attachments/{id})
+  filename?: string;       // for honest "couldn't load 'Inspection.pdf'" messaging
 }
 
 /** All non-text media on one inbound turn, grouped by kind. Threaded from the webhook to the agents. */
@@ -123,7 +125,7 @@ export function extractImageUrls(parts: MessagePart[]): ExtractedMedia[] {
       !!part.mime_type &&
       part.mime_type.startsWith('image/')
     )
-    .map(part => ({ url: part.url!, mimeType: part.mime_type! }));
+    .map(part => ({ url: part.url!, mimeType: part.mime_type!, attachmentId: part.attachment_id, filename: part.filename }));
 }
 
 export function extractAudioUrls(parts: MessagePart[]): ExtractedMedia[] {
@@ -134,7 +136,7 @@ export function extractAudioUrls(parts: MessagePart[]): ExtractedMedia[] {
       !!part.mime_type &&
       part.mime_type.startsWith('audio/')
     )
-    .map(part => ({ url: part.url!, mimeType: part.mime_type! }));
+    .map(part => ({ url: part.url!, mimeType: part.mime_type!, attachmentId: part.attachment_id, filename: part.filename }));
 }
 
 export function extractVideoUrls(parts: MessagePart[]): ExtractedMedia[] {
@@ -145,7 +147,7 @@ export function extractVideoUrls(parts: MessagePart[]): ExtractedMedia[] {
       !!part.mime_type &&
       part.mime_type.startsWith('video/')
     )
-    .map(part => ({ url: part.url!, mimeType: part.mime_type! }));
+    .map(part => ({ url: part.url!, mimeType: part.mime_type!, attachmentId: part.attachment_id, filename: part.filename }));
 }
 
 // Everything with a fetchable URL that ISN'T image/audio/video — PDFs, docs, and other attachments.
@@ -158,5 +160,5 @@ export function extractDocUrls(parts: MessagePart[]): ExtractedMedia[] {
       const mime = part.mime_type || '';
       return !mime.startsWith('image/') && !mime.startsWith('audio/') && !mime.startsWith('video/');
     })
-    .map(part => ({ url: part.url!, mimeType: part.mime_type || 'application/octet-stream' }));
+    .map(part => ({ url: part.url!, mimeType: part.mime_type || 'application/octet-stream', attachmentId: part.attachment_id, filename: part.filename }));
 }

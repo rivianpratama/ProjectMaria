@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inlineMediaBlocks, type FetchedMedia } from './inlineMedia.js';
+import { inlineMediaBlocks, fetchMediaDetailed, fetchMediaAsBase64, type FetchedMedia } from './inlineMedia.js';
 import type { LlmRequest } from './types.js';
 
 // Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/llm/inlineMedia.test.ts
@@ -81,4 +81,59 @@ test('plain-string content is passed through unchanged', async () => {
   const req: LlmRequest = { role: 'mm', messages: [{ role: 'user', content: 'just text' }] };
   const out = await inlineMediaBlocks(req, async () => fetched('X', 'audio/mp4'));
   assert.equal(out.messages[0].content, 'just text');
+});
+
+// ── fetchMediaDetailed — typed failures (stubs the global fetch) ──────────────────────────────
+
+function stubFetch(impl: () => unknown) {
+  const orig = globalThis.fetch;
+  (globalThis as Any).fetch = async () => impl();
+  return () => { globalThis.fetch = orig; };
+}
+const resp = (over: Record<string, unknown> = {}): Any => ({
+  ok: true,
+  status: 200,
+  headers: { get: () => 'image/jpeg' },
+  arrayBuffer: async () => new TextEncoder().encode('abc').buffer,
+  ...over,
+});
+
+test('fetchMediaDetailed: a 200 returns base64 + the resolved content-type mime', async () => {
+  const restore = stubFetch(() => resp());
+  const out = await fetchMediaDetailed('https://cdn/x.jpg', 'image/png');
+  restore();
+  assert.equal(out.ok, true);
+  if (out.ok) {
+    assert.equal(out.media.mime, 'image/jpeg'); // from the content-type header, not the fallback
+    assert.equal(Buffer.from(out.media.base64, 'base64').toString(), 'abc');
+  }
+});
+
+test('fetchMediaDetailed: a non-OK response → typed http failure carrying the status', async () => {
+  const restore = stubFetch(() => resp({ ok: false, status: 403 }));
+  const out = await fetchMediaDetailed('https://cdn/x.jpg', 'image/jpeg');
+  restore();
+  assert.deepEqual(out, { ok: false, failure: 'http', status: 403 });
+});
+
+test('fetchMediaDetailed: a thrown fetch → network failure', async () => {
+  const restore = stubFetch(() => { throw new Error('boom'); });
+  const out = await fetchMediaDetailed('https://cdn/x.jpg', 'image/jpeg');
+  restore();
+  assert.deepEqual(out, { ok: false, failure: 'network' });
+});
+
+test('fetchMediaDetailed: over the byte cap → typed oversize failure', async () => {
+  const big = 11 * 1024 * 1024; // default MAX_MEDIA_BYTES is 10MB
+  const restore = stubFetch(() => resp({ arrayBuffer: async () => new ArrayBuffer(big) }));
+  const out = await fetchMediaDetailed('https://cdn/big.jpg', 'image/jpeg');
+  restore();
+  assert.deepEqual(out, { ok: false, failure: 'oversize', bytes: big });
+});
+
+test('fetchMediaAsBase64 wrapper still returns null on any failure (back-compat)', async () => {
+  const restore = stubFetch(() => resp({ ok: false, status: 404 }));
+  const out = await fetchMediaAsBase64('https://cdn/x.jpg', 'image/jpeg');
+  restore();
+  assert.equal(out, null);
 });

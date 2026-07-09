@@ -379,6 +379,36 @@ export interface SendReactionResponse {
   type: ReactionType;
 }
 
+// GET /v3/attachments/{attachmentId} — a freshly-signed CDN URL for an ephemeral-tier attachment
+// (signed URLs last ~15 min; the file itself is purged after ~1 day). Feeds a best-effort re-sign
+// retry when the URL the webhook delivered has gone stale, so it NEVER throws: any failure degrades
+// to null and the caller reports the loss honestly. DEFENSIVE: the response schema is not confirmed,
+// so we accept the common shapes and warn loudly (logging the keys) if none matches.
+export async function getFreshAttachmentUrl(attachmentId: string): Promise<string | null> {
+  if (!API_TOKEN) return null;                       // no token → skip the retry gracefully
+  try {
+    const response = await fetch(`${BASE_URL}/attachments/${encodeURIComponent(attachmentId)}`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${API_TOKEN}` },
+    });
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.warn(`[linq] getFreshAttachmentUrl ${response.status}: ${truncateError(errorText)}`);
+      return null;
+    }
+    const data = await response.json() as Record<string, unknown>;
+    // {url} | {attachment:{url}} | {data:{url}} | {media_url} | {signed_url}
+    const nested = (v: unknown): unknown => (v && typeof v === 'object' ? (v as Record<string, unknown>).url : undefined);
+    const candidates = [data.url, nested(data.attachment), nested(data.data), data.media_url, data.signed_url];
+    const url = candidates.find(u => typeof u === 'string' && /^https?:\/\//.test(u)) as string | undefined;
+    if (!url) console.warn(`[linq] getFreshAttachmentUrl: unrecognized response shape (keys: ${Object.keys(data).join(',')})`);
+    return url ?? null;
+  } catch (err) {
+    console.warn('[linq] getFreshAttachmentUrl failed (non-fatal):', err);
+    return null;
+  }
+}
+
 export async function sendReaction(
   messageId: string,
   reaction: Reaction,

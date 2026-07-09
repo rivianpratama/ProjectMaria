@@ -125,6 +125,28 @@ const OPS_NON_ANSWERS = new Set([
   'i need access to your gmail to answer that',
 ]);
 
+/** Build the honest-resend Outcome from MM's CANNOT_OPEN summary, which may carry a reason suffix
+ *  ("(the link expired)" / "(the file is too large to open)"). Pure + exported so the wording is
+ *  unit-testable. Kind stays `nothing_found` — a file that didn't come through is a genuine miss
+ *  (ask them to resend), not an infra snag. */
+export function cannotOpenOutcome(summary: string, originalRequest: string): Outcome {
+  const s = summary.toLowerCase();
+  const expired = s.includes('expired');
+  const oversize = s.includes('too large');
+  return {
+    kind: 'nothing_found',
+    summary: expired
+      ? 'the link to that file expired before you could open it — not their fault, iMessage attachments go stale fast'
+      : oversize
+        ? 'that file is too large for you to open'
+        : "that file didn't come through — you couldn't open it on your end",
+    nextStep: oversize
+      ? 'ask them to send a smaller version or describe what is in it'
+      : 'ask them warmly to resend it (or describe it in a text)',
+    originalRequest,
+  };
+}
+
 function classifyResult(result: OpsResult): ComposeMoment {
   if (result.status === 'needs_auth') return 'auth';
   const s = (result.summary ?? '').trim();
@@ -619,7 +641,7 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     // the attachment" phrasing.)
     if (result.status !== 'needs_auth' && (result.summary ?? '').toLowerCase().includes(CANNOT_OPEN)) {
       const text = await voiceOutcome(
-        { kind: 'nothing_found', summary: "that file didn't come through — you couldn't open it on your end", nextStep: 'ask them warmly to resend it (or describe it in a text)', originalRequest: task.request },
+        cannotOpenOutcome(result.summary ?? '', task.request),
         task.chatId, task.agentHandle,
       );
       await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);

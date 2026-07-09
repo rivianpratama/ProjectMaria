@@ -24,12 +24,19 @@ function shouldFallback(err: unknown): boolean {
 }
 
 // --- Anthropic ------------------------------------------------------------
-function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.ContentBlockParam[] | string {
+export function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.ContentBlockParam[] | string {
   if (typeof content === 'string') return content;
   const out: Anthropic.ContentBlockParam[] = [];
   for (const b of content) {
     if (b.type === 'text') out.push({ type: 'text', text: b.text });
-    else if (b.type === 'image') out.push({ type: 'image', source: { type: 'url', url: b.url } });
+    else if (b.type === 'image') {
+      // A prefetched `data:<mime>;base64,…` URL (MM's verified fetch, or the ops read_attachment image
+      // lane) must map to a base64 source — Anthropic's `url` source cannot read data: URLs (400).
+      const m = /^data:([^;]+);base64,(.*)$/s.exec(b.url);
+      out.push(m
+        ? { type: 'image', source: { type: 'base64', media_type: m[1] as 'image/jpeg', data: m[2] } }
+        : { type: 'image', source: { type: 'url', url: b.url } });
+    }
     else if (b.type === 'document') out.push({ type: 'document', source: { type: 'base64', media_type: b.mediaType as 'application/pdf', data: b.data } });
     else {
       // audio | video — Anthropic has no native support. The fallback guard (hasNativeMedia) keeps
