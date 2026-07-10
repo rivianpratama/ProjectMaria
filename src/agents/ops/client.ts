@@ -4,12 +4,65 @@ import { toolsForKind, primaryToolNamesForKind, runOpsTool, webSearchForKind, en
 import { groundOrDowngrade } from './fidelity.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink } from '../types.js';
+import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink, TaskKind } from '../types.js';
 import type { LlmMessage, LlmRole } from '../../llm/types.js';
 
-// Room for real multi-source chains (docs -> search -> read -> extract -> cross-check) now that
-// kinds carry wider toolsets; the final no-tools summary turn still backstops step exhaustion.
-const MAX_STEPS = 8;
+// Step budgets. Email-grounded kinds carry retrieval chains (search → read thread → open
+// attachment → broaden → verify) that don't fit the flat budget — they get more headroom.
+// Multi-variant search keeps each step cheap (one call now runs up to 5 formulations + the
+// broadening ladder), so the extra steps buy persistence, not runaway cost.
+const BASE_MAX_STEPS = Number(process.env.OPS_MAX_STEPS) || 8;
+const EMAIL_MAX_STEPS = Number(process.env.OPS_MAX_STEPS_EMAIL) || 12;
+const EMAIL_STEP_KINDS = new Set<TaskKind>(['contract_intel', 'party_map', 'contact_enrich', 'client_history', 'email_draft', 'general']);
+export function stepsForKind(kind: TaskKind): number {
+  return EMAIL_STEP_KINDS.has(kind) ? EMAIL_MAX_STEPS : BASE_MAX_STEPS;
+}
+
+// ── absence protocol ─────────────────────────────────────────────────────────
+// "No evidence found" is only credible after materially different searches ran. The loop blocks
+// a NO RESULT finalize until at least this many DISTINCT search formulations were tried (one
+// nudge, mirroring the cross-deal enumeration guard). The search tools already auto-broaden
+// internally, so this is the model-level floor on top of the executor-level ladder.
+const MIN_SEARCH_FORMULATIONS = Number(process.env.OPS_MIN_SEARCH_FORMULATIONS) || 3;
+const SEARCH_TOOLS = new Set(['search_deal_emails', 'search_inbox_local']);
+
+/** Stable key for "did the model try a genuinely different search" — name + sorted, cleaned args. */
+export function normalizeFormulation(name: string, input: Record<string, unknown>): string {
+  const cleaned: Record<string, unknown> = {};
+  for (const k of Object.keys(input ?? {}).sort()) {
+    const v = input[k];
+    if (v !== undefined && v !== null && v !== '') cleaned[k] = v;
+  }
+  try { return `${name}:${JSON.stringify(cleaned)}`; } catch { return `${name}:unserializable`; }
+}
+
+/** Does a final text read as an empty miss (the shape the absence protocol gates)? */
+export function looksLikeMiss(text: string | null | undefined): boolean {
+  const t = (text ?? '').trim().toLowerCase();
+  return !t || t.startsWith('no result') || t.startsWith('answer: no result');
+}
+
+/** Decide whether to send the one-time absence nudge instead of finalizing a miss. */
+export function shouldNudgeAbsence(opts: {
+  text: string | null | undefined;
+  formulations: number;
+  alreadyNudged: boolean;
+  hasSearchTools: boolean;
+}): boolean {
+  return opts.hasSearchTools
+    && !opts.alreadyNudged
+    && looksLikeMiss(opts.text)
+    && opts.formulations < MIN_SEARCH_FORMULATIONS;
+}
+
+function absenceNudgeText(tried: number): string {
+  const remaining = Math.max(1, MIN_SEARCH_FORMULATIONS - tried);
+  return [
+    `Before concluding NO RESULT: only ${tried} distinct search formulation(s) have run — a miss is credible only after materially different shapes were tried.`,
+    `Run at least ${remaining} more now, genuinely different ones: sender-only (from/client), subject-only, body keywords via \`queries\` alternates, newer_than_days: 0 (all time), include_spam_trash: true, and search_inbox_local (substring match over the synced mailbox — catches partial words Gmail misses).`,
+    'Then answer. If it is still a genuine miss, the NO RESULT summary must list exactly what was searched so the user knows the ground covered.',
+  ].join('\n');
+}
 
 /** Compact a tool call's args for the debrief ledger (the escalation prompt shows what was tried). */
 function summarizeArgs(input: Record<string, unknown>): string {
@@ -77,7 +130,7 @@ function buildTaskPrompt(task: OpsTask): string {
 // only tools the user would notice (a real data pull, not a tiny internal lookup) are included.
 const PROGRESS_PHRASE_TOOLS = new Set([
   'list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies',
-  'pipeline_stalled', 'search_deal_emails', 'read_email', 'read_attachment', 'extract_contract_facts',
+  'pipeline_stalled', 'search_deal_emails', 'search_inbox_local', 'read_email', 'read_attachment', 'extract_contract_facts',
   'assemble_party_map', 'client_history', 'lookup_property', 'dealmachine_request',
 ]);
 
@@ -168,8 +221,14 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   let enumerated = false;
   let nudgedForEnumeration = false;
 
+  // Absence-protocol state: distinct search formulations tried, and the one-shot nudge latch.
+  const hasSearchTools = tools.some(t => SEARCH_TOOLS.has(t.name));
+  const searchFormulations = new Set<string>();
+  let absenceNudged = false;
+
+  const maxSteps = stepsForKind(task.kind);
   try {
-    for (let step = 0; step < MAX_STEPS; step++) {
+    for (let step = 0; step < maxSteps; step++) {
       // User-requested cancel (Convo's cancel_research): stop burning tokens between steps. The
       // 'cancelled' summary is a distinct sentinel — the orchestrator's suppression guard is the
       // real gate (this early-out is the token-saving half; delivery is suppressed either way).
@@ -189,6 +248,19 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
           messages.push({ role: 'user', content: 'Before answering: this is a cross-deal question. Call list_all_deals (or the right pipeline_* tool) to enumerate the FULL set of deals, then confirm you covered every one. Do not answer from a single email search.' });
           continue;
         }
+        // One-time absence nudge: a NO RESULT is only credible after enough DISTINCT searches ran.
+        // The search executor already ladders internally; this floors the model's own variety.
+        if (shouldNudgeAbsence({ text: res.text, formulations: searchFormulations.size, alreadyNudged: absenceNudged, hasSearchTools })) {
+          absenceNudged = true;
+          record({
+            type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+            label: `${tracePrefix}:absence-nudge`,
+            detail: { formulations: searchFormulations.size, withheldMiss: res.text },
+          });
+          messages.push({ role: 'assistant', content: res.text || '(no result)' });
+          messages.push({ role: 'user', content: absenceNudgeText(searchFormulations.size) });
+          continue;
+        }
         return await finalize(res.text);
       }
 
@@ -197,6 +269,7 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       const lines: string[] = [];
       for (const call of res.toolCalls) {
         if (ENUM_TOOLS.has(call.name)) enumerated = true;
+        if (SEARCH_TOOLS.has(call.name)) searchFormulations.add(normalizeFormulation(call.name, call.input));
         if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);
         const outcome = await runOpsTool(call.name, call.input, task);
         if (outcome.needsAuth) {

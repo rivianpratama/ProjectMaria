@@ -7,7 +7,7 @@
 //   - the Gmail push webhook (per-handle, on a real-time notification)
 //   - onConnected (backfill: just (re)initialize the watermark; we don't ping about old mail)
 //   - a slow backstop poll (catches any dropped push notifications)
-import { fetchInbox, listNewMessageIds, fetchMessagesByIds, type DealEmail } from '../services/gmail.js';
+import { fetchInbox, listNewMessageIds, fetchMessagesByIds, fetchRecentSent, stopWatch, type DealEmail } from '../services/gmail.js';
 import { judgeEmail, type JudgeVerdict } from '../agents/judge/client.js';
 import { renderUserContextBlock } from '../memory/userContext.js';
 import { createAutomation } from '../db/repositories/automations.js';
@@ -15,6 +15,7 @@ import { getMemory, setPreferences } from '../db/repositories/memory.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
 import { getConversation } from '../state/conversation.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
+import { upsertEmails } from '../db/repositories/emails.js';
 import { GmailReauthRequired } from '../oauth/google.js';
 import { startWatchForHandle } from './gmailWatch.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
@@ -63,7 +64,7 @@ function heldInstruction(v: JudgeVerdict, email: DealEmail): string {
 export function judgeNewEmailsForHandle(
   handle: string,
   sendFollowUp: SendFollowUp,
-  opts: { backfill?: boolean } = {},
+  opts: { backfill?: boolean; trigger?: 'push' | 'backstop' } = {},
 ): Promise<void> {
   const prev = runLocks.get(handle) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(() => runJudge(handle, sendFollowUp, opts));
@@ -72,7 +73,29 @@ export function judgeNewEmailsForHandle(
   return next;
 }
 
-async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { backfill?: boolean }): Promise<void> {
+// Watch staleness watchdog (Hiver pattern): Gmail watches can die silently before their expiry.
+// When the BACKSTOP poll discovers new mail while push has been quiet for hours, the watch is
+// presumed dead — reset it (stop + re-watch). Thrash-guarded: at most one reset per window.
+const WATCH_WATCHDOG_MS = Number(process.env.GMAIL_WATCH_WATCHDOG_MS || 6 * 60 * 60 * 1000);
+
+async function maybeResetStaleWatch(handle: string, prefs: Record<string, unknown>, discovered: number): Promise<void> {
+  if (!process.env.GMAIL_PUBSUB_TOPIC || discovered === 0) return;
+  const lastPushAt = Number(prefs.gmail_last_push_at || 0);
+  const lastResetAt = Number(prefs.gmail_watch_reset_at || 0);
+  if (!lastPushAt) return; // push never delivered yet (fresh watch) — nothing to compare against
+  const now = Date.now();
+  if (now - lastPushAt < WATCH_WATCHDOG_MS || now - lastResetAt < WATCH_WATCHDOG_MS) return;
+  console.warn(`[judge] ${handle}: backstop found ${discovered} email(s) but push has been silent ${Math.round((now - lastPushAt) / 3_600_000)}h — resetting the watch`);
+  try {
+    await stopWatch(handle).catch(() => {}); // best-effort; a dead watch may already be gone
+    await startWatchForHandle(handle);       // renewal path: leaves the advancing cursor alone
+    await setPreferences(handle, { gmail_watch_reset_at: now });
+  } catch (err) {
+    console.error(`[judge] watch reset failed for ${handle}`, err);
+  }
+}
+
+async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { backfill?: boolean; trigger?: 'push' | 'backstop' }): Promise<void> {
   const memory = await getMemory(handle);
   const prefs = memory?.prefs ?? {};
   const targetChat = prefs.chat_id as string | undefined;
@@ -153,6 +176,11 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   }
 
   emails.sort((a, b) => a.internalDate - b.internalDate);
+  // Every fetched message feeds the local SEARCH index (fire-and-forget; upsertEmails never
+  // throws) — this is what makes search_inbox_local complete for all mail that flowed through.
+  if (emails.length) void upsertEmails(handle, emails);
+  // Backstop-only: mail discovered while push was silent means the watch likely died — reset it.
+  if (opts.trigger === 'backstop') void maybeResetStaleWatch(handle, prefs, emails.length);
   let newest = watermark;
   let hadFailure = false;
   let flagged = 0;
@@ -247,6 +275,21 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   if (emails.length || fetchGap) console.log(`[judge] ${handle}: judged ${emails.length} email(s), surfaced ${flagged}${held}`);
 }
 
+/**
+ * Index recently-SENT mail into the search index. The push watch covers INBOX only, so the
+ * user's own outbound (the other half of "has X responded" questions) arrives via this sweep.
+ */
+async function indexRecentSentForHandle(handle: string): Promise<void> {
+  if (process.env.EMAIL_INDEX_SENT === 'false') return;
+  try {
+    const sent = await fetchRecentSent(handle, { newerThanDays: 2, maxResults: 20 });
+    if (sent.length) await upsertEmails(handle, sent);
+  } catch (err) {
+    if (err instanceof GmailReauthRequired) return;
+    console.warn(`[judge] sent-mail index sweep failed for ${handle}`, err);
+  }
+}
+
 /** Backstop sweep: re-runs the Judge for every connected agent to catch dropped push notifications. */
 export function startEmailBackstop(sendFollowUp: SendFollowUp): void {
   if (process.env.EMAIL_BACKSTOP_ENABLED === 'false') {
@@ -258,7 +301,8 @@ export function startEmailBackstop(sendFollowUp: SendFollowUp): void {
     try {
       const handles = await listConnectedHandles();
       for (const handle of handles) {
-        await judgeNewEmailsForHandle(handle, sendFollowUp).catch(e => console.error(`[judge] backstop failed for ${handle}`, e));
+        await judgeNewEmailsForHandle(handle, sendFollowUp, { trigger: 'backstop' }).catch(e => console.error(`[judge] backstop failed for ${handle}`, e));
+        await indexRecentSentForHandle(handle);
       }
     } catch (err) {
       console.error('[judge] backstop tick failed', err);

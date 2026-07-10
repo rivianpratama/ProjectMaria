@@ -4,7 +4,13 @@
 import type { LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, TaskKind } from '../types.js';
 import { lookupPropertyByAddress, formatPropertyForIMessage, dealmachineRequest, summarizeRequestResult, getDealMachineDocs } from '../../services/dealmachine.js';
-import { findDealEmails, fetchMessageById, fetchThread, getGmailDocs } from '../../services/gmail.js';
+import {
+  searchEmails, fetchMessageById, fetchThread, getGmailDocs,
+  type EmailSearchSpec, type EmailSearchResult, type DealEmail,
+} from '../../services/gmail.js';
+import { searchEmailIndex, emailIndexStats, type IndexedEmail } from '../../db/repositories/emails.js';
+import { getMemory } from '../../db/repositories/memory.js';
+import { DEFAULT_TZ, dateTimeInZone } from '../../pipeline/zonedTime.js';
 import { searchMessages } from '../../db/repositories/conversations.js';
 import { extractContractFacts } from '../../services/contracts.js';
 import { readEmailAttachment } from '../../services/attachments.js';
@@ -53,8 +59,57 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   },
   search_deal_emails: {
     name: 'search_deal_emails',
-    description: "Search the user's Gmail. Provide an address and/or a raw Gmail query (full operator syntax — from:, subject:, OR, has:attachment, filename:; see gmail_docs). Returns matches with ids, a body preview, and attachment ids. The preview is truncated — when the answer is in the body, follow up with read_email. Widen newer_than_days (default 180, up to 730) for history questions.",
-    inputSchema: { type: 'object', properties: { address: { type: 'string' }, query: { type: 'string' }, client: { type: 'string' }, newer_than_days: { type: 'number', description: 'How far back to search (default 180, max 730).' }, max_results: { type: 'number', description: 'Max matches (default 15, max 25).' } } },
+    description: [
+      "Search the user's Gmail (live). ALL filters AND together — put ALTERNATIVE phrasings in `queries` (up to 5 raw Gmail formulations, run in parallel, results merged and labeled per variant).",
+      "Every result echoes the exact queries run with per-query hit counts, so read that header to see what actually executed. On zero hits the tool auto-broadens (drops the client clause, widens dates, loosens the address, includes spam/trash) and reports the trail — a 0 after that means those shapes truly found nothing, not that Gmail wasn't asked.",
+      "Dates: pass after/before as YYYY-MM-DD (they compile timezone-correctly — NEVER hand-write after:/before: operators), or newer_than_days (0 = all time). With no date signal a default 365d window applies and is reported.",
+      "Pagination: when the result says more results exist, keep calling with page_token until it says otherwise BEFORE reporting completion or absence.",
+      "Raw Gmail syntax stays available in query/queries (from:, to:, subject:, \"exact phrase\", OR, -exclude, has:attachment, filename:; see gmail_docs). Results are newest-first with id, thread id, a body preview (read_email for the rest), and attachment ids (open with read_attachment).",
+      "Sibling: search_inbox_local matches SUBSTRINGS over the synced local mailbox — better for partial words, fragments, and misspellings.",
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'Street address to anchor on (St/Street-style variants handled).' },
+        query: { type: 'string', description: 'Raw Gmail search clause (ANDed with the other filters).' },
+        queries: { type: 'array', items: { type: 'string' }, description: 'Up to 5 ALTERNATIVE raw formulations, run in parallel and merged. Use for different keyword guesses.' },
+        client: { type: 'string', description: 'Person: a name (quoted match) or an email (matches from: OR to:).' },
+        from: { type: 'string', description: 'Sender (name fragment, address, or domain).' },
+        to: { type: 'string', description: 'Recipient.' },
+        subject: { type: 'string', description: 'Subject-line term(s).' },
+        phrase: { type: 'string', description: 'Exact phrase that must appear.' },
+        terms: { type: 'array', items: { type: 'string' }, description: 'Body keywords — each must appear (AND).' },
+        filename: { type: 'string', description: 'Attachment name or extension (e.g. pdf, contract.pdf).' },
+        has_attachment: { type: 'boolean' },
+        after: { type: 'string', description: 'Only mail on/after this date, YYYY-MM-DD (user timezone — compiled correctly for you).' },
+        before: { type: 'string', description: 'Only mail before this date, YYYY-MM-DD.' },
+        newer_than_days: { type: 'number', description: 'Relative window in days. 0 = ALL TIME. Default 365 when no date given.' },
+        include_spam_trash: { type: 'boolean', description: 'Also search spam/trash (excluded by default).' },
+        max_results: { type: 'number', description: 'Matches per page (default 20, max 50).' },
+        page_token: { type: 'string', description: 'Continue a previous search from where it left off.' },
+      },
+    },
+  },
+  search_inbox_local: {
+    name: 'search_inbox_local',
+    description: [
+      "Search the LOCAL synced index of the user's mailbox (inbox, sent, archive). Unlike Gmail search this matches SUBSTRINGS anywhere — 'Maple' matches 'Maplewood', a half-remembered name still hits — and it is instant with zero quota. Best first stop for partial words, fragments, misspellings, and 'I know an email mentioned X' questions.",
+      "All filters AND: text (every word must appear somewhere in subject/from/to/body), from, to, subject, after/before (YYYY-MM-DD), has_attachment. Results are newest-first; ids work with read_email / read_attachment exactly like Gmail search hits.",
+      "Every result reports index coverage (message count + date span). If coverage looks thin or predates what you need, fall back to search_deal_emails (live Gmail).",
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Free text; every whitespace-separated word must appear (substring match, any field).' },
+        from: { type: 'string' },
+        to: { type: 'string' },
+        subject: { type: 'string' },
+        after: { type: 'string', description: 'YYYY-MM-DD (user timezone).' },
+        before: { type: 'string', description: 'YYYY-MM-DD.' },
+        has_attachment: { type: 'boolean' },
+        limit: { type: 'number', description: 'Max results (default 20, max 50).' },
+      },
+    },
   },
   read_email: {
     name: 'read_email',
@@ -172,12 +227,12 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 // read-only union so one investigation can combine Gmail + DealMachine + web + the deal DB.
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
-  contract_intel: ['search_deal_emails', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
+  contract_intel: ['search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
   pipeline_view: ['list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
-  party_map: ['assemble_party_map', 'search_deal_emails', 'read_email', 'gmail_docs'],
-  contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
-  email_draft: ['draft_email', 'search_deal_emails', 'read_email', 'get_deal_facts'],
-  client_history: ['client_history', 'search_deal_emails', 'read_email', 'gmail_docs', 'recall_history'],
+  party_map: ['assemble_party_map', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs'],
+  contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
+  email_draft: ['draft_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'get_deal_facts'],
+  client_history: ['client_history', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'recall_history'],
   // MM-only kind: a media_read task never enters the Ops loop (it runs runMmTask). The entry exists
   // only because Record<TaskKind, …> is total.
   media_read: [],
@@ -231,6 +286,105 @@ function asObject(v: unknown): Record<string, unknown> | undefined {
     catch { return undefined; }
   }
   return typeof v === 'object' ? v as Record<string, unknown> : undefined;
+}
+
+/** Coerce a model-supplied string-array arg (providers sometimes JSON-stringify arrays). */
+function asStringArray(v: unknown): string[] | undefined {
+  if (v == null) return undefined;
+  if (Array.isArray(v)) {
+    const out = v.map(x => String(x).trim()).filter(Boolean);
+    return out.length ? out : undefined;
+  }
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return undefined;
+    try {
+      const parsed = JSON.parse(t);
+      if (Array.isArray(parsed)) {
+        const out = parsed.map(x => String(x).trim()).filter(Boolean);
+        return out.length ? out : undefined;
+      }
+    } catch { /* not JSON — treat as a single entry */ }
+    return [t];
+  }
+  return undefined;
+}
+
+/** Optional-string coercion: empty/nullish → undefined. */
+function optStr(v: unknown): string | undefined {
+  if (v == null) return undefined;
+  const s = String(v).trim();
+  return s ? s : undefined;
+}
+
+// ── search result rendering (exported for tests) ────────────────────────────
+
+function emailHitLine(e: DealEmail): string {
+  const preview = e.bodyText.replace(/\s+/g, ' ').trim().slice(0, 400);
+  return `- id=${e.id} | thread=${e.threadId} | ${e.date} | from: ${e.from} | subj: ${e.subject}` +
+    (preview ? `\n  body: ${preview}${e.bodyText.length > 400 ? ' …[read_email for the rest]' : ''}` : '') +
+    (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '');
+}
+
+const trimQ = (q: string) => (q.length > 220 ? `${q.slice(0, 220)}…` : q);
+
+/** Render a live Gmail search outcome: effective queries + counts first, then the hits. */
+export function renderGmailSearch(res: EmailSearchResult): string {
+  const head: string[] = [];
+  for (const v of res.perVariant) head.push(`searched [${v.label}]: ${trimQ(v.q)} → ${v.count} hit(s)`);
+  if (res.defaultWindowApplied) {
+    head.push(`(default window ${res.defaultWindowApplied} was applied — pass newer_than_days: 0 or after/before to change it)`);
+  }
+  if (res.usedLadder) {
+    head.push(`primary queries found nothing — auto-broadened [${res.usedLadder.label}]: ${trimQ(res.usedLadder.q)} → ${res.usedLadder.count} hit(s); results below are from that broader net, verify they match the ask`);
+  } else if (res.ladderTrail.length) {
+    head.push(`auto-broadening also found nothing (tried: ${res.ladderTrail.map(l => l.label).join(', ')})`);
+  }
+
+  if (!res.emails.length) {
+    return [
+      'no matching emails found.',
+      ...head,
+      'next moves: different keywords in `queries` (sender domain, doc type, subject words), search_inbox_local (substring matching over the synced mailbox), newer_than_days: 0 for all time.',
+      'IMPORTANT: "not found by these queries" is NOT "does not exist" — try materially different formulations before concluding absence, and list what you searched in the answer.',
+    ].join('\n');
+  }
+
+  const tail: string[] = [];
+  if (res.unhydrated > 0) tail.push(`(+${res.unhydrated} more match(es) listed but not shown — narrow the query, or continue with page_token)`);
+  if (res.nextPageToken) tail.push(`MORE RESULTS EXIST — pass page_token: "${res.nextPageToken}" to continue. Do this before reporting completion or absence.`);
+  return [...head, `${res.emails.length} result(s), newest first:`, ...res.emails.map(emailHitLine), ...tail].join('\n');
+}
+
+/** Render a local-index search outcome, always leading with coverage so staleness is visible. */
+export function renderLocalSearch(hits: IndexedEmail[], stats: { count: number; oldestMs: number | null; newestMs: number | null }): string {
+  const span = stats.count && stats.oldestMs && stats.newestMs
+    ? `${new Date(stats.oldestMs).toISOString().slice(0, 10)} → ${new Date(stats.newestMs).toISOString().slice(0, 10)}`
+    : 'empty';
+  const coverage = `local index coverage: ${stats.count} message(s), ${span}`;
+  if (!stats.count) {
+    return `${coverage}\nthe index has not been backfilled yet for this account — use search_deal_emails (live Gmail) instead.`;
+  }
+  if (!hits.length) {
+    return `${coverage}\nno local matches. Substring matching already applied — try fewer/shorter terms, or search_deal_emails (live Gmail) in case the mail predates the index.`;
+  }
+  const lines = hits.map(e => {
+    const preview = (e.bodyText || e.snippet).replace(/\s+/g, ' ').trim().slice(0, 300);
+    return `- id=${e.id} | thread=${e.threadId} | ${new Date(e.internalDate).toISOString()} | from: ${e.from} | subj: ${e.subject}` +
+      (preview ? `\n  body: ${preview}…[read_email for the rest]` : '') +
+      (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '');
+  });
+  return [coverage, `${hits.length} result(s), newest first:`, ...lines].join('\n');
+}
+
+/** Resolve the user's IANA timezone for date compilation (falls back to the app default). */
+async function userTz(handle: string): Promise<string> {
+  try {
+    const m = await getMemory(handle);
+    return (m?.prefs?.agent_tz as string | undefined) || DEFAULT_TZ;
+  } catch {
+    return DEFAULT_TZ;
+  }
 }
 
 export interface ToolOutcome {
@@ -294,24 +448,51 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         return { result: getGmailDocs(input.section ? String(input.section) : undefined) };
       }
       case 'search_deal_emails': {
-        const newerThanDays = input.newer_than_days ? Math.min(Math.max(Number(input.newer_than_days), 1), 730) : undefined;
-        const maxResults = input.max_results ? Math.min(Math.max(Number(input.max_results), 1), 25) : undefined;
-        const emails = await findDealEmails(task.agentHandle, {
-          address: input.address ? String(input.address) : undefined,
-          query: input.query ? String(input.query) : undefined,
-          clientName: input.client ? String(input.client) : undefined,
-          newerThanDays,
-          maxResults,
-        });
-        if (!emails.length) return { result: 'no matching emails found' };
-        // Include a body preview per hit: the answer usually lives in the text, and the model
-        // needs enough of it to pick which message to read_email in full.
-        return { result: emails.map(e => {
-          const preview = e.bodyText.replace(/\s+/g, ' ').trim().slice(0, 400);
-          return `- id=${e.id} | thread=${e.threadId} | ${e.date} | from: ${e.from} | subj: ${e.subject}` +
-            (preview ? `\n  body: ${preview}${e.bodyText.length > 400 ? ' …[read_email for the rest]' : ''}` : '') +
-            (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '');
-        }).join('\n') };
+        const nRaw = input.newer_than_days;
+        const n = nRaw === undefined || nRaw === null || nRaw === '' ? undefined : Number(nRaw);
+        const spec: EmailSearchSpec = {
+          address: optStr(input.address),
+          query: optStr(input.query),
+          queries: asStringArray(input.queries),
+          client: optStr(input.client),
+          from: optStr(input.from),
+          to: optStr(input.to),
+          subject: optStr(input.subject),
+          phrase: optStr(input.phrase),
+          terms: asStringArray(input.terms),
+          filename: optStr(input.filename),
+          hasAttachment: input.has_attachment === true,
+          after: optStr(input.after),
+          before: optStr(input.before),
+          newerThanDays: n !== undefined && Number.isFinite(n) ? Math.max(0, n) : undefined,
+          includeSpamTrash: input.include_spam_trash === true,
+          maxResults: input.max_results ? Math.min(Math.max(Number(input.max_results), 1), 50) : undefined,
+          pageToken: optStr(input.page_token),
+          timezone: await userTz(task.agentHandle),
+        };
+        const res = await searchEmails(task.agentHandle, spec);
+        return { result: renderGmailSearch(res) };
+      }
+      case 'search_inbox_local': {
+        const tz = await userTz(task.agentHandle);
+        const after = optStr(input.after);
+        const before = optStr(input.before);
+        const afterMs = after ? dateTimeInZone(after.replace(/\//g, '-'), { hour: 0 }, tz) : NaN;
+        const beforeMs = before ? dateTimeInZone(before.replace(/\//g, '-'), { hour: 0 }, tz) : NaN;
+        const [hits, stats] = await Promise.all([
+          searchEmailIndex(task.agentHandle, {
+            text: optStr(input.text),
+            from: optStr(input.from),
+            to: optStr(input.to),
+            subject: optStr(input.subject),
+            afterMs: Number.isNaN(afterMs) ? undefined : afterMs,
+            beforeMs: Number.isNaN(beforeMs) ? undefined : beforeMs,
+            hasAttachment: input.has_attachment === true,
+            limit: input.limit ? Math.min(Math.max(Number(input.limit), 1), 50) : undefined,
+          }),
+          emailIndexStats(task.agentHandle),
+        ]);
+        return { result: renderLocalSearch(hits, stats) };
       }
       case 'read_email': {
         const threadId = input.thread_id ? String(input.thread_id) : '';

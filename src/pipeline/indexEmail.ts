@@ -16,6 +16,7 @@ import { extractContractFacts, persistFactsForDeal, type ContractFacts } from '.
 import { resolveOrCreateDeal } from './resolveDeal.js';
 import { updateDeal } from '../db/repositories/deals.js';
 import { contractFactsExistForSource } from '../db/repositories/contractFacts.js';
+import { upsertEmails, emailIndexStats } from '../db/repositories/emails.js';
 import type { DealEmail, AttachmentRef } from '../services/gmail.js';
 
 export type IndexMode = 'inline' | 'deferred' | 'off';
@@ -179,6 +180,8 @@ export async function backfillIndexForHandle(
   const { fetchInboxForBackfill } = await import('../services/gmail.js');
   const emails = await fetchInboxForBackfill(handle, { newerThanDays: opts.newerThanDays ?? 365, maxResults: opts.maxResults ?? 400 });
   emails.sort((a, b) => a.internalDate - b.internalDate); // oldest→newest so newest activity wins
+  // These messages are already fetched in full — feed the search index for free (never on dry runs).
+  if (!opts.dryRun && emails.length) void upsertEmails(handle, emails);
   const budget = { extractions: opts.maxExtractions ?? 60 };
   const dealIds = new Set<string>();
   let extracted = 0;
@@ -196,4 +199,35 @@ export async function backfillIndexForHandle(
     if (r.skipped) skipped[r.skipped] = (skipped[r.skipped] ?? 0) + 1;
   }
   return { scanned: emails.length, dealsTouched: dealIds.size, extracted, skipped };
+}
+
+// ── mail SEARCH index (the emails table Ops queries via search_inbox_local) ──
+// Distinct from the deal index above: no LLM extraction, no deal rows — just every message's
+// text/headers persisted so retrieval is substring-capable, deterministic, and quota-free.
+
+/** Search-index backfill: broad fetch (inbox + sent + archive), paced, upserted. */
+export async function backfillEmailSearchIndex(
+  handle: string,
+  opts: { newerThanDays?: number; maxResults?: number } = {},
+): Promise<{ indexed: number }> {
+  const { fetchAllMailForIndex } = await import('../services/gmail.js');
+  const emails = await fetchAllMailForIndex(handle, opts);
+  await upsertEmails(handle, emails);
+  console.log(`[index] search-index backfill for ${handle}: ${emails.length} messages indexed`);
+  return { indexed: emails.length };
+}
+
+/**
+ * Ensure the search index exists for a handle: backfill only when it's empty (one cheap count
+ * on every other call). Runs at boot for every connected handle and after a fresh connect.
+ */
+export async function ensureEmailSearchIndex(handle: string): Promise<void> {
+  if ((process.env.EMAIL_SEARCH_INDEX || '').toLowerCase() === 'off') return;
+  try {
+    const stats = await emailIndexStats(handle);
+    if (stats.count > 0) return;
+    await backfillEmailSearchIndex(handle);
+  } catch (err) {
+    console.error(`[index] search-index ensure failed for ${handle}`, err);
+  }
 }

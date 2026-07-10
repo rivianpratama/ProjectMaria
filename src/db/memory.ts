@@ -7,6 +7,7 @@ import type {
   Automation, GmailToken, OAuthState, Workflow,
 } from './types.js';
 import type { AgentMemory } from './repositories/memory.js';
+import type { IndexedEmail } from './repositories/emails.js';
 
 export const mem = {
   // chatId -> messages (also tracks lastActive for TTL emulation)
@@ -27,4 +28,6 @@ export const mem = {
   // Linq message_id -> the bubble Maria sent, so an inbound reply_to can be resolved
   // back to the text she said. `at` drives TTL emulation.
   sentMessages: new Map<string, { chatId: string; content: string; at: number }>(),
+  // handle -> (gmail message id -> indexed email). The local mail search index.
+  emails: new Map<string, Map<string, IndexedEmail>>(),
 };

@@ -39,7 +39,13 @@ async function main() {
   const r = await backfillIndexForHandle(handle, chatId, { dryRun, maxExtractions, newerThanDays, useCache: true });
   console.log(`\nScanned ${r.scanned} emails · ${r.dealsTouched} deals touched · ${r.extracted} PDFs extracted`);
   if (Object.keys(r.skipped).length) console.log(`Skipped: ${JSON.stringify(r.skipped)}`);
-  if (dryRun) console.log('(dry run — nothing was written)');
+  if (dryRun) { console.log('(dry run — nothing was written)'); return; }
+
+  // Also (re)fill the mail SEARCH index (the emails table search_inbox_local reads) — broad
+  // fetch covering inbox+sent+archive, no LLM cost, paced against the Gmail quota budget.
+  const { backfillEmailSearchIndex } = await import('../src/pipeline/indexEmail.js');
+  const s = await backfillEmailSearchIndex(handle, { newerThanDays: Math.max(newerThanDays, 730) });
+  console.log(`Search index: ${s.indexed} messages indexed`);
 }
 
 main().catch(err => { console.error(err); process.exit(1); });

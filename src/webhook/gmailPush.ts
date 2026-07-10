@@ -7,7 +7,7 @@
 import { Router } from 'express';
 import { findHandleByGoogleEmail } from '../db/repositories/tokens.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
-import { getMemory } from '../db/repositories/memory.js';
+import { getMemory, setPreference } from '../db/repositories/memory.js';
 import { judgeNewEmailsForHandle } from '../pipeline/emailJudge.js';
 
 export interface GmailPushDeps {
@@ -72,7 +72,9 @@ export function createGmailPushRouter(deps: GmailPushDeps): Router {
       try {
         const handle = await resolveHandle(emailAddress!);
         if (!handle) { console.warn(`[gmail-push] no connected handle for ${emailAddress}`); return; }
-        await judgeNewEmailsForHandle(handle, deps.sendFollowUp);
+        // Liveness stamp for the watch-staleness watchdog (backstop compares against this).
+        void setPreference(handle, 'gmail_last_push_at', Date.now()).catch(() => {});
+        await judgeNewEmailsForHandle(handle, deps.sendFollowUp, { trigger: 'push' });
       } catch (err) {
         console.error('[gmail-push] judging notification failed', err);
       }

@@ -15,7 +15,7 @@ import { startWatchForHandle, startWatchRenewal } from './pipeline/gmailWatch.js
 import { createGmailPushRouter } from './webhook/gmailPush.js';
 import { ensureChatId, getMemory } from './db/repositories/memory.js';
 import { listConnectedHandles } from './db/repositories/tokens.js';
-import { backfillIndexForHandle, indexMode } from './pipeline/indexEmail.js';
+import { backfillIndexForHandle, indexMode, ensureEmailSearchIndex } from './pipeline/indexEmail.js';
 import { markOpsStart } from './state/opsCoordination.js';
 import { withChatLock } from './state/sendQueue.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
@@ -698,6 +698,9 @@ app.use(createOAuthRouter({
           .catch(err => console.error('[index] connect backfill failed', err));
       }
       await startWatchForHandle(handle);
+      // Populate the mail SEARCH index (broad: inbox+sent+archive) so search_inbox_local
+      // covers their history from day one. Paced internally; runs only while empty.
+      await ensureEmailSearchIndex(handle);
     })().catch(err => console.error('[main] post-connect email setup failed', err));
   },
 }));
@@ -754,6 +757,15 @@ app.listen(PORT, () => {
       }
     })();
   }
+
+  // Mail SEARCH index self-heal: for every connected handle, backfill the emails table when
+  // it's empty (one cheap count otherwise). Independent of EMAIL_BACKFILL_ON_BOOT — the search
+  // index has no LLM cost, and Ops retrieval reliability depends on it existing.
+  void (async () => {
+    for (const handle of await listConnectedHandles()) {
+      await ensureEmailSearchIndex(handle).catch(err => console.error(`[index] search-index boot check failed for ${handle}`, err));
+    }
+  })();
 
   console.log(`
 ╔═══════════════════════════════════════════════════════╗

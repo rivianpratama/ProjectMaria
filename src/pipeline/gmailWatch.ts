@@ -6,6 +6,7 @@
 import { watchMailbox, stopWatch } from '../services/gmail.js';
 import { getMemory, setPreference, setPreferences } from '../db/repositories/memory.js';
 import { listConnectedHandles, getGmailToken, revokeGmailToken } from '../db/repositories/tokens.js';
+import { clearEmailIndex } from '../db/repositories/emails.js';
 import { GmailReauthRequired, revokeGoogleGrant } from '../oauth/google.js';
 
 const RENEWAL_INTERVAL_MS = Number(process.env.GMAIL_WATCH_RENEWAL_MS || 24 * 60 * 60 * 1000);
@@ -78,7 +79,11 @@ export async function disconnectGmail(handle: string): Promise<DisconnectResult>
     email_ingested: null,
     surfaced_email_ids: null,
     pending_email_contexts: null,
+    gmail_last_push_at: null,
+    gmail_watch_reset_at: null,
   });
+  // 5. Drop the local mail search index — a logout must leave no mail content behind.
+  await clearEmailIndex(handle);
   console.log(`[watch] disconnected Gmail for ${handle}`);
   return { wasConnected: true };
 }
