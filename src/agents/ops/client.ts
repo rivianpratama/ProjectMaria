@@ -9,7 +9,7 @@ import type { LlmMessage, LlmRole } from '../../llm/types.js';
 
 // Room for real multi-source chains (docs -> search -> read -> extract -> cross-check) now that
 // kinds carry wider toolsets; the final no-tools summary turn still backstops step exhaustion.
-const MAX_STEPS = 16;
+const MAX_STEPS = 8;
 
 /** Compact a tool call's args for the debrief ledger (the escalation prompt shows what was tried). */
 function summarizeArgs(input: Record<string, unknown>): string {
