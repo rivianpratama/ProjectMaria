@@ -1,11 +1,13 @@
 // General attachment intelligence: open ANY Gmail attachment a model lane can ingest and answer
-// a question about it. PDFs, images, and text-based files run on the Ops lane (native document /
-// image input + inlined text). Office files (docx/xlsx/pptx/odt/ods/odp) are converted to plain
-// text server-side (officeparser) and inlined the same way. Audio/video can't enter the Ops
-// models, so they route to the ops_mm role — Ops's own native-media lane (a file-native model on
-// OpenRouter, tuned independently from the MM agent). Formats no lane can open (legacy
-// .doc/.xls, archives, executables) fail honestly with a reason the agent can relay — never a
-// hallucinated "read".
+// a question about it. The STRONG Ops model reads everything it accepts natively — PDFs (via
+// OpenRouter's server-side file-parser plugin), inlined text, office files converted to text
+// server-side (officeparser), and images (contract photos deserve the stronger reasoning). For
+// images, ops_mm — Ops's own multimodal lane (a file-native model on OpenRouter, tuned
+// independently from the MM agent) — is the BACKUP when the primary read fails or denies the
+// image reached it (gpt-5.6 endpoints drop degenerate images and then deny receipt; see
+// roleForAttachment/backupRoleForAttachment). Audio/video can't enter the Ops models at all, so
+// they go straight to ops_mm. Formats no lane can open (legacy .doc/.xls, archives, executables)
+// fail honestly with a reason the agent can relay — never a hallucinated "read".
 import { parseOfficeAsync } from 'officeparser';
 import { callLLM } from '../llm/callLLM.js';
 import { getAttachment } from './gmail.js';
@@ -124,12 +126,44 @@ export interface ReadAttachmentResult {
   warning?: string;
 }
 
-function buildPrompt(kindNoun: string, question: string, filename?: string): string {
+/** Which model lane opens this attachment kind FIRST. The strong Ops model reads everything it
+ *  accepts natively: PDFs (OpenRouter's file-parser plugin extracts them server-side), inlined
+ *  text/office, and IMAGES — gpt-5.6-* takes image input, and contract photos deserve the stronger
+ *  reasoning. Audio/video are the only kinds Ops models cannot take at all, so they go straight to
+ *  ops_mm, the dedicated multimodal lane. Exported for tests. */
+export function roleForAttachment(kind: Exclude<AttachmentKind['kind'], 'unsupported'>): LlmRole {
+  return kind === 'audio' || kind === 'video' ? 'ops_mm' : 'ops';
+}
+
+/** Backup lane when the primary read FAILS (throws, comes back empty, or denies receiving the
+ *  file). Only images have one: live probing showed gpt-5.6 endpoints silently DROP degenerate
+ *  images (the demo corpus's 1×1 stub) and then deny any image arrived — ops_mm (gemini-flash)
+ *  given the same bytes describes exactly what it sees ("a blank white square"). Strong model
+ *  first, honest reader as the net. Exported for tests. */
+export function backupRoleForAttachment(kind: Exclude<AttachmentKind['kind'], 'unsupported'>): LlmRole | null {
+  return kind === 'image' ? 'ops_mm' : null;
+}
+
+/** Sentinel the image prompt asks the model to emit when NO image actually reached it (vs. an
+ *  image it can see but can't answer from). This is what makes the backup retry detectable: the
+ *  observed failure mode is a polite denial in prose — a successful API call — not an error. */
+export const NO_IMAGE_SENTINEL = 'NO_IMAGE_RECEIVED';
+
+/** True when the reply is the sentinel (allow trailing punctuation/whitespace, disallow it buried
+ *  inside a real answer — the instruction says "exactly, nothing else"). Exported for tests. */
+export function isImageDenial(text: string): boolean {
+  return text.trim().startsWith(NO_IMAGE_SENTINEL);
+}
+
+function buildPrompt(kindNoun: string, question: string, filename?: string, imageGuard = false): string {
   return [
     `You are examining an emailed ${kindNoun}${filename ? ` (filename "${filename}")` : ''} for a licensed real-estate agent.`,
     `Task: ${question.trim() || 'Describe what this is and its key facts.'}`,
     'Start by stating what this actually is (its own title/heading/subject), then answer from what is literally in it.',
     'Quote exact dates, amounts, and names verbatim. If the requested information is not present, say so explicitly — never infer or fill gaps. This is read-only intelligence, never legal advice.',
+    // Turns the "image never reached the model" case into a machine-readable signal so the caller
+    // can retry on the backup lane instead of relaying a confusing "re-upload it" to the agent.
+    ...(imageGuard ? [`If no image is actually attached or visible to you in this message, reply with exactly "${NO_IMAGE_SENTINEL}" and nothing else. Never describe or infer from the filename alone.`] : []),
   ].join('\n');
 }
 
@@ -159,7 +193,18 @@ export async function readEmailAttachment(args: {
     console.error('[attachments] fetch failed', err);
     return { status: 'error', answer: null, warning: 'could not fetch attachment (the attachment id may be stale — re-run the email search and use the fresh id)' };
   }
+  return readAttachmentBuffer(buffer, args);
+}
 
+/** The post-fetch half of readEmailAttachment: classify the bytes, build the lane request, run the
+ *  primary read, and — for images — retry once on the backup lane when the primary throws, returns
+ *  nothing, or emits the no-image sentinel. Split from the Gmail fetch so it can be exercised
+ *  directly with raw bytes (tests, probes). `llm` is injectable for tests. */
+export async function readAttachmentBuffer(
+  buffer: Buffer,
+  args: { question: string; filename?: string; mimeType?: string; handle?: string; chatId?: string; taskId?: string },
+  llm: typeof callLLM = callLLM,
+): Promise<ReadAttachmentResult> {
   const detected = detectAttachmentKind(buffer, args.mimeType, args.filename);
   if (detected.kind === 'unsupported') {
     return { status: 'unsupported', answer: null, warning: detected.reason };
@@ -170,9 +215,7 @@ export async function readEmailAttachment(args: {
     return { status: 'too_large', answer: null, warning: 'attachment exceeds the size limit for inline reading' };
   }
 
-  // Ops lane for anything its models ingest natively (plus office files converted to text
-  // server-side); the ops_mm native-media lane for audio/video, which no Ops model accepts.
-  let role: LlmRole = 'ops';
+  const role = roleForAttachment(detected.kind);
   const content: LlmContentBlock[] = [];
   let kindNoun = 'document';
   switch (detected.kind) {
@@ -186,12 +229,10 @@ export async function readEmailAttachment(args: {
       break;
     case 'audio':
       kindNoun = 'audio recording';
-      role = 'ops_mm';
       content.push({ type: 'audio', mimeType: detected.mimeType, data: buffer.toString('base64'), format: formatFromMime(detected.mimeType) });
       break;
     case 'video':
       kindNoun = 'video';
-      role = 'ops_mm';
       content.push({ type: 'video', mimeType: detected.mimeType, data: buffer.toString('base64') });
       break;
     case 'office': {
@@ -222,18 +263,42 @@ export async function readEmailAttachment(args: {
       break;
     }
   }
-  content.push({ type: 'text', text: buildPrompt(kindNoun, args.question, args.filename) });
+  const imageGuard = detected.kind === 'image';
+  content.push({ type: 'text', text: buildPrompt(kindNoun, args.question, args.filename, imageGuard) });
 
-  try {
-    const res = await callLLM({
-      role,
+  const attempt = async (lane: LlmRole, label: string): Promise<string | null> => {
+    const res = await llm({
+      role: lane,
       messages: [{ role: 'user', content }],
-      trace: { handle: args.handle, chatId: args.chatId, taskId: args.taskId, label: 'ops:read_attachment' },
+      trace: { handle: args.handle, chatId: args.chatId, taskId: args.taskId, label },
     });
-    if (!res.text?.trim()) return { status: 'error', answer: null, warning: 'model returned no text' };
-    return { status: 'ok', answer: res.text.trim() };
+    return res.text?.trim() || null;
+  };
+
+  const backup = backupRoleForAttachment(detected.kind);
+  try {
+    const answer = await attempt(role, 'ops:read_attachment');
+    // Primary succeeded and (for images) actually saw the file → done.
+    if (answer && !(imageGuard && isImageDenial(answer))) return { status: 'ok', answer };
+    if (!backup) {
+      return answer
+        ? { status: 'error', answer: null, warning: 'the model reported the file did not reach it — the attachment may be corrupt' }
+        : { status: 'error', answer: null, warning: 'model returned no text' };
+    }
+    console.warn(`[attachments] primary ${role} read ${answer ? 'denied seeing the image' : 'returned no text'} — retrying on ${backup}`);
   } catch (err) {
     console.error('[attachments] read failed', err);
+    if (!backup) return { status: 'error', answer: null, warning: 'could not read the attachment' };
+    console.warn(`[attachments] primary ${role} read threw — retrying on ${backup}`);
+  }
+
+  // Backup lane (images only): the multimodal reader gets the same request verbatim.
+  try {
+    const answer = await attempt(backup!, 'ops:read_attachment:backup');
+    if (answer && !isImageDenial(answer)) return { status: 'ok', answer };
+    return { status: 'error', answer: null, warning: 'could not read the image on either lane — it may be blank or corrupt; ask the sender for a proper scan' };
+  } catch (err) {
+    console.error('[attachments] backup read failed', err);
     return { status: 'error', answer: null, warning: 'could not read the attachment' };
   }
 }

@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectAttachmentKind } from './attachments.js';
+import {
+  detectAttachmentKind, roleForAttachment, backupRoleForAttachment,
+  readAttachmentBuffer, isImageDenial, NO_IMAGE_SENTINEL,
+} from './attachments.js';
+import type { LlmRequest, LlmResult } from '../llm/types.js';
 
 // The classifier is what decides whether an attachment reaches a model at all, and via which
 // lane. Content magic must win over Gmail's reported mime (which routinely lies — PDFs arrive
@@ -77,4 +81,100 @@ test('plain zip archives and legacy OLE Office files are refused honestly', () =
 test('binary junk is unsupported, not silently misread as text', () => {
   const junk = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x00, 0x10, 0x80]);
   assert.equal(detectAttachmentKind(junk, 'application/octet-stream', 'blob.bin').kind, 'unsupported');
+});
+
+// Lane routing: the STRONG Ops model reads first wherever it can (pdf/text/office/image);
+// audio/video can't enter Ops models at all so they go straight to ops_mm. For images, ops_mm is
+// the BACKUP: gpt-5.6 endpoints read normal photos fine but silently DROP degenerate ones (the
+// demo corpus's 1×1 stub) and then deny any image arrived — the backup lane (gemini) instead
+// honestly describes what it sees ("a blank white square").
+test('primary lanes: audio/video → ops_mm; image/pdf/text/office → ops (strong model first)', () => {
+  assert.equal(roleForAttachment('image'), 'ops');
+  assert.equal(roleForAttachment('audio'), 'ops_mm');
+  assert.equal(roleForAttachment('video'), 'ops_mm');
+  assert.equal(roleForAttachment('pdf'), 'ops');
+  assert.equal(roleForAttachment('text'), 'ops');
+  assert.equal(roleForAttachment('office'), 'ops');
+});
+
+test('backup lane exists ONLY for images', () => {
+  assert.equal(backupRoleForAttachment('image'), 'ops_mm');
+  assert.equal(backupRoleForAttachment('audio'), null);
+  assert.equal(backupRoleForAttachment('video'), null);
+  assert.equal(backupRoleForAttachment('pdf'), null);
+  assert.equal(backupRoleForAttachment('text'), null);
+  assert.equal(backupRoleForAttachment('office'), null);
+});
+
+test('isImageDenial matches the sentinel (with trailing noise) but never a real answer', () => {
+  assert.equal(isImageDenial(NO_IMAGE_SENTINEL), true);
+  assert.equal(isImageDenial(`  ${NO_IMAGE_SENTINEL}.`), true);
+  assert.equal(isImageDenial('This is a photo of a signed addendum for 789 Birch Lane.'), false);
+  assert.equal(isImageDenial(`The page mentions ${NO_IMAGE_SENTINEL} as a term.`), false);
+});
+
+// ── readAttachmentBuffer primary→backup orchestration (injected llm; no network) ───────────────
+
+const PNG_1PX = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); // magic only — detect() needs no more
+const llmResult = (text: string | null): LlmResult =>
+  ({ text, toolCalls: [], stopReason: 'end_turn', provider: 'openrouter', model: 'test' });
+
+function scriptedLlm(script: Array<{ expectRole: string; reply: string | null | Error }>) {
+  const calls: Array<{ role: string; label?: string }> = [];
+  const llm = async (req: LlmRequest): Promise<LlmResult> => {
+    const step = script.shift();
+    if (!step) throw new Error('unexpected extra llm call');
+    calls.push({ role: req.role, label: req.trace?.label });
+    assert.equal(req.role, step.expectRole);
+    if (step.reply instanceof Error) throw step.reply;
+    return llmResult(step.reply);
+  };
+  return { llm, calls };
+}
+
+test('image read: primary ops answer is returned; backup is never called', async () => {
+  const { llm, calls } = scriptedLlm([{ expectRole: 'ops', reply: 'A signed addendum for 789 Birch Lane.' }]);
+  const res = await readAttachmentBuffer(PNG_1PX, { question: 'what is this?', filename: 'p.png' }, llm);
+  assert.equal(res.status, 'ok');
+  assert.match(res.answer ?? '', /Birch/);
+  assert.equal(calls.length, 1);
+});
+
+test('image read: primary denial sentinel → retried on ops_mm, backup answer wins', async () => {
+  const { llm, calls } = scriptedLlm([
+    { expectRole: 'ops', reply: `${NO_IMAGE_SENTINEL}` },
+    { expectRole: 'ops_mm', reply: 'A completely blank white image.' },
+  ]);
+  const res = await readAttachmentBuffer(PNG_1PX, { question: 'what is this?' }, llm);
+  assert.equal(res.status, 'ok');
+  assert.match(res.answer ?? '', /blank/);
+  assert.deepEqual(calls.map(c => c.label), ['ops:read_attachment', 'ops:read_attachment:backup']);
+});
+
+test('image read: primary throw → backup still answers', async () => {
+  const { llm } = scriptedLlm([
+    { expectRole: 'ops', reply: new Error('provider 500') },
+    { expectRole: 'ops_mm', reply: 'A photo of a porch.' },
+  ]);
+  const res = await readAttachmentBuffer(PNG_1PX, { question: 'what?' }, llm);
+  assert.equal(res.status, 'ok');
+  assert.match(res.answer ?? '', /porch/);
+});
+
+test('image read: both lanes deny → honest error, never a fake read', async () => {
+  const { llm } = scriptedLlm([
+    { expectRole: 'ops', reply: NO_IMAGE_SENTINEL },
+    { expectRole: 'ops_mm', reply: NO_IMAGE_SENTINEL },
+  ]);
+  const res = await readAttachmentBuffer(PNG_1PX, { question: 'what?' }, llm);
+  assert.equal(res.status, 'error');
+  assert.equal(res.answer, null);
+  assert.match(res.warning ?? '', /blank or corrupt/);
+});
+
+test('text read has no backup: an empty reply is an error, with one single call', async () => {
+  const { llm, calls } = scriptedLlm([{ expectRole: 'ops', reply: null }]);
+  const res = await readAttachmentBuffer(Buffer.from('hello world'), { question: 'what?', filename: 'x.txt' }, llm);
+  assert.equal(res.status, 'error');
+  assert.equal(calls.length, 1);
 });
