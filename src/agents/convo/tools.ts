@@ -2,7 +2,7 @@ import type { LlmToolDef } from '../../llm/types.js';
 
 export const REACTION_TOOL: LlmToolDef = {
   name: 'send_reaction',
-  description: "React to the user's message with a tapback or any emoji. Text responses are preferred; reactions are supplementary.",
+  description: "React to the user's latest message with a tapback or any emoji. Supplementary to a real answer — but when their message asks nothing and everything in it is already settled ground, a reaction ALONE (this tool + \"bubbles\":[]) is a complete, human reply. Never reaction-only when they actually asked something.",
   inputSchema: {
     type: 'object',
     properties: {
