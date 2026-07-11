@@ -115,7 +115,10 @@ export async function buildContextBlock(handle: string): Promise<string> {
   const rr = prefs.recent_research as RecentResearch | undefined;
   if (rr?.summary && typeof rr.at === 'number' && Date.now() - rr.at <= RECENT_RESEARCH_TTL_MS) {
     const summary = String(rr.summary).slice(0, RECENT_RESEARCH_MAX_CHARS);
-    parts.push(`## Recent research (you just pulled this, reuse it for follow-ups)\nthey asked: "${rr.request ?? ''}"\n${summary}`);
+    // Framed as answer-what-they-ASK, never "re-deliver": the delivered parts are already on the
+    // user's screen (settled ground), and an ack/comment after delivery must get a beat, not a
+    // re-statement of this block in fresh words (the §7.8 re-assert failure).
+    parts.push(`## Recent research (you already delivered the answer from this — it's on their screen)\nthey asked: "${rr.request ?? ''}"\n${summary}\nUse this ONLY to answer a NEW question they actually ask about it. Never re-deliver or re-summarize what you already told them — that part is settled ground.`);
   }
 
   // Pending clarification: you recently asked the agent a steering question because a look came

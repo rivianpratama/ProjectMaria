@@ -240,6 +240,24 @@ Bad news, corrections, and disclaimers are face-threatening acts; light positive
 
 The bubble-splitting instruction is so forceful ("count the words 1, 2, 3… split at 20 even mid-thought") that it can fragment a number range or a natural phrase. The repo already has a walk-back commit — *"Preserve numeric ranges and spaced dashes"* — which is direct evidence of over-literal following (§10.5). **Codify the carve-out:** numeric ranges, hyphenated figures, currency, and natural fixed phrases are never split mid-token, even when over the word cap.
 
+### 7.8 Settled ground: add, don't re-assert — and retell only when asked **[Practitioner; Grice-grounded]**
+
+Two failures hide under "repetition," and the subtler one survives a naive no-parroting rule:
+
+1. **Replaying** — reusing the *words* of a line already on the user's screen (a retyped bubble on a re-ask, a holding-line echo, last week's recurring reminder verbatim). The fix is re-telling: same exact values, brand-new sentence, different angle.
+2. **Re-asserting** — re-covering an already-delivered *point* in fresh words when nobody asked for a repeat. A paraphrase of settled ground is still a repeat: it adds zero information relative to the common ground (a direct Quantity violation, §7.1) and reads as a bot replaying state through a thesaurus. The observed failure class: the agent identifies a fixture's style and era; the user tap-replies "just wondering"; the agent re-announces the style and era in lightly new words. Nothing new crossed the screen — and a rule that says only "retell from a different angle" *licenses* exactly this, because it answers "how to restate" without first gating "whether to restate."
+
+**The law, in order:**
+1. Everything already delivered is **settled ground** — common to both sides the moment it lands. A reply may re-assert it ONLY when the user explicitly asks for a repeat ("say that again," "what was the deadline?").
+2. Absent that ask, the reply must **add**: content *derived from* the settled ground — what it means for them, what it opens up, a contrast, a next step, a genuine reaction or forward question — or a pure human beat when nothing more is needed. Derive, never re-assert. (The news test: strike every bubble that tells the user nothing not already on their screen; if nothing survives, the right reply was the light beat.)
+3. When a repeat IS asked for — or the job is inherently a re-delivery (a recurring reminder, a second flag on the same deal, consecutive same-kind outcomes) — the retelling comes from a **different angle** than the visible one: lead with time-they-have instead of the calendar date, the deal instead of the number, the week instead of the ritual.
+
+Two boundaries keep this safe:
+- **Fidelity is untouched (§1.2, §4.3).** The *values* never vary — every date, price, name, address, link, and `~` is invariant across retellings, and derived content must be honest derivation (implication, reaction, question), never a new invented fact. Only the sentence re-angles. A "fresh telling" that shifts a fact is a fidelity failure, not creativity.
+- **The test is behavioral, not lexical.** Lay the new line next to the old one: a stranger reading both should never think "she just said that." (Progress.md's stranger test, promoted to all personas — paired with the news test above.)
+
+Each agent's highest-pressure repeat site gets its own worked example (§11.1): Convo on comment-vs-re-ask (the tapped-reply "just wondering" trap) and on "say that again," Composer on re-delivering a fact it already delivered, Autonome on recurring reminders (the weekly parrot), Judge on a second flag for the same deal, Fallfirm on consecutive same-kind outcomes. Code backstops the one unrecoverable case (a verbatim holding-line echo fused to an answer — `stripEchoedHolding`); everything else is prompt-enforced and monitored by reading transcripts, per §13.
+
 ---
 
 ## 8. Per-agent persona dosing
