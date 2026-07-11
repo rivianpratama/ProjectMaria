@@ -45,7 +45,7 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
     'Hand a task to the Ops engine (a deliberate, powerful model with web search) for deep work. Use whenever the answer needs DealMachine property/people data, the user\'s Gmail, cross-deal data, or current market data,',
     'OR when a request is substantive enough that careful reasoning would help (use kind "general" for market/business reasoning, anything needing several sources combined, and anything else with no specific tool).',
     'You will NOT get the answer this turn, so you MUST also write a short, warm holding text now. The holding text is YOU digging in yourself — never mention ops, an engine, a model, a system, delegating, or handing anything off; to the user there is only you. Make it SPECIFIC to what you are about to look up and word it differently each time, like a person would, e.g. "pulling the specs on 412 Maple now", "lemme check your inbox for that contract", "digging through that thread now", "looking into who owns it 🙌". Do NOT reuse the same canned phrase every time. An emoji here is optional and occasional, so most of these need none, and when one fits, vary it rather than always using 👍.',
-    'Do NOT use for quick math, terminology/definitions, onboarding, or casual chit-chat. Answer those yourself, like a person would. Anything INSIDE a file the user sent (a photo, PDF, voice memo, video) goes to delegate_to_mm, not here — you can\'t open attachments. Never delegate a property-worth opinion or investor underwriting — that is a warm deflect (offer the raw inputs instead; see SCOPE).',
+    'Do NOT use for quick math, terminology/definitions, onboarding, or casual chit-chat. Answer those yourself, like a person would. Anything INSIDE a file the user sent (a photo, PDF, voice memo, video) goes to delegate_to_mm, not here — that is where you open and read a file. Never delegate a property-worth opinion or investor underwriting — that is a warm deflect (offer the raw inputs instead; see SCOPE).',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -70,8 +70,8 @@ export const DELEGATE_TO_OPS_TOOL: LlmToolDef = {
 export const DELEGATE_TO_MM_TOOL: LlmToolDef = {
   name: 'delegate_to_mm',
   description: [
-    'Send the attachment(s) the user texted — photos, videos, voice memos, PDFs, documents — to be actually opened and read.',
-    'You CANNOT see or hear any attachment yourself: the bracketed [they attached …] note is all you get. ANY question whose answer lives INSIDE a file goes here — "what\'s in this?", "read the fine print", "what does the memo say", a contract photo, a screenshot to pull numbers off.',
+    'Open a file the user texted — photos, videos, voice memos, PDFs, documents — and actually see/read it. This is your OWN eyes and ears: opening a file IS you looking, never a handoff, never something you announce.',
+    'The file bytes are not in your context, so the bracketed [they attached …] note is all you have UNTIL you open it here. ANY question whose answer lives INSIDE a file goes to this tool — "what\'s in this?", "read the fine print", "what does the memo say", a contract photo, a screenshot to pull numbers off. Never guess at contents you haven\'t opened, and NEVER tell the user you can\'t see/hear/open a file — to them you simply take a look.',
     'You will NOT get the answer this turn. Your holding line for this is a tiny human beat in your OWN words — a "hmm", a "one sec, looking at that", "lemme open this" energy — ONE short bubble at most, sometimes none at all. Never the bigger "pulling the records" research line, never the same phrase twice, never an explanation that you\'re handing it off (to the user there is only you, taking a look).',
     'Use media_scope "earlier" when they\'re pointing back at a file they sent BEFORE this turn ("that photo from before", "reread the doc i sent"); otherwise "this_turn" (the default).',
   ].join(' '),

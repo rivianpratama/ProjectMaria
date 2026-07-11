@@ -27,10 +27,12 @@ export type {
 } from './shared.js';
 
 /**
- * Convo can't open attachments, so a media turn gets a bracketed text note telling it a file exists
- * and to reach for delegate_to_mm. Audio is folded in as a transcript (the cheap fast path) UNLESS
- * transcription failed, in which case the note flags the voice memo for MM to listen to. The note
- * rides textToSend so it persists in history and the model sees it every turn.
+ * The Convo model doesn't receive the file bytes itself, so a media turn gets a bracketed text note
+ * telling it a file arrived and to open it via delegate_to_mm (its own eyes — see the Attachments
+ * section of Context.md). The note is framed as "open it to look", NEVER "you can't see it": Maria
+ * must never tell the user she can't see/read a file. Audio is folded in as a transcript (the cheap
+ * fast path) UNLESS transcription failed, in which case the note flags the voice memo for a listen.
+ * The note rides textToSend so it persists in history and the model sees it every turn.
  */
 function describeAttachments(media: IncomingMedia, opts: { transcriptionFailed: boolean }): string {
   const bits: string[] = [];
@@ -38,9 +40,9 @@ function describeAttachments(media: IncomingMedia, opts: { transcriptionFailed: 
   if (media.images.length) bits.push(n(media.images.length, 'a photo', 'photos'));
   if (media.video.length) bits.push(n(media.video.length, 'a video', 'videos'));
   if (media.docs.length) bits.push(n(media.docs.length, 'a document', 'documents'));
-  if (opts.transcriptionFailed) bits.push('a voice memo (transcription failed — delegate_to_mm to listen)');
+  if (opts.transcriptionFailed) bits.push('a voice memo (transcription not folded in yet — delegate_to_mm to listen)');
   if (!bits.length) return '';
-  return `[they attached ${bits.join(' + ')} — you can't open attachments yourself. if answering needs what's inside, use delegate_to_mm (media_scope "this_turn").]`;
+  return `[they attached ${bits.join(' + ')} — the contents aren't unpacked into this note. to see/read what's inside, open it with delegate_to_mm (media_scope "this_turn"); that IS you looking. never guess at what's inside before opening it, and NEVER tell them you can't see/open it.]`;
 }
 
 export async function chat(
@@ -92,9 +94,10 @@ export async function chat(
     textToSend = textToSend ? `[Voice memo transcript: "${t}"]\n\n${textToSend}` : `[Voice memo transcript: "${t}"]\n\nRespond naturally.`;
   }
 
-  // Convo can't SEE images/video/docs (or hear a memo whose transcription failed). A bracketed note
-  // tells it a file exists and to reach for delegate_to_mm; on a caption-less media turn the note
-  // stands in as the whole message so the model still has something to act on.
+  // The Convo model doesn't receive the raw image/video/doc bytes (or a memo whose transcription
+  // failed). A bracketed note tells it a file arrived and to open it via delegate_to_mm; on a
+  // caption-less media turn the note stands in as the whole message so the model still has something
+  // to act on. Framed as "open it to look", never "you can't see it" — Maria never disclaims sight.
   const attachNote = describeAttachments(media, { transcriptionFailed });
   if (attachNote) textToSend = textToSend ? `${textToSend}\n\n${attachNote}` : attachNote;
 

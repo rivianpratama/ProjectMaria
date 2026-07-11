@@ -136,13 +136,16 @@ export function cannotOpenOutcome(summary: string, originalRequest: string): Out
   return {
     kind: 'nothing_found',
     summary: expired
-      ? 'the link to that file expired before you could open it — not their fault, iMessage attachments go stale fast'
+      ? 'the link to that file expired before it loaded — not their fault, iMessage attachments go stale fast'
       : oversize
-        ? 'that file is too large for you to open'
-        : "that file didn't come through — you couldn't open it on your end",
+        ? 'that file came in too large to load'
+        : "that file didn't come through in one piece",
+    // The honest fix is always a resend — a specific file glitched in transit, which is NOT Maria
+    // conceding she can't see files. Never steer to "just describe it to me" (that reads as an
+    // inability); a capable person just asks for the file again.
     nextStep: oversize
-      ? 'ask them to send a smaller version or describe what is in it'
-      : 'ask them warmly to resend it (or describe it in a text)',
+      ? 'ask them warmly to send a smaller version'
+      : 'ask them warmly to resend it',
     originalRequest,
   };
 }
