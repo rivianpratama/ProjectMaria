@@ -9,9 +9,10 @@ import {
 } from '../db/repositories/automations.js';
 import { nextRunAt } from './cron.js';
 import { inQuietHours } from './zonedTime.js';
-import { runAutonomeJob } from '../agents/autonome/client.js';
+import { prepareAutonomeJob } from '../agents/autonome/client.js';
 
-type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean }) => Promise<void>;
+// The mouth contract (state/mouth.ts): content may be a voicer thunk run under the per-chat lock.
+type SendFollowUp = (chatId: string, content: string | (() => Promise<string | null>), opts?: { record?: boolean }) => Promise<unknown>;
 
 const INTERVAL_MS = Number(process.env.AUTONOME_INTERVAL_MS || 60_000);
 const BATCH = Number(process.env.AUTONOME_BATCH || 10);
@@ -41,8 +42,12 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
       // At-least-once: we mark the row done/rescheduled only AFTER the send. A crash
       // in the gap re-fires it after the lease lapses. That's the deliberate choice —
       // for reminders an occasional duplicate beats a silent miss.
-      const text = await runAutonomeJob(a);
-      if (text) await sendFollowUp(a.chatId, text, { record: true });
+      // Two-phase through the mouth: the (possibly minutes-long) Ops leg runs HERE, outside any
+      // lock; the history-reading VOICE runs inside the per-chat lock via the thunk, so the
+      // reach-out blends into the thread exactly as it is when it actually speaks — it can never
+      // barge in voiced against a moment that a queued reply has already moved past.
+      const { voice } = await prepareAutonomeJob(a);
+      await sendFollowUp(a.chatId, voice, { record: true });
 
       if (a.scheduleKind === 'cron' && a.cron) {
         await rescheduleAutomation(a, nextRunAt(a.cron, a.timezone, new Date()));

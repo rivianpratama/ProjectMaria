@@ -36,7 +36,12 @@ function makeDeps(runResult: boolean | Error): {
   const followUps: string[] = [];
   const deferredRuns: DeferredTask[] = [];
   const deps: OAuthRouterDeps = {
-    sendFollowUp: async (_chatId, text) => { followUps.push(text); },
+    // Mouth-faithful mock: a voicer thunk is resolved (as the real mouth does under the chat lock)
+    // and an empty result is a drop, never a recorded send.
+    sendFollowUp: async (_chatId, content) => {
+      const text = typeof content === 'function' ? await content() : content;
+      if (text) followUps.push(text);
+    },
     runDeferredTask: async (task) => {
       deferredRuns.push(task);
       if (runResult instanceof Error) throw runResult;

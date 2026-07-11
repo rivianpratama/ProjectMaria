@@ -26,7 +26,10 @@ const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60
 const SURFACED_RING = 100; // remember the last N surfaced/judged ids to dedupe duplicate pushes
 const PENDING_CONTEXTS = 5; // recent flagged emails kept for Convo to field the follow-up
 
-type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean; priority?: 'critical' }) => Promise<void>;
+// Return widened to unknown: the sender is the mouth (state/mouth.ts), which reports 'sent'/'dropped'.
+// The Judge's flags are pre-voiced strings — non-critical ones serialize through the per-chat lock
+// (never splitting a live reply); 'critical' (suspected fraud) keeps the documented lock bypass.
+type SendFollowUp = (chatId: string, text: string, opts?: { record?: boolean; priority?: 'critical' }) => Promise<unknown>;
 
 // Serialize runs per handle WITHIN this process so a Gmail push and the backstop poll (or two
 // pushes) can't both read the same watermark/dedupe-ring and double-surface the same email or

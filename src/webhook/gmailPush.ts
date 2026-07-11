@@ -11,7 +11,8 @@ import { getMemory, setPreference } from '../db/repositories/memory.js';
 import { judgeNewEmailsForHandle } from '../pipeline/emailJudge.js';
 
 export interface GmailPushDeps {
-  sendFollowUp: (chatId: string, text: string, opts?: { record?: boolean }) => Promise<void>;
+  // Return widened to unknown: the sender is the mouth (state/mouth.ts), which reports 'sent'/'dropped'.
+  sendFollowUp: (chatId: string, text: string, opts?: { record?: boolean }) => Promise<unknown>;
 }
 
 /**

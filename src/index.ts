@@ -18,6 +18,8 @@ import { listConnectedHandles } from './db/repositories/tokens.js';
 import { backfillIndexForHandle, indexMode, ensureEmailSearchIndex } from './pipeline/indexEmail.js';
 import { markOpsStart } from './state/opsCoordination.js';
 import { withChatLock } from './state/sendQueue.js';
+import { createMouth, type SpeakContent, type SpeakOpts, type SpeakResult } from './state/mouth.js';
+import { registerPendingInboundProvider } from './state/inboundGlance.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
 import { mergeBurst } from './state/burstMerge.js';
 import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
@@ -121,10 +123,24 @@ interface PendingChat {
   timer: NodeJS.Timeout | null;
   lastActivityAt: number;         // time of the last message — the rolling-settle anchor
   isProcessing: boolean;
+  // The batch currently being processed (spliced out of `messages`, its turn not yet recorded to
+  // history). Held here ONLY so the pending-inbound glance below can see it — an out-of-band voicer
+  // must know these texts exist even though neither the queue nor history contains them yet.
+  inFlightBatch: PendingMessage[] | null;
   agentClient: AgentClient;
 }
 
 const pendingChats = new Map<string, PendingChat>();
+
+// Let out-of-band voicers (the Composer's late Ops reply) glance at texts that have ARRIVED but not
+// yet entered history — the settle queue plus the batch mid-processing. Without this, a follow-up
+// composed while the user is mid-burst reads as if their newest texts don't exist ("jumping the
+// convo"). Read-only; raw texts only.
+registerPendingInboundProvider(chatId => {
+  const p = pendingChats.get(chatId);
+  if (!p) return [];
+  return [...(p.inFlightBatch ?? []), ...p.messages].map(m => m.text?.trim() ?? '').filter(Boolean);
+});
 // When Maria last sent a bubble to each chat (epoch ms). A reply is "gapped" — and so needs a native
 // quote to stay connected to the message it answers — when that message arrived BEFORE this time
 // (i.e. Maria has since sent other bubbles, e.g. a burst reply, that now sit between them in the UI).
@@ -191,6 +207,9 @@ async function processPendingChat(chatId: string) {
   try {
     const messagesToProcess = pending.messages.splice(0);
     if (messagesToProcess.length === 0) return;
+    // Visible to the pending-inbound glance until this batch's turn has fully recorded (cleared in
+    // finally): from here to addMessage these texts exist nowhere else a voicer could see them.
+    pending.inFlightBatch = messagesToProcess;
 
     // Combine the queued burst into ONE agent turn. mergeBurst keeps the per-message ids + numbered
     // manifest (older code discarded everything but the last id) so each outgoing bubble can thread
@@ -211,11 +230,16 @@ async function processPendingChat(chatId: string) {
       merged.incomingMessageIds,
       merged.manifest,
       merged.earliestReceivedAt,
+      // Late-arrival fold: once the turn owns the chat mouth, it drains anything that queued while
+      // it waited and answers the full, latest burst. `batch` is inFlightBatch (same array) so the
+      // pending-inbound glance keeps seeing drained texts until this turn records them.
+      { batch: messagesToProcess, drain: () => pending.messages.splice(0) },
     );
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
   } finally {
     pending.isProcessing = false;
+    pending.inFlightBatch = null;
     // Messages that arrived while we were processing become the next batch.
     if (pending.messages.length > 0) scheduleTick(chatId, BATCH_SETTLE_MS);
     else pendingChats.delete(chatId);
@@ -363,20 +387,28 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
 }
 
 /**
- * Send an out-of-band message (Ops follow-up, proactive alert, post-OAuth reply). Splits on
- * "---"/newlines into bubbles. Serialized per chat via withChatLock so it never interleaves with
- * a live reply. A `priority: 'critical'` alert (suspected fraud) BYPASSES the queue and the typing
- * pacing so it can't be stuck for tens of seconds behind a long chatty reply.
+ * Send an out-of-band message (Ops follow-up, progress ping, proactive alert, post-OAuth reply)
+ * through the per-chat mouth (state/mouth.ts). `content` may be pre-voiced text, or a VOICER THUNK
+ * that runs only once it owns the chat lock — at which point every earlier outbound has been fully
+ * sent and recorded, so whatever the thunk reads (conversation history) is exactly the thread its
+ * reply will land on. That is the temporal-consistency guarantee: no follow-up is ever voiced
+ * against a thread that moves before it sends. `dropIf` / `staleIfSpokenSince` let pre-voiced
+ * content (pings) be dropped at the last instant instead of landing stale. A `priority: 'critical'`
+ * alert (suspected fraud) still BYPASSES the queue and the typing pacing — the one deliberate
+ * exception, where interleaving a live reply beats delaying an emergency.
  */
-async function sendFollowUp(chatId: string, text: string, opts: { record?: boolean; replyTo?: ReplyTo; priority?: 'critical' } = {}): Promise<void> {
-  const bubbles = splitIntoBubbles(text);
-  // replyToFirst quotes only the FIRST bubble (the Composer's late reply anchors to the original
+const speak = createMouth({
+  sendBubbles,
+  splitIntoBubbles,
+  lastSpokenAt: chatId => lastAssistantSentAt.get(chatId),
+  voiceTimeoutMs: Number(process.env.FOLLOWUP_VOICE_TIMEOUT_MS || 120_000),
+  // The user sees "Maria is typing…" while a follow-up composes under the lock, not dead air.
+  keepTypingAlive: withTypingKeptAlive,
+});
+async function sendFollowUp(chatId: string, content: SpeakContent, opts: SpeakOpts = {}): Promise<SpeakResult> {
+  // replyTo quotes only the FIRST bubble (the Composer's late reply anchors to the original
   // question on its first line, then flows naturally — a person doesn't re-quote every bubble).
-  if (opts.priority === 'critical') {
-    await sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo, paced: false });
-    return;
-  }
-  await withChatLock(chatId, () => sendBubbles(chatId, bubbles, { record: opts.record, replyToFirst: opts.replyTo }));
+  return speak(chatId, content, opts);
 }
 
 /**
@@ -388,35 +420,52 @@ async function sendFollowUp(chatId: string, text: string, opts: { record?: boole
 async function runDeferredTask(task: DeferredTask): Promise<boolean> {
   try {
     const profile = await getUserProfile(task.agentHandle);
-    const result = await convoClient.chat(task.chatId, task.request, emptyMedia(), {
-      isGroupChat: false, participantNames: [], chatName: null,
-      senderHandle: task.agentHandle, senderProfile: profile,
+    // Same one-mouth critical section as a live turn: the synthetic turn thinks AND speaks while
+    // holding the chat lock, so its reply can neither leapfrog nor be leapfrogged by a follow-up.
+    // sendBubbles is called directly (never sendFollowUp — that would nest the lock and deadlock).
+    let out: Awaited<ReturnType<typeof convoClient.chat>> | null = null;
+    let cancel: AbortController | null = null;
+    let delivered = false;
+    await withChatLock(task.chatId, async () => {
+      const result = await convoClient.chat(task.chatId, task.request, emptyMedia(), {
+        isGroupChat: false, participantNames: [], chatName: null,
+        senderHandle: task.agentHandle, senderProfile: profile,
+      });
+      out = result;
+      if (result.delegatedTask) {
+        // Delegating stays quiet before the back-line speaks, so the holding line MUST land now — it is
+        // the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
+        if (result.text) {
+          await sendBubbles(task.chatId, splitIntoBubbles(result.text), { record: false });
+          delivered = true;
+        }
+        // Mark in-flight SYNCHRONOUSLY inside the turn's own critical section (INV-1): no other turn
+        // can run between the delegation decision and the marker. The AbortController is registered
+        // alongside so a user cancel can reach the running loop.
+        cancel = new AbortController();
+        markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request }, cancel);
+      } else if (result.text) {
+        await sendBubbles(task.chatId, splitIntoBubbles(result.text), { record: false });
+        delivered = true;
+      }
     });
-    if (result.delegatedTask) {
-      // Delegating stays quiet before the back-line speaks, so the holding line MUST land now — it is
-      // the immediate on-screen message the connect-line gate relies on (INV-oauth-single-say).
-      if (result.text) await sendFollowUp(task.chatId, result.text, { record: false });
-      // Mark in-flight SYNCHRONOUSLY before firing, so a follow-up message sees it (INV-1). The
-      // AbortController is registered alongside so a user cancel can reach the running loop.
-      const cancel = new AbortController();
-      markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request }, cancel);
-      if (isMmTask(result.delegatedTask)) void runMmAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
-      else void runOpsAndFollowUp(result.delegatedTask, sendFollowUp, cancel.signal);
-      return !!result.text;
+    const delegated = out ? (out as Awaited<ReturnType<typeof convoClient.chat>>).delegatedTask : null;
+    if (delegated && cancel) {
+      if (isMmTask(delegated)) void runMmAndFollowUp(delegated, sendFollowUp, (cancel as AbortController).signal);
+      else void runOpsAndFollowUp(delegated, sendFollowUp, (cancel as AbortController).signal);
     }
-    if (result.text) {
-      await sendFollowUp(task.chatId, result.text, { record: false });
-      return true;
-    }
-    return false;
+    return delivered;
   } catch (err) {
     console.error('[main] runDeferredTask failed', err);
     return false;
   }
 }
 
-// The core processing logic extracted from the webhook handler
-async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0) {
+// The core processing logic extracted from the webhook handler. `lateArrivals`, when given, lets
+// the turn fold in messages that arrive while it WAITS for the chat mouth (see the drain block
+// inside the critical section below); `batch` must be the same array the pending-inbound glance
+// reads (pending.inFlightBatch), so drained texts stay visible to out-of-band voicers.
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0, lateArrivals?: { batch: PendingMessage[]; drain: () => PendingMessage[] }) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -484,11 +533,53 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // If the user tapped reply on an earlier message, resolve which of Maria's bubbles they meant
   // so the agent can answer in that context (null if it was their own message or older than TTL).
-  const repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
+  // `let`: re-resolved if a late-drained message brings a different tapped-reply target.
+  let repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
-  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = await withTypingKeptAlive(chatId, agentClient.chat(chatId, text, media, {
+
+  // The turn's WHOLE life — think (the LLM call, which reads history) → speak (every bubble) →
+  // remember (the history record) — is ONE per-chat critical section. Holding the mouth across the
+  // LLM call, not just the sends, is what makes the agents one entity in time (INV-2, extended):
+  //   • no follow-up (Ops/Judge/Autonome) can land between this turn's history read and its reply,
+  //     so the reply is never voiced blind to a message that would precede it on screen;
+  //   • a queued follow-up voices only AFTER this reply is sent and recorded, so it speaks with
+  //     full awareness of it. Order of voicing === order on screen === order in history.
+  // withTypingKeptAlive wraps the WHOLE critical section (queue wait included): the dots stay live
+  // while this turn waits for a follow-up mid-delivery and through its own LLM call, so a queued
+  // turn never reads as dead air. sendBubbles manages its own dots per bubble; overlap is harmless.
+  let turnOut: AgentChatResult | null = null;
+  let opsCancel: AbortController | null = null;
+  await withTypingKeptAlive(chatId, withChatLock(chatId, async () => {
+  // Fold in texts that arrived while this turn WAITED for the mouth (a follow-up mid-delivery, a
+  // long prior send). The turn hasn't started thinking yet, so a message that would otherwise sit
+  // a whole settle-cycle behind joins THIS reply instead — the way a person reads every new text
+  // on their screen before starting to type. Never runs one message behind under bursty chatting.
+  // Group-chat classification ran on the original batch only (a drained late rides along — we had
+  // already decided to respond); `from` deliberately stays the original sender (their profile was
+  // fetched above), the manifest still labels each message's own handle.
+  if (lateArrivals) {
+    const late = lateArrivals.drain();
+    if (late.length) {
+      console.log(`[main] folding ${late.length} late-arriving message(s) into this turn`);
+      lateArrivals.batch.push(...late); // same array the pending-inbound glance reads — stays exact
+      const remerged = mergeBurst(lateArrivals.batch);
+      if ((remerged.incomingReplyTo?.message_id ?? null) !== (incomingReplyTo?.message_id ?? null)) {
+        incomingReplyTo = remerged.incomingReplyTo;
+        repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
+      }
+      text = remerged.combinedText;
+      messageId = remerged.lastMessageId;
+      media = remerged.media;
+      incomingEffect = remerged.incomingEffect;
+      service = remerged.service;
+      incomingMessageIds = remerged.incomingMessageIds;
+      manifest = remerged.manifest;
+      earliestReceivedAt = remerged.earliestReceivedAt;
+    }
+  }
+  const out = await agentClient.chat(chatId, text, media, {
     isGroupChat,
     participantNames,
     chatName: chatInfo.display_name,
@@ -501,15 +592,11 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     // On a burst (2+ text-bearing messages), hand the model the numbered manifest so it can tag
     // each bubble [[re:N]] with the message it answers. Omitted for a single message (no tagging).
     burstManifest: manifest.length > 1 ? manifest : undefined,
-  }));
+  });
+  turnOut = out;
+  const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = out;
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);
-
-  // Serialize this whole reply (reaction → text → image → consent) as ONE per-chat critical
-  // section, so a background follow-up (Ops/Judge/Autonome) can never wedge between its bubbles.
-  // Awaited here inside the isProcessing window (INV-2), so the assistant turn is written to
-  // history before the next turn's LLM call can read it — no read-before-write re-delegation.
-  await withChatLock(chatId, async () => {
   // Send reaction if agent wants to
   if (reaction) {
     await sendReaction(messageId, reaction);
@@ -629,19 +716,25 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     await sendBubbles(chatId, [gmailConsentUrl], { record: false });
     console.log(`[main] Sent Gmail consent link to ${from}`);
   }
-  }); // end withChatLock — the whole reply has gone out as one ordered, uninterleaved unit
 
-  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp. A media_read
-  // task goes to MM (silent run), everything else to Ops (progress-pinged).
+  // Mark delegated work in-flight INSIDE the critical section (INV-1, now airtight): between the
+  // delegation decision and this marker no other turn can even start its LLM call, so no turn can
+  // observe "delegated but unmarked" and double-run the same ask. The AbortController is registered
+  // alongside so a user cancel (cancel_research) can reach the running loop.
   if (delegatedTask) {
+    opsCancel = new AbortController();
+    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request }, opsCancel);
+  }
+  })); // end withChatLock — think + speak went out as one ordered, uninterleaved unit
+
+  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp, which
+  // re-acquires the mouth and VOICES under it (never against a stale snapshot). A media_read task
+  // goes to MM (silent run), everything else to Ops (progress-pinged).
+  const delegatedTask = turnOut ? (turnOut as AgentChatResult).delegatedTask : null;
+  if (delegatedTask && opsCancel) {
     console.log(`[main] Delegating ${delegatedTask.kind} task to ${isMmTask(delegatedTask) ? 'MM' : 'Ops'}`);
-    // Mark in-flight SYNCHRONOUSLY before firing (INV-1), so a follow-up message in the very next
-    // turn sees it and Convo neither re-delegates nor repeats the holding line. The AbortController
-    // is registered alongside so a user cancel (cancel_research) can reach the running loop.
-    const cancel = new AbortController();
-    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request }, cancel);
-    if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
-    else void runOpsAndFollowUp(delegatedTask, sendFollowUp, cancel.signal);
+    if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
+    else void runOpsAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
   }
 
   console.log(`[main] Reply sent to ${from}`);
@@ -657,6 +750,7 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
           timer: null,
           lastActivityAt: 0,
           isProcessing: false,
+          inFlightBatch: null,
           agentClient
         });
       }

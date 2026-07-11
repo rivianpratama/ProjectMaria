@@ -23,7 +23,8 @@ import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js'
 import { ProgressGate, runPingCycle } from './progressGate.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
-import type { ReplyTo } from '../webhook/types.js';
+import { peekPendingInbound, selectUnseenPending } from '../state/inboundGlance.js';
+import type { SpeakContent, SpeakOpts, SpeakResult } from '../state/mouth.js';
 import type { LlmMessage } from '../llm/types.js';
 import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink, MmTask } from './types.js';
 
@@ -71,7 +72,11 @@ async function materializeFollowups(result: OpsResult, task: OpsTask): Promise<v
   }
 }
 
-export type SendFollowUp = (chatId: string, text: string, opts?: { replyTo?: ReplyTo; priority?: 'critical' }) => Promise<void>;
+// The mouth contract (state/mouth.ts, implemented by index.ts): `content` may be pre-voiced text or
+// a voicer thunk that runs only once it owns the per-chat lock — the freshness guarantee every
+// follow-up below leans on. 'dropped' means a staleness guard suppressed the send (that is a
+// deliberate outcome, not a failure).
+export type SendFollowUp = (chatId: string, content: SpeakContent, opts?: SpeakOpts) => Promise<SpeakResult>;
 
 // Hard deadline on one Ops run. Without it, a hung tool HTTP call or a slow multi-step Opus loop
 // leaves the user's holding text dangling FOREVER — they sit waiting until they ask "how's it
@@ -264,6 +269,16 @@ async function composeFollowUp(
       instruction += `\n\nwhile you were looking they also texted you (this is CONTEXT, never a fact source): "${intervening.join(' / ')}". give it one light, natural nod — if it's just an ack ("ok"/"thanks"), don't belabor it, just deliver. every figure, date and name still comes ONLY from above; never treat their texts as facts.`;
     }
 
+    // Texts that arrived so recently they haven't even entered history yet (still in the inbound
+    // settle queue / mid-processing) — invisible to the window above, but ON THE USER'S SCREEN.
+    // Without this glance the reply reads as if their newest texts don't exist. They are NOT
+    // answered here (the live thread picks them up next turn, and answering would double-say);
+    // the composer just must not compose blind to them.
+    const pendingNow = selectUnseenPending(peekPendingInbound(chatId), history).slice(0, 4);
+    if (pendingNow.length) {
+      instruction += `\n\njust now — while you're typing this — they sent: "${pendingNow.join(' / ')}" (CONTEXT only, never a fact source). you haven't answered those yet and this reply is NOT the place: you're mid-delivery, and the live thread picks them up next, so don't answer them and don't promise anything about them. deliver what you found; only if one of them clearly changes what they want from THIS answer, add one short beat that you saw their newer text and it's next.`;
+    }
+
     // Honor everything we durably know about the user — who they are / how to address them, plus
     // their style preferences (override style only, never fidelity). It's per-user data, so it rides
     // inside the <prompt> block as a data tag; the system prompt stays the static composer persona.
@@ -357,8 +372,10 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
   // 2 minutes, and only once the wait itself has crossed 2 minutes. Without this restraint runTask
   // fires an onProgress for EVERY tool call, so a multi-tool run spilled its whole play-by-play into
   // the chat, duplicates and all. The ProgressGate is the one throttle both the tool milestones and
-  // the fallback heartbeat pass through; sends go on the unpaced 'critical' path so they don't queue
-  // behind the eventual answer, and the gate freezes the instant Ops settles.
+  // the fallback heartbeat pass through, and the gate freezes the instant Ops settles. Sends ride the
+  // per-chat mouth (unpaced, but NEVER the lock-bypassing 'critical' lane — that could split a live
+  // reply's bubbles); a ping that queues behind the eventual answer or a live reply is DROPPED by the
+  // mouth's staleness guards instead of landing late.
   const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 120_000); // silence for the first 2 min
   const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 120_000);     // then once every 2 min
   const MAX_PROGRESS_PINGS = 2;
@@ -378,7 +395,20 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
           // "still on it" / "taking a harder look" beat after the user asked for silence is a
           // contradiction (the gate's isStopped check doesn't observe cancellation).
           if (isOpsCancelled(task.chatId, task.id)) return;
-          void sendFollowUp(task.chatId, text, { priority: 'critical' }).catch(() => { /* progress is best-effort */ });
+          // The ping was voiced EARLY (the gate reserved its throttle slot before the slow voice
+          // call), so the mouth re-checks staleness the instant the send actually owns the lock:
+          //   • gate.isStopped — the answer settled while this ping queued: drop it, never land a
+          //     "still on it" after (or between the bubbles of) the real answer;
+          //   • isOpsCancelled — they asked for silence while it queued;
+          //   • staleIfSpokenSince — Maria said something after this was voiced (e.g. a live reply
+          //     to an intervening text): the ping is blind to that message, so it's stale — drop.
+          // paced:false keeps it snappy once it owns the mouth (a ping is meta, not prose).
+          const voicedAt = Date.now();
+          void sendFollowUp(task.chatId, text, {
+            paced: false,
+            dropIf: () => gate.isStopped || isOpsCancelled(task.chatId, task.id),
+            staleIfSpokenSince: voicedAt,
+          }).catch(() => { /* progress is best-effort */ });
         },
       );
     return { gate, voiceAndPing };
@@ -518,42 +548,60 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
 
     const attempt = task.attempt ?? 1;
 
-    // Two-strike state — stored ONLY when we actually asked them to narrow (a BEAT_FIRST miss or a
-    // needs_info question), so their next reply is read as the refinement. A give_up (soft BEAT_SECOND)
-    // is terminal, so no marker. AWAIT so the durable marker is committed BEFORE the in-flight flag
-    // clears in `finally` — otherwise a fast "ok" could land in the gap and Convo would re-delegate.
-    const askedToNarrow = moment === 'needs_info' || (moment === 'miss' && !giveUp);
-    if (askedToNarrow && attempt < 2) {
-      await setPreference(task.agentHandle, 'pending_clarification', {
-        request: task.request, kind: task.kind, metaPrompt: task.metaPrompt, attempt, at: Date.now(),
-        missingFields: triage?.missingFields,
-      }).catch(err => console.error('[orchestrator] failed to persist pending_clarification', err));
-    } else if (attempt >= 2) {
-      await setPreference(task.agentHandle, 'pending_clarification', null)
-        .catch(err => console.error('[orchestrator] failed to clear pending_clarification', err));
-    }
+    // Deliver through the mouth: the durable markers AND the compose call run inside the per-chat
+    // lock (the voicer thunk below). Two invariants this buys:
+    //   • composeFollowUp reads the genuinely-latest thread — any reply Convo sent while Ops ran is
+    //     already recorded, and the thread CANNOT move between compose and send (nothing else can
+    //     own the mouth) — so the follow-up can never "jump the convo";
+    //   • pending_clarification/recent_research commit before any later turn can read them, because
+    //     the next turn's own LLM call queues behind this same lock — no turn can see the two-strike
+    //     marker before the steering question that explains it is on their screen.
+    const delivery = await sendFollowUp(task.chatId, async () => {
+      // The authoritative cancel guard, now inside the mouth: triage and the escalation leg opened
+      // async windows, and the queue wait itself is one more — re-checked here before any durable
+      // state commits, so a cancelled lookup never writes markers or delivers.
+      if (isOpsCancelled(task.chatId, task.id)) return null;
 
-    // Stash the research so Convo can answer same-topic follow-ups without re-delegating. ONLY on a
-    // real answer — never a miss. On an escalated answer this stores the (stronger) second look.
-    if (moment === 'answer') {
-      await setPreference(task.agentHandle, 'recent_research', {
-        request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
-      }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
-      void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
-    }
+      // Two-strike state — stored ONLY when we actually asked them to narrow (a BEAT_FIRST miss or a
+      // needs_info question), so their next reply is read as the refinement. A give_up (soft
+      // BEAT_SECOND) is terminal, so no marker. AWAIT so the durable marker is committed BEFORE the
+      // in-flight flag clears in `finally` — otherwise a fast "ok" could land in the gap and Convo
+      // would re-delegate.
+      const askedToNarrow = moment === 'needs_info' || (moment === 'miss' && !giveUp);
+      if (askedToNarrow && attempt < 2) {
+        await setPreference(task.agentHandle, 'pending_clarification', {
+          request: task.request, kind: task.kind, metaPrompt: task.metaPrompt, attempt, at: Date.now(),
+          missingFields: triage?.missingFields,
+        }).catch(err => console.error('[orchestrator] failed to persist pending_clarification', err));
+      } else if (attempt >= 2) {
+        await setPreference(task.agentHandle, 'pending_clarification', null)
+          .catch(err => console.error('[orchestrator] failed to clear pending_clarification', err));
+      }
 
-    const text = await composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
-    // Final delivery guard — the load-bearing one. composeFollowUp is itself a multi-second LLM call,
-    // so a cancel_research can land between the guard above and here; re-check as the LAST thing before
-    // the send so a cancelled lookup never delivers after Convo confirmed the drop.
-    if (isOpsCancelled(task.chatId, task.id)) {
+      // Stash the research so Convo can answer same-topic follow-ups without re-delegating. ONLY on a
+      // real answer — never a miss. On an escalated answer this stores the (stronger) second look.
+      if (moment === 'answer') {
+        await setPreference(task.agentHandle, 'recent_research', {
+          request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
+        }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
+        void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
+      }
+
+      return composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
+    }, {
+      // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively
+      // quotes the message that asked (replyToMessageId was set to that, never a trailing "thanks"),
+      // then the rest flows naturally — a person quotes once to anchor, not on every line.
+      replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
+      // composeFollowUp is itself a multi-second LLM call — a cancel_research can land during it.
+      // The mouth re-checks this as the LAST thing before the send, so a cancelled lookup never
+      // delivers after Convo confirmed the drop.
+      dropIf: () => isOpsCancelled(task.chatId, task.id),
+    });
+    if (delivery !== 'sent') {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
       return;
     }
-    // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively quotes
-    // the message that asked (replyToMessageId was set to that, never a trailing "thanks"), then the
-    // rest of the reply flows naturally — a person quotes once to anchor, they don't re-quote every line.
-    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
     finalSent = true;
   } catch (err) {
     // A cancelled run that errored needs no voicing either — they asked for silence.
@@ -568,14 +616,19 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       return;
     }
     // The ASK was fine, the run/handoff didn't finish. Fallfirm voices the transient snag in-character
-    // (never asks them to rephrase); floor underneath if it fails too.
+    // (never asks them to rephrase); floor underneath if it fails too. Voiced under the mouth like
+    // every delivery, with the cancel guard re-checked there — silence stays honored even when the
+    // cancel lands while this snag line queues.
     console.error('[orchestrator] runOpsAndFollowUp failed', err);
     try {
-      const text = await voiceOutcome(
-        { kind: 'failed', summary: 'you hit a snag pulling this up on your end (not their fault)', nextStep: "tell them to nudge you in a bit and you'll grab it", originalRequest: task.request },
-        task.chatId, task.agentHandle,
+      await sendFollowUp(
+        task.chatId,
+        () => voiceOutcome(
+          { kind: 'failed', summary: 'you hit a snag pulling this up on your end (not their fault)', nextStep: "tell them to nudge you in a bit and you'll grab it", originalRequest: task.request },
+          task.chatId, task.agentHandle,
+        ),
+        { dropIf: () => isOpsCancelled(task.chatId, task.id) },
       );
-      await sendFollowUp(task.chatId, text);
     } catch { /* give up silently */ }
   } finally {
     stopAllPings(); // safety: kill every gate + heartbeat on every exit path
@@ -643,26 +696,43 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     // Fallfirm instead. (Matches both the exact sentinel and the persona's "NO RESULT: could not open
     // the attachment" phrasing.)
     if (result.status !== 'needs_auth' && (result.summary ?? '').toLowerCase().includes(CANNOT_OPEN)) {
-      const text = await voiceOutcome(
-        cannotOpenOutcome(result.summary ?? '', task.request),
-        task.chatId, task.agentHandle,
+      const cannotOpenDelivery = await sendFollowUp(
+        task.chatId,
+        () => voiceOutcome(cannotOpenOutcome(result.summary ?? '', task.request), task.chatId, task.agentHandle),
+        {
+          replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
+          dropIf: () => isOpsCancelled(task.chatId, task.id),
+        },
       );
-      await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
-      finalSent = true;
+      finalSent = cannotOpenDelivery === 'sent';
+      if (!finalSent) record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
       return;
     }
 
     const moment = classifyResult(result);
 
-    // Stash a real answer so Convo can field same-topic follow-ups about the file without re-delegating.
-    if (moment === 'answer') {
-      await setPreference(task.agentHandle, 'recent_research', {
-        request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
-      }).catch(err => console.error('[orchestrator] failed to persist recent_research (mm)', err));
-    }
+    // Same mouth-held delivery as the Ops path: the research stash commits and the composer voices
+    // INSIDE the per-chat lock, so the late media reply reads the genuinely-latest thread and can
+    // never jump a reply Convo sent while MM was reading the file.
+    const delivery = await sendFollowUp(task.chatId, async () => {
+      if (isOpsCancelled(task.chatId, task.id)) return null;
 
-    const text = await composeFollowUp(result, task, moment);
-    await sendFollowUp(task.chatId, text, task.replyToMessageId ? { replyTo: { message_id: task.replyToMessageId } } : undefined);
+      // Stash a real answer so Convo can field same-topic follow-ups about the file without re-delegating.
+      if (moment === 'answer') {
+        await setPreference(task.agentHandle, 'recent_research', {
+          request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
+        }).catch(err => console.error('[orchestrator] failed to persist recent_research (mm)', err));
+      }
+
+      return composeFollowUp(result, task, moment);
+    }, {
+      replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
+      dropIf: () => isOpsCancelled(task.chatId, task.id),
+    });
+    if (delivery !== 'sent') {
+      record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
+      return;
+    }
     finalSent = true;
   } catch (err) {
     if (isOpsCancelled(task.chatId, task.id)) {
@@ -675,11 +745,14 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     }
     console.error('[orchestrator] runMmAndFollowUp failed', err);
     try {
-      const text = await voiceOutcome(
-        { kind: 'failed', summary: 'you hit a snag opening that on your end (not their fault)', nextStep: "tell them to resend it in a bit and you'll take a look", originalRequest: task.request },
-        task.chatId, task.agentHandle,
+      await sendFollowUp(
+        task.chatId,
+        () => voiceOutcome(
+          { kind: 'failed', summary: 'you hit a snag opening that on your end (not their fault)', nextStep: "tell them to resend it in a bit and you'll take a look", originalRequest: task.request },
+          task.chatId, task.agentHandle,
+        ),
+        { dropIf: () => isOpsCancelled(task.chatId, task.id) },
       );
-      await sendFollowUp(task.chatId, text);
     } catch { /* give up silently */ }
   } finally {
     markOpsDone(task.chatId, task.id);

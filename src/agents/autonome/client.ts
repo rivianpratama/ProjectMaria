@@ -119,12 +119,15 @@ function formatHistory(messages: StoredMessage[]): LlmMessage[] {
 }
 
 /**
- * Run one due automation and return the proactive message to send (--- bubbles),
- * or null if it produced nothing. Never throws for an expected Ops failure — it
- * folds that into branch C — but a hard error (LLM/network) propagates so the
- * runner can apply backoff.
+ * The slow DATA leg of one due automation (the optional Ops run + consent-link mint), returning a
+ * `voice` thunk that does the history-reading, model-voiced part. Split on purpose: the runner
+ * hands `voice` to sendFollowUp, which executes it only once it OWNS the per-chat mouth — so the
+ * reach-out is voiced against the genuinely-latest thread (the liveExchange weave-in reads the real
+ * live moment, never a snapshot from before a reply queued ahead of it), while the minutes-long Ops
+ * leg never holds the chat lock. `voice` never throws for an expected Ops failure — it folds that
+ * into branch C — but a hard error (LLM/network) propagates so the runner can apply backoff.
  */
-export async function runAutonomeJob(a: Automation): Promise<string | null> {
+export async function prepareAutonomeJob(a: Automation): Promise<{ voice: () => Promise<string | null> }> {
   // Resolve fresh data first if the automation needs it.
   let result: OpsResult | null = null;
   if (a.needsOps) {
@@ -140,7 +143,16 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
       });
     }
   }
+  return { voice: () => voiceAutonomeJob(a, result) };
+}
 
+/** Compat wrapper (tests / any direct caller): prepare + voice in one call, without the mouth. */
+export async function runAutonomeJob(a: Automation): Promise<string | null> {
+  const { voice } = await prepareAutonomeJob(a);
+  return voice();
+}
+
+async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promise<string | null> {
   const history = await getConversation(a.chatId);
   // Are they actively chatting with Maria right now? If so, fold the reach-out into the live
   // thread instead of opening cold. Single soft check; missing timestamp ⇒ not live.

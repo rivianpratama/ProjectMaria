@@ -4,7 +4,9 @@ import { exchangeCodeForTokens, DeferredTask } from './google.js';
 import { voiceOutcome } from '../agents/fallfirm/client.js';
 
 export interface OAuthRouterDeps {
-  sendFollowUp: (chatId: string, text: string) => Promise<void>;
+  // The mouth contract (state/mouth.ts): a voicer thunk runs only once it owns the per-chat lock,
+  // so the connect line is voiced against the thread as it actually is when it speaks.
+  sendFollowUp: (chatId: string, content: string | (() => Promise<string | null>)) => Promise<unknown>;
   // Returns true when the re-run itself put an outbound message in chat.
   runDeferredTask: (task: DeferredTask) => Promise<boolean>;
   onConnected?: (handle: string, chatId: string) => void; // first-connect backfill hook
@@ -31,13 +33,14 @@ export async function runPostConnect(
       catch (e) { console.error('[oauth] deferred re-run failed', e); }
       if (delivered) return;
     }
-    // No re-run, or the re-run said nothing — Fallfirm voices the connect confirmation in Maria's tone.
-    const line = await voiceOutcome({
+    // No re-run, or the re-run said nothing — Fallfirm voices the connect confirmation in Maria's
+    // tone, under the mouth: voiced only once it owns the chat lock, so it reads (and lands on) the
+    // thread as it actually is, never a snapshot from before a queued reply.
+    await deps.sendFollowUp(chatId, () => voiceOutcome({
       kind: 'confirmed',
       summary: 'their gmail is now connected',
       originalRequest: deferred?.request,
-    }, chatId, handle);
-    await deps.sendFollowUp(chatId, line);
+    }, chatId, handle));
   } catch (e) {
     console.error('[oauth] post-connect follow-up failed', e);
   }
