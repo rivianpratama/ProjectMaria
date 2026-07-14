@@ -41,7 +41,9 @@ const MAX_IMPORTANT_NOTES = 20; // FIFO — old notes age out only when the ledg
 // lock sufficient (same reasoning as emailJudge's runLocks); a second instance would need a
 // DB-side merge instead.
 const writeLocks = new Map<string, Promise<unknown>>();
-function withHandleLock<T>(handle: string, fn: () => Promise<T>): Promise<T> {
+// Exported so the tier repositories (memoryMedium/memoryLong) share the SAME per-handle
+// queue — a prefs merge and a medium-row cap eviction for one user never interleave.
+export function withHandleLock<T>(handle: string, fn: () => Promise<T>): Promise<T> {
   const prev = writeLocks.get(handle) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
   writeLocks.set(handle, next);

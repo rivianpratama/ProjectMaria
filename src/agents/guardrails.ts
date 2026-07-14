@@ -28,6 +28,10 @@ interface RedactionRule {
 
 const INTERNAL_TOOL_REDACTIONS: RedactionRule[] = [
   { pattern: /\bdeal[\s-]?machine(?:['’]s)?\b/gi, replacement: 'public records' },
+  // "Reflexion" is the third banned name — the memory curator. To the user, memory work is just
+  // Maria remembering things; "my reflexion pass will tidy that up" cracks the seam the same way
+  // "ops" does. One rule suffices: "my memory will tidy that up" reads naturally in every shape.
+  { pattern: /\b(?:(?:my|the|our)\s+)?reflexion(?:\s+(?:agent|engine|system|process|pass|job))?\b/gi, replacement: 'my memory' },
   // "Ops" is the second banned name — the back-line agent. To the user there is only Maria, so a
   // leaked "ops is pulling that up" cracks the single-entity seam the same way a brand does. The
   // rules are ordered most-specific-first and grammar-aware, so the common leak shapes degrade to

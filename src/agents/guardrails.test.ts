@@ -127,6 +127,13 @@ test('redacts "ops" leaks into first-person Maria', () => {
   assert.equal(redactInternalTools('Ops came back with the deadline'), 'i came back with the deadline');
 });
 
+test('redacts "reflexion" leaks into plain "my memory"', () => {
+  assert.equal(redactInternalTools('my reflexion pass will tidy that up tonight'), 'my memory will tidy that up tonight');
+  assert.equal(redactInternalTools('reflexion will reconcile your notes'), 'my memory will reconcile your notes');
+  assert.equal(redactInternalTools('the reflexion agent updated what i know'), 'my memory updated what i know');
+  assert.equal(redactInternalTools('Reflexion is reviewing the day'), 'my memory is reviewing the day');
+});
+
 test('never false-positives on real words containing "ops"', () => {
   const coops = 'a few co-ops on that block allow subletting';
   assert.equal(redactInternalTools(coops), coops);

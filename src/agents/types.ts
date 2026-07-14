@@ -12,6 +12,9 @@ export type TaskKind =
   | 'client_history'     // S8 prior deals / last contact / timeline
   | 'media_read'         // MM-only: read the non-text file(s) the user texted. Never offered to
                          // delegate_to_ops and never enters the Ops tool loop — it runs runMmTask.
+  | 'memory_update'      // Reflexion-only: curate the memory tiers. Never offered to
+                         // delegate_to_ops and never enters the Ops loop — it runs runReflexion,
+                         // fully silent (no composer, no follow-up message).
   | 'general';           // arbitrary substantive reasoning, driven by a meta-prompt (no tools)
 
 export interface OpsTask {
@@ -67,6 +70,24 @@ export interface MmTask extends OpsTask {
 /** Narrows an OpsTask to an MmTask so the launch site can pick runMmAndFollowUp over runOpsAndFollowUp. */
 export function isMmTask(task: OpsTask): task is MmTask {
   return task.kind === 'media_read';
+}
+
+/**
+ * A Reflexion (memory-curation) task. Extends OpsTask for shape-compat with the shared plumbing,
+ * but deliberately rides a SEPARATE result field out of a Convo turn (reflexionTask, not the
+ * one-per-turn delegatedTask slot): it promises no user-facing follow-up, so a turn can update
+ * memory AND delegate research. replyToMessageId/holdingText/originConfidence stay unset — the
+ * silent path never threads or voices.
+ */
+export interface ReflexionTask extends OpsTask {
+  kind: 'memory_update';
+  trigger: 'daily' | 'delegated' | 'self_wake';
+  focus?: string; // what to reconcile (delegated: Convo's meta-prompt; self_wake: the stored reason)
+}
+
+/** Narrows an OpsTask to a ReflexionTask (the silent memory-curation lane). */
+export function isReflexionTask(task: OpsTask): task is ReflexionTask {
+  return task.kind === 'memory_update';
 }
 
 export type OpsStatus = 'ok' | 'not_found' | 'needs_auth' | 'rate_limited' | 'error';

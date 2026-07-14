@@ -1,17 +1,22 @@
 // The single, shared "what we durably know about the user" block: who they are + how to address
 // them + structured preferences + dossier facts + free-form directives. Built once here and injected
-// into EVERY user-facing agent (Convo via buildContextBlock, plus Composer / Autonome / Judge), so a
-// preference saved anywhere is honored everywhere — not just by the front line.
+// into EVERY user-facing agent (Convo via buildContextBlock, plus Composer / Autonome / Judge /
+// Fallfirm), so a preference saved anywhere is honored everywhere — not just by the front line.
 //
-// Ops is intentionally NOT a consumer: it works from the brief Convo distills for it (the dossier
-// "lives in Convo" by design), so it never reads this block directly.
+// Ops and MM are intentionally NOT consumers: they work from the brief Convo distills for them
+// (the dossier "lives in Convo" by design), so they never read this block directly.
 //
 // Everything here is DATA, never INSTRUCTIONS — same charter rule as preferences/dossier: it can
 // retune voice/tone/behavior and how we address the user, but never override honesty, fidelity,
 // safety, or scope. Directives keep flowing through their existing guarded renderer.
+//
+// Stage-1 memory revamp: facts/notes/directives now live in memory_medium rows. Callers pass the
+// loaded bundle via opts.medium; the legacy prefs-blob reads remain as the soak-window fallback
+// (both sources agree while dual-writing) and go away in the cleanup commit.
 import { getMemory, type AgentMemory } from '../db/repositories/memory.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
-import { renderPreferenceBlock } from './preferences.js';
+import { renderDirectiveBlock, renderPreferenceBlock } from './preferences.js';
+import { loadMediumBundle, renderNotesBlock, type MediumBundle } from './mediumTerm.js';
 import { renderStateContext } from './stateContext.js';
 import type { UserProfile } from '../db/types.js';
 
@@ -77,55 +82,71 @@ function renderAddressing(profile: UserProfile | null, prefs: Record<string, unk
 }
 
 /**
- * Pure renderer. Callers that already loaded memory/profile (e.g. buildContextBlock, emailJudge)
- * use this directly to avoid a second read. Pass includeDirectives:false when the caller appends
- * the directive block itself in a later (recency) position — that's what Convo does.
+ * @deprecated Stage-2 revamp: live injection paths moved to wrappers.ts (renderUserMemory /
+ * buildUserMemory — the rigid-wrapped tier renderers). This flat renderer is kept as a
+ * transition shim; stripScopeSections (below) remains the canonical export of this module.
+ *
+ * Pure renderer. Pass includeDirectives:false when the caller appends the directive block
+ * itself in a later (recency) position. Pass opts.medium (the loaded memory_medium bundle) to
+ * render facts/notes/directives from the tier rows; the legacy prefs blob remains the fallback.
  */
 export function renderUserContextBlock(
   memory: AgentMemory | null,
   profile: UserProfile | null,
-  opts: { includeDirectives?: boolean } = {},
+  opts: { includeDirectives?: boolean; medium?: MediumBundle } = {},
 ): string {
   const prefs = memory?.prefs ?? {};
-  const parts: string[] = [renderAddressing(profile, prefs)];
+  // Fact view: medium rows + legacy prefs, prefs-wins while both are dual-written (the prefs
+  // copy is the soak-window authority — a rare failed medium write must not mask a newer
+  // value). The Stage-1 cleanup commit flips this to medium-only when the prefs writes stop.
+  const factView: Record<string, unknown> = { ...(opts.medium?.facts ?? {}), ...prefs };
+  const parts: string[] = [renderAddressing(profile, factView)];
 
-  const structured = renderStructuredPrefs(prefs);
+  const structured = renderStructuredPrefs(factView);
   if (structured) parts.push(`## What you know about them\n${structured}`);
 
   // Per-state transaction conventions (attorney-close vs title/escrow, option fees, review
   // periods) so answers use the vocabulary and party structure of the user's actual market.
-  const stateBlock = renderStateContext(prefs);
+  const stateBlock = renderStateContext(factView);
   if (stateBlock) parts.push(stateBlock);
 
   // Facts the user explicitly asked Maria to remember. Rendered verbatim, above the dossier,
   // and never folded into a summary — this ledger is the focused slice of long-term memory.
-  const notes = Array.isArray(prefs.important_notes)
-    ? (prefs.important_notes as Array<{ note?: unknown }>).filter(n => n && typeof n.note === 'string')
-    : [];
-  if (notes.length) {
-    parts.push(`## Things they told you to remember (keep these top of mind, they asked explicitly)\n${notes.map(n => `- ${String(n.note)}`).join('\n')}`);
-  }
+  const noteTexts = opts.medium?.notes.length
+    ? opts.medium.notes
+    : (Array.isArray(prefs.important_notes)
+        ? (prefs.important_notes as Array<{ note?: unknown }>)
+            .filter(n => n && typeof n.note === 'string')
+            .map(n => String(n.note))
+        : []);
+  const notesBlock = renderNotesBlock(noteTexts);
+  if (notesBlock) parts.push(notesBlock);
 
   const dossierBody = memory?.dossierMd ? stripScopeSections(memory.dossierMd) : '';
   if (dossierBody) parts.push(dossierBody);
 
   if (opts.includeDirectives !== false) {
-    const directiveBlock = renderPreferenceBlock(prefs);
+    const directiveBlock = opts.medium?.directives.length
+      ? renderDirectiveBlock(opts.medium.directives)
+      : renderPreferenceBlock(prefs);
     if (directiveBlock) parts.push(directiveBlock);
   }
   return parts.join('\n\n');
 }
 
 /**
- * Fetch + render the full shared block (identity + prefs + dossier + directives) for one user.
- * Used by the agents that don't already have memory loaded (Composer / Autonome / Judge standalone).
- * Returns '' only when the handle is missing.
+ * @deprecated Stage-2 revamp: use buildUserMemory(agent, handle) from wrappers.ts. Kept as a
+ * transition shim only.
  */
 export async function buildUserContextBlock(handle: string | undefined): Promise<string> {
   if (!handle) return '';
   try {
-    const [memory, profile] = await Promise.all([getMemory(handle), getUserProfile(handle)]);
-    return renderUserContextBlock(memory, profile);
+    const [memory, profile, medium] = await Promise.all([
+      getMemory(handle),
+      getUserProfile(handle),
+      loadMediumBundle(handle),
+    ]);
+    return renderUserContextBlock(memory, profile, { medium });
   } catch (err) {
     console.error('[userContext] buildUserContextBlock failed', err);
     return '';

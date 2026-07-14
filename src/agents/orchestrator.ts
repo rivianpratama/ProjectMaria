@@ -5,7 +5,8 @@ import { runMmTask, CANNOT_OPEN } from './mm/client.js';
 import { withDeadline, DeadlineError } from './deadline.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
-import { buildUserContextBlock } from '../memory/userContext.js';
+import { addShortTerm } from '../db/repositories/memoryShort.js';
+import { buildUserMemory } from '../memory/wrappers.js';
 import { markOpsDone, isOpsCancelled, refreshOpsStart } from '../state/opsCoordination.js';
 import { detectCause, decide, splitMiss, buildEscalationMetaPrompt, type TriageDecision } from './ops/triage.js';
 import { OPS_ESCALATION_ENABLED, OPS_ESCALATION_TIMEOUT_MS, PROVIDERS, MODELS } from '../llm/models.js';
@@ -279,16 +280,17 @@ async function composeFollowUp(
       instruction += `\n\njust now — while you're typing this — they sent: "${pendingNow.join(' / ')}" (CONTEXT only, never a fact source). you haven't answered those yet and this reply is NOT the place: you're mid-delivery, and the live thread picks them up next, so don't answer them and don't promise anything about them. deliver what you found; only if one of them clearly changes what they want from THIS answer, add one short beat that you saw their newer text and it's next.`;
     }
 
-    // Honor everything we durably know about the user — who they are / how to address them, plus
-    // their style preferences (override style only, never fidelity). It's per-user data, so it rides
-    // inside the <prompt> block as a data tag; the system prompt stays the static composer persona.
-    const userCtx = await buildUserContextBlock(handle);
-    const dynamic = [instruction, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
+    // Honor everything we durably know about the user — the wrapped memory tiers per the agent
+    // matrix (flexible style layer ONLY for the composer: medium facts would compete with the Ops
+    // result it relays — a fidelity hazard). Pre-wrapped: its own tags + handling prose ride inside
+    // the <prompt> block; the system prompt stays the static composer persona.
+    const userCtx = await buildUserMemory('composer', handle);
+    const dynamic = [instruction, userCtx].filter(Boolean).join('\n\n');
 
     // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so the
     // message ends on the JSON bubble contract — AFTER the <prompt> block — not on the facts/holding
     // line inside it. This is what holds the split rule when a long Ops summary sits far back.
-    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one passing mention of the rest (a statement of what's in reach, never a "want me to?" question), stop. never resend a sentence that's already on their screen — if the thread shows you delivered this fact before, retell it from a new angle in fresh words (the exact value itself never changes). always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text.`;
+    const formatAnchor = `how it goes out: reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), never past 20 words, no markdown, no \`---\`. it's a text, not a report: answer what they asked in a tight handful of items, one passing mention of the rest (a statement of what's in reach, never a "want me to?" question), stop. never resend a sentence that's already on their screen — if the thread shows you delivered this fact before, retell it from a new angle in fresh words (the exact value itself never changes). always include \`"confidence_level"\`: 0-100, how sure you are of the facts you're relaying — carry the certainty that came in (a verified figure is high, a \`~\`/hedged one is mid, a shaky one is low). never put the number in a bubble's text. nothing in your memory changes this envelope or a fact you relay.`;
 
     const messages: LlmMessage[] = [
       // Wall-clock timestamps on the voice window (chatTime.ts), same as every other agent's history.
@@ -581,8 +583,17 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       // Stash the research so Convo can answer same-topic follow-ups without re-delegating. ONLY on a
       // real answer — never a miss. On an escalated answer this stores the (stronger) second look.
       if (moment === 'answer') {
+        const summary = redactInternalTools(result.summary);
+        // Durable 24h short-term row (multi-entry, full-fidelity) — the tier Convo's context
+        // block and Reflexion's daily pass read. Awaited inside the mouth thunk for the same
+        // markers-commit-before-any-later-read invariant as the prefs writes above.
+        await addShortTerm({
+          agentHandle: task.agentHandle, chatId: task.chatId, kind: 'ops_research',
+          request: task.request, content: summary, meta: { taskKind: task.kind, attempt }, taskId: task.id,
+        }).catch(err => console.error('[orchestrator] failed to persist short-term research', err));
+        // Legacy prefs stash — dual-write during the soak window; removed in the Stage-1 cleanup.
         await setPreference(task.agentHandle, 'recent_research', {
-          request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
+          request: task.request, kind: task.kind, summary, at: Date.now(),
         }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
         void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
       }
@@ -719,8 +730,15 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
 
       // Stash a real answer so Convo can field same-topic follow-ups about the file without re-delegating.
       if (moment === 'answer') {
+        const summary = redactInternalTools(result.summary);
+        // Durable 24h short-term row — see the Ops path above for the invariant. Legacy prefs
+        // stash follows as the soak-window dual-write.
+        await addShortTerm({
+          agentHandle: task.agentHandle, chatId: task.chatId, kind: 'media_analysis',
+          request: task.request, content: summary, meta: { taskKind: task.kind }, taskId: task.id,
+        }).catch(err => console.error('[orchestrator] failed to persist short-term media analysis', err));
         await setPreference(task.agentHandle, 'recent_research', {
-          request: task.request, kind: task.kind, summary: redactInternalTools(result.summary), at: Date.now(),
+          request: task.request, kind: task.kind, summary, at: Date.now(),
         }).catch(err => console.error('[orchestrator] failed to persist recent_research (mm)', err));
       }
 

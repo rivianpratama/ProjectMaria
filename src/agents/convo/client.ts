@@ -4,9 +4,15 @@ import {
   REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, DELEGATE_TO_MM_TOOL,
   REQUEST_GMAIL_ACCESS_TOOL, DISCONNECT_GMAIL_TOOL, RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL, SET_PREFERENCE_TOOL,
   SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
+  UPDATE_MEMORY_TOOL,
 } from './tools.js';
+import { reflexionEnabled } from '../reflexion/client.js';
+import { ensureReflexionDaily } from '../reflexion/seed.js';
 import { rememberMedia } from './mediaRecall.js';
 import { getPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
+import { retractAllForHandle } from '../../db/repositories/memoryMedium.js';
+import { expireShortTermNow } from '../../db/repositories/memoryShort.js';
+import { getLongDoc, saveLongDoc } from '../../db/repositories/memoryLong.js';
 import { getGmailToken } from '../../db/repositories/tokens.js';
 import { buildContextBlock } from '../../memory/dossier.js';
 import { getActiveOps } from '../../state/opsCoordination.js';
@@ -65,7 +71,19 @@ export async function chat(
   }
   if (cmd === '/forget me' || cmd === '/forgetme') {
     if (chatContext?.senderHandle) {
-      await Promise.all([clearUserProfile(chatContext.senderHandle), clearDossier(chatContext.senderHandle)]);
+      const h = chatContext.senderHandle;
+      await Promise.all([clearUserProfile(h), clearDossier(h)]);
+      // Stage-1 tiers: retract every medium row, expire the short tier, and write an EMPTY long
+      // doc as a new revision (history preserved — Stage 3's forgetUser becomes the one sanctioned
+      // hard-delete). Best-effort here: a tier hiccup must not block the legacy forget above.
+      await Promise.all([
+        retractAllForHandle(h).catch(err => console.error('[convo] /forget medium retract failed', err)),
+        expireShortTermNow(h).catch(err => console.error('[convo] /forget short expire failed', err)),
+        (async () => {
+          const cur = await getLongDoc(h);
+          if (cur?.docMd) await saveLongDoc(h, '', cur.version, 'forget');
+        })().catch(err => console.error('[convo] /forget long clear failed', err)),
+      ]);
       return { text: await voiceOutcome({ kind: 'confirmed', summary: 'you forgot everything you knew about them' }, chatId, chatContext.senderHandle), ...emptyExtras() };
     }
     return { text: await voiceOutcome({ kind: 'failed', summary: "couldn't figure out who they are to forget" }, chatId), ...emptyExtras() };
@@ -74,13 +92,17 @@ export async function chat(
   const history = await getConversation(chatId);
   const handle = chatContext?.senderHandle;
   if (handle) void ensureChatId(handle, chatId); // so the sweeper/poller can reach them
-  const [gmailConnected, gmailDeclined, contextBlock] = handle
+  // Seed/retime the daily memory-reflection row (hourly-throttled no-op; this is the one place
+  // a real chatId is guaranteed). Fire-and-forget: a scheduling hiccup never touches the turn.
+  if (handle) void ensureReflexionDaily(handle, chatId);
+  const [gmailConnected, gmailDeclined, contextBlock, agentTz] = handle
     ? await Promise.all([
         getGmailToken(handle).then(Boolean),
         getPreference<boolean>(handle, 'gmail_declined').then(v => v === true),
         buildContextBlock(handle),
+        getPreference<string>(handle, 'agent_tz'),
       ])
-    : [false, false, ''];
+    : [false, false, '', undefined];
 
   // Transcribe audio (in parallel) and fold into the text — the cheap fast path for voice memos, so
   // Convo answers them at text-model latency without a background MM read.
@@ -111,6 +133,7 @@ export async function chat(
     REACTION_TOOL, EFFECT_TOOL, REMEMBER_USER_TOOL, DELEGATE_TO_OPS_TOOL, DELEGATE_TO_MM_TOOL, REQUEST_GMAIL_ACCESS_TOOL, SET_PREFERENCE_TOOL,
     SCHEDULE_AUTOMATION_TOOL, LIST_AUTOMATIONS_TOOL, CANCEL_AUTOMATION_TOOL, CANCEL_RESEARCH_TOOL, UPDATE_DIRECTIVES_TOOL,
   ];
+  if (reflexionEnabled()) tools.push(UPDATE_MEMORY_TOOL); // the kill switch also unregisters the delegate tool
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
   if (gmailConnected) tools.push(DISCONNECT_GMAIL_TOOL);
 
@@ -127,7 +150,7 @@ export async function chat(
   try {
     const res = await callConvoLLM({
       role: 'convo',
-      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools, history, textToSend),
+      system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools, history, textToSend, agentTz || undefined),
       tools,
       jsonBubbles: true,   // force the schema-valid envelope at the API on BOTH providers
       toolsViaJson: true,  // tools are WRITTEN into that envelope (tool_calls), never sent natively

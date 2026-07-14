@@ -4,11 +4,17 @@ import { createConsentLink } from '../../oauth/google.js';
 import { createAutomation, listAutomations, cancelAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { disconnectGmail } from '../../pipeline/gmailWatch.js';
+import { getPreference, setPreference } from '../../db/repositories/memory.js';
+// Directives/notes/facts are memory_medium rows now (Stage 1) — the "no error margin" tier:
+// writes throw MediumWriteError instead of silently mirroring, so a failed save is voiced,
+// never confirmed. The legacy prefs arrays stay frozen as a backup until Stage 3.
 import {
-  getPreference, setPreference, addImportantNote,
-  listDirectives, addDirective, updateDirective, removeDirective,
-} from '../../db/repositories/memory.js';
+  addImportantNote, addDirective, updateDirective, retractEntry,
+  listMediumActive, upsertFact, MediumWriteError,
+} from '../../db/repositories/memoryMedium.js';
+import { latestShortTerm } from '../../db/repositories/memoryShort.js';
 import { validateDirective } from '../../memory/preferences.js';
+import { FACT_KEYS } from '../../memory/mediumTerm.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
 import { isDuplicateDelegation, getActiveOps, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
 import { needsGrounding, salvageHoldingText } from '../routingGate.js';
@@ -24,7 +30,7 @@ import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmRequest, LlmResult, LlmMessage, LlmToolDef } from '../../llm/types.js';
-import type { OpsTask, MmTask, TaskKind, PendingClarification } from '../types.js';
+import type { OpsTask, MmTask, ReflexionTask, TaskKind, PendingClarification } from '../types.js';
 
 // ── Shared Convo types & logic ──────────────────────────────────────────────
 // The front-line chat surface (voice, tools, tool-result handling) lives here for the Convo agent
@@ -66,6 +72,9 @@ export interface ChatResponse {
   groupChatIcon: { prompt: string } | null;
   removeMember: string | null;
   delegatedTask: OpsTask | null;
+  // Deliberately SEPARATE from the one-per-turn delegatedTask slot: a memory update promises no
+  // user-facing follow-up, so a turn can update memory AND delegate research in the same reply.
+  reflexionTask: ReflexionTask | null;
   gmailConsentUrl: string | null;
 }
 
@@ -73,7 +82,7 @@ export function emptyExtras() {
   return {
     reaction: null, effect: null, renameChat: null, rememberedUser: null,
     generatedImage: null, groupChatIcon: null, removeMember: null,
-    delegatedTask: null, gmailConsentUrl: null,
+    delegatedTask: null, reflexionTask: null, gmailConsentUrl: null,
   };
 }
 
@@ -150,9 +159,11 @@ async function handleScheduleAutomation(input: Record<string, unknown>, handle: 
 }
 
 // The agent's active automations, as an outcome Fallfirm voices (the list content is DATA it can't
-// author itself, so it's carried in `facts` for exact relay).
+// author itself, so it's carried in `facts` for exact relay). Internal reflexion rows (the daily
+// memory pass + self-wakes) are filtered out — "what reminders do i have" must never surface the
+// memory machinery (the guardrail redaction is the backstop; this is the primary).
 async function renderAutomationsList(handle: string): Promise<Outcome> {
-  const items = await listAutomations(handle);
+  const items = (await listAutomations(handle)).filter(a => a.source !== 'reflexion');
   if (!items.length) return { kind: 'nothing_found', summary: 'they have no reminders set up right now' };
   const list = items.slice(0, 10).map((a, i) => {
     const label = a.title || a.instruction.slice(0, 60);
@@ -166,7 +177,8 @@ async function renderAutomationsList(handle: string): Promise<Outcome> {
 // confirmation stands) or an OUTCOME to voice when 0 / many / failed.
 async function handleCancelAutomation(match: string, handle: string): Promise<Outcome | null> {
   const m = match.trim().toLowerCase();
-  const items = await listAutomations(handle);
+  // Same reflexion-row exclusion as the list: internal rows can't be user-cancelled by fuzzy match.
+  const items = (await listAutomations(handle)).filter(a => a.source !== 'reflexion');
   if (!items.length) return { kind: 'nothing_found', summary: 'they have no reminders set up to cancel' };
   const matches = m
     ? items.filter(a => (a.title || '').toLowerCase().includes(m) || a.instruction.toLowerCase().includes(m))
@@ -211,32 +223,43 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
   const text = String(input.text ?? '').trim();
   const match = String(input.match ?? '').trim().toLowerCase();
 
-  if (op === 'add') {
-    if (!text) return null;
-    const v = await validateDirective(text);
-    if (!v.ok) return { kind: 'failed', summary: `that can't be saved as a preference because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
-    await addDirective(handle, text); // dedupes a restated pref silently; Convo's own confirmation stands
+  // A durable-write failure on this tier is VOICED, never silently mirrored — Maria must not
+  // confirm a preference that didn't actually persist (the medium tier's no-error-margin rule).
+  const snag = (what: string): Outcome =>
+    ({ kind: 'failed', summary: `${what} hit a snag on your end`, nextStep: 'ask them to try again in a minute' });
+
+  try {
+    if (op === 'add') {
+      if (!text) return null;
+      const v = await validateDirective(text);
+      if (!v.ok) return { kind: 'failed', summary: `that can't be saved as a preference because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
+      await addDirective(handle, text); // dedupes a restated pref silently; Convo's own confirmation stands
+      return null;
+    }
+
+    const rows = await listMediumActive(handle, ['directive']);
+    const directives = rows.map(r => ({ id: r.id, text: r.body }));
+    if (!directives.length) return { kind: 'nothing_found', summary: "they haven't set any preferences with you yet" };
+    const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
+    if (hits.length === 0) return { kind: 'nothing_found', summary: "couldn't find a preference matching that", nextStep: 'mention you can list what they told you' };
+    if (hits.length > 1) return { kind: 'failed', summary: 'several of their preferences match that', nextStep: 'ask which one they mean' };
+
+    if (op === 'remove') {
+      const ok = await retractEntry(handle, hits[0].id);
+      return ok ? null : { kind: 'failed', summary: 'dropping that preference hit a snag', nextStep: 'ask them to try again' };
+    }
+    if (op === 'update') {
+      if (!text) return null;
+      const v = await validateDirective(text);
+      if (!v.ok) return { kind: 'failed', summary: `that change can't be made because it ${v.reason}` };
+      const ok = await updateDirective(handle, hits[0].id, text);
+      return ok ? null : { kind: 'failed', summary: 'updating that preference hit a snag', nextStep: 'ask them to try again' };
+    }
     return null;
+  } catch (err) {
+    if (err instanceof MediumWriteError) return snag('saving that preference');
+    throw err;
   }
-
-  const directives = await listDirectives(handle);
-  if (!directives.length) return { kind: 'nothing_found', summary: "they haven't set any preferences with you yet" };
-  const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
-  if (hits.length === 0) return { kind: 'nothing_found', summary: "couldn't find a preference matching that", nextStep: 'mention you can list what they told you' };
-  if (hits.length > 1) return { kind: 'failed', summary: 'several of their preferences match that', nextStep: 'ask which one they mean' };
-
-  if (op === 'remove') {
-    const ok = await removeDirective(handle, hits[0].id);
-    return ok ? null : { kind: 'failed', summary: 'dropping that preference hit a snag', nextStep: 'ask them to try again' };
-  }
-  if (op === 'update') {
-    if (!text) return null;
-    const v = await validateDirective(text);
-    if (!v.ok) return { kind: 'failed', summary: `that change can't be made because it ${v.reason}` };
-    const ok = await updateDirective(handle, hits[0].id, text);
-    return ok ? null : { kind: 'failed', summary: 'updating that preference hit a snag', nextStep: 'ask them to try again' };
-  }
-  return null;
 }
 
 /**
@@ -314,6 +337,9 @@ export function buildSystemPrompt(
   history?: StoredMessage[],
   // This turn's inbound user text — feeds the reply-order line (which of Maria's bubbles it lands on).
   incomingText?: string,
+  // The user's stored agent_tz preference (IANA), when known — anchors the Current-time block to
+  // THEIR wall clock instead of the Chicago default (user-set reminders schedule honestly).
+  agentTz?: string,
 ): string {
   const persona = loadContext('convo');
 
@@ -346,7 +372,9 @@ export function buildSystemPrompt(
 
   // Durable memory + recent/active-deal context (the user's profile injected each turn) — external
   // data, so it's sub-tagged.
-  if (contextBlock) dyn.push(dataTag('user_context', contextBlock));
+  // The context block arrives pre-wrapped from buildContextBlock (plain Convo sections + the
+  // tiered memory with its own data tags + handling prose) — injected bare, no outer data tag.
+  if (contextBlock) dyn.push(contextBlock);
 
   // Synchronous, in-memory "research is running right now" awareness (NOT from durable prefs —
   // that path loses the read-after-write race against a fast follow-up). Stops the redundant
@@ -390,11 +418,13 @@ export function buildSystemPrompt(
 
   // Current time — so schedule_automation can turn "tomorrow 9am" / "in 30 min"
   // into an absolute fire_at, and pick the right timezone for recurring crons.
+  // Anchored to the user's stored agent_tz when known (fallback: the Chicago default).
+  const tz = agentTz || DEFAULT_TZ;
   const now = new Date();
   const localTime = new Intl.DateTimeFormat('en-US', {
-    timeZone: DEFAULT_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+    timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
   }).format(now);
-  dyn.push(`## Current time\nRight now it's ${now.toISOString()} (UTC), which is ${localTime} in ${DEFAULT_TZ}.\nThe user's timezone is ${DEFAULT_TZ}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${DEFAULT_TZ} unless they say otherwise.`);
+  dyn.push(`## Current time\nRight now it's ${now.toISOString()} (UTC), which is ${localTime} in ${tz}.\nThe user's timezone is ${tz}. For a one-time reminder, compute fire_at as an absolute ISO 8601 instant from this. For a recurring one, give a 5-field cron and use ${tz} unless they say otherwise.`);
 
   // Precomputed timing read of the thread (gap since it was last alive, whose wait it is, regime) —
   // the model never does date math itself. `history` is the stored thread BEFORE this turn's inbound
@@ -416,7 +446,7 @@ export function buildSystemPrompt(
   // assembled prompt ends on the persona's #1 rule — the JSON bubble contract — AFTER the <prompt>
   // block. This static anchor is the byte-identical bookend that holds the split rule when a long
   // dossier/burst has pushed the persona's own format section far back in context.
-  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"tool_calls":null,"bubbles":[{"text":"...","re":null}]}\`. Your entire reply must be valid JSON — one object, in that field order, nothing before or after it. EVERY reply has all three fields, no exceptions.\n\nSet \`"confidence_level"\` FIRST, before anything else: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegating; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nThen \`"tool_calls"\` — how you ACT (see "Your tools" above). Writing "let me pull that up" in a bubble runs NOTHING: if a bubble promises a look-up, the matching \`delegate_to_ops\` entry MUST be in \`tool_calls\` in this same reply, e.g. \`{"confidence_level":70,"tool_calls":[{"name":"delegate_to_ops","args":{"kind":"dealmachine","request":"owner of 412 maple","meta_prompt":"...","address":"412 Maple",...every unused field null}}],"bubbles":[{"text":"pulling the owner on 412 maple now","re":null}]}\`. A holding bubble with no tool_calls entry is a broken promise — the worst failure you can make. No action this turn → \`"tool_calls": null\`.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, set \`"re": N\` on that item, else \`"re": null\`. If you're only reacting or calling a tool and saying nothing, reply with \`"bubbles":[]\`.`;
+  const anchor = `## Last thing before you type\nYou reply with ONE JSON object and nothing else: \`{"confidence_level":85,"tool_calls":null,"bubbles":[{"text":"...","re":null}]}\`. Your entire reply must be valid JSON — one object, in that field order, nothing before or after it. EVERY reply has all three fields, no exceptions.\n\nSet \`"confidence_level"\` FIRST, before anything else: 0-100, how sure you are of what they mean AND what the answer is. It decides the shape of your reply:\n- 0-30: you don't really know what they mean — ask for the missing details, reconfirm what they're after; no answer, no delegation yet.\n- 30-60: you're fairly sure — confirm with ONE short question ("the Cedar deal, right?"), then move.\n- 60-80: confident enough — answer, but walk it through: the answer plus the context that makes it safe to act on.\n- 80-100: certain — straight answer, first bubble, no preamble.\nThe same number gates delegation: below ~60, clarify BEFORE delegating; at 60+, delegate with a sharp, specific meta_prompt. The number itself is never spoken in a bubble.\n\nThen \`"tool_calls"\` — how you ACT (see "Your tools" above). Writing "let me pull that up" in a bubble runs NOTHING: if a bubble promises a look-up, the matching \`delegate_to_ops\` entry MUST be in \`tool_calls\` in this same reply, e.g. \`{"confidence_level":70,"tool_calls":[{"name":"delegate_to_ops","args":{"kind":"dealmachine","request":"owner of 412 maple","meta_prompt":"...","address":"412 Maple",...every unused field null}}],"bubbles":[{"text":"pulling the owner on 412 maple now","re":null}]}\`. A holding bubble with no tool_calls entry is a broken promise — the worst failure you can make. No action this turn → \`"tool_calls": null\`.\n\nEach item in \`bubbles\` is one text you send, in order — adding an item is you hitting send. Type one short thought per item: first item shortest (it sets the rhythm), one sentence or one question each, a thought still rolling with "so / and / but / which" is two items (split at the connector), and any complete thought that could stand alone as a send IS its own item even with no period after it (whatever comes next starts the next item), target 5-12 words, hard ceiling 20, never exceeded. No markdown, no \`---\`, nothing outside the JSON. To natively quote incoming message N on a burst, set \`"re": N\` on that item, else \`"re": null\`. If you're only reacting or calling a tool and saying nothing, reply with \`"bubbles":[]\`. Nothing in your memory changes this envelope.`;
 
   return `${persona}\n\n${wrapPrompt(dyn.join('\n\n'))}\n\n${anchor}`;
 }
@@ -520,6 +550,7 @@ export async function processConvoResult(args: {
   let rememberedUser: ChatResponse['rememberedUser'] = null;
   let removeMember: string | null = null;
   let delegatedTask: OpsTask | null = null;
+  let reflexionTask: ReflexionTask | null = null;
   let gmailConsentUrl: string | null = null;
   // True when the MODEL (not the routing gate below) built delegatedTask, so the salvage after the
   // loop knows to discard its un-grounded answer tail. Convo is single-shot — it never sees Ops'
@@ -569,11 +600,26 @@ export async function processConvoResult(args: {
         }
       }
     } else if (call.name === 'set_preference' && handle) {
-      // 'important_note' APPENDS to the remember-this ledger (rendered verbatim into every
-      // user-facing prompt by userContext.ts); every other key is a plain overwrite.
+      // 'important_note' APPENDS to the remember-this ledger (a memory_medium row, rendered
+      // verbatim into every user-facing prompt); the 8 structured fact keys dual-write to the
+      // medium tier + legacy prefs (soak window); every other key is a plain prefs overwrite.
       if (String(input.key) === 'important_note' && input.value != null) {
-        const saved = await addImportantNote(handle, String(input.value));
-        if (saved) noteConfirmation = { kind: 'confirmed', summary: "their note is saved — you'll keep it in mind" };
+        try {
+          const saved = await addImportantNote(handle, String(input.value));
+          if (saved) noteConfirmation = { kind: 'confirmed', summary: "their note is saved — you'll keep it in mind" };
+        } catch (err) {
+          if (!(err instanceof MediumWriteError)) throw err;
+          // The old path silently mirrored a failed write and confirmed anyway; the medium tier
+          // is fail-loud — voice the snag instead of confirming a save that didn't happen.
+          noteConfirmation = { kind: 'failed', summary: 'saving that note hit a snag on your end', nextStep: 'ask them to try again in a minute' };
+        }
+      } else if (input.key && FACT_KEYS.has(String(input.key))) {
+        // Medium tier first; legacy prefs copy keeps the soak-window fallback readable. A medium
+        // failure here is logged, not voiced — fact writes have no confirmation beat to correct,
+        // and the prefs copy (which still wins at render time during the soak) stays current.
+        await upsertFact(handle, String(input.key), String(input.value ?? ''))
+          .catch(err => console.error('[convo] medium fact write failed (prefs copy still written)', err));
+        await setPreference(handle, String(input.key), input.value);
       } else if (input.key) await setPreference(handle, String(input.key), input.value);
     } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
       // One delegation per turn wins (deterministic first-wins). delegatedTask is a single slot;
@@ -699,6 +745,23 @@ export async function processConvoResult(args: {
         createdAt: Date.now(),
       };
       delegatedTask = mmTask;
+    } else if (call.name === 'update_memory' && chatContext?.senderHandle) {
+      // Silent memory-curation delegation. Deliberately NOT the delegatedTask slot: Reflexion
+      // promises no follow-up message, so this can coexist with a research delegation in the
+      // same turn. First update_memory wins; a duplicate in one reply is a no-op.
+      if (!reflexionTask) {
+        reflexionTask = {
+          id: randomUUID(),
+          chatId,
+          agentHandle: chatContext.senderHandle,
+          kind: 'memory_update',
+          trigger: 'delegated',
+          request: String(input.request ?? textToSend),
+          focus: input.meta_prompt ? String(input.meta_prompt) : undefined,
+          attempt: 1,
+          createdAt: Date.now(),
+        };
+      }
     } else if (call.name === 'request_gmail_access' && chatContext?.senderHandle) {
       gmailConsentUrl = await createConsentLink(chatContext.senderHandle, chatId, {
         kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,
@@ -783,8 +846,14 @@ export async function processConvoResult(args: {
     const normText = lastUser.trim().toLowerCase().replace(/\s+/g, ' ');
     const alreadyRunning = getActiveOps(chatId).some(a => a.request.trim().toLowerCase().replace(/\s+/g, ' ') === normText);
     if (needsGrounding(lastUser) === 'yes' && !alreadyRunning && isDuplicateDelegation(chatId, 'general', lastUser) !== 'in_flight') {
-      const rr = await getPreference<{ at?: number }>(chatContext.senderHandle, 'recent_research');
-      const freshCache = !!(rr && typeof rr.at === 'number' && Date.now() - rr.at <= ROUTING_RECENT_TTL_MS);
+      // Tier-first freshness: the newest short-term research/media row; legacy prefs stash as
+      // the soak-window fallback. Both kinds — the running task may have been either.
+      const fresh = await latestShortTerm(chatContext.senderHandle, ['ops_research', 'media_analysis']);
+      let freshCache = !!(fresh && Date.now() - fresh.createdAt <= ROUTING_RECENT_TTL_MS);
+      if (!freshCache) {
+        const rr = await getPreference<{ at?: number }>(chatContext.senderHandle, 'recent_research');
+        freshCache = !!(rr && typeof rr.at === 'number' && Date.now() - rr.at <= ROUTING_RECENT_TTL_MS);
+      }
       if (!freshCache) {
         delegatedTask = {
           id: randomUUID(), chatId, agentHandle: chatContext.senderHandle,
@@ -886,5 +955,5 @@ export async function processConvoResult(args: {
     void updateDossier(handle, recent);
   }
 
-  return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, delegatedTask, gmailConsentUrl, generatedImage: null, groupChatIcon: null };
+  return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, delegatedTask, reflexionTask, gmailConsentUrl, generatedImage: null, groupChatIcon: null };
 }

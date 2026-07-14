@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getSupabase, logDbError } from '../client.js';
 import { mem } from '../memory.js';
 import { nextRunAt as cronNextRunAt } from '../../pipeline/cron.js';
+import { dateTimeInZone } from '../../pipeline/zonedTime.js';
 import type { Automation, NewAutomation } from '../types.js';
 
 const LEASE_MS = 10 * 60 * 1000; // matches claim_due_automations' stuck-claim recovery window
@@ -132,6 +133,7 @@ export async function createAutomation(a: NewAutomation): Promise<Automation | n
     dedupeKey: a.dedupeKey ?? null,
   };
   mem.automations.set(automation.id, automation);
+  noteMemCreated(automation.id); // the mem row has no created_at; countWakesToday needs one
   return automation;
 }
 
@@ -262,6 +264,88 @@ export async function rearmDeadlineReminder(agentHandle: string, dedupeKey: stri
       && (REARMABLE as readonly string[]).includes(a.status)) {
       mem.automations.set(id, {
         ...a, nextRunAt, instruction, status: 'active', claimedAt: null, attempts: 0, lastError: null,
+      });
+    }
+  }
+}
+
+/**
+ * Reflexion wake budget: how many self-scheduled wake rows this handle CREATED since local
+ * midnight in their timezone. Counts created rows of any status — a cancelled or failed wake
+ * still consumed budget (the conservative reading the ≤N/day cap wants).
+ */
+export async function countWakesToday(agentHandle: string, timeZone: string): Promise<number> {
+  // Today's Y-M-D on the user's wall clock → the UTC instant of their local midnight.
+  const ymd = new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+  const midnightMs = dateTimeInZone(ymd, { hour: 0 }, timeZone);
+  const sinceIso = new Date(Number.isFinite(midnightMs) ? midnightMs : Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { count, error } = await supabase.from('automations')
+        .select('id', { count: 'exact', head: true })
+        .eq('agent_handle', agentHandle)
+        .eq('source', 'reflexion')
+        .eq('schedule_kind', 'once')
+        .gte('created_at', sinceIso);
+      if (error) throw error;
+      return count ?? 0;
+    } catch (error) {
+      logDbError('countWakesToday', error);
+      // Fail CLOSED for a budget check: an unreadable count must not grant unlimited wakes.
+      return Number.MAX_SAFE_INTEGER;
+    }
+  }
+  const since = Date.parse(sinceIso);
+  let n = 0;
+  for (const a of mem.automations.values()) {
+    if (a.agentHandle === agentHandle && a.source === 'reflexion' && a.scheduleKind === 'once'
+      && (memCreatedAt.get(a.id) ?? 0) >= since) n++;
+  }
+  return n;
+}
+
+// The mem fallback has no created_at column; track it locally for the wake-budget window.
+const memCreatedAt = new Map<string, number>();
+export function noteMemCreated(id: string): void {
+  memCreatedAt.set(id, Date.now());
+}
+
+/**
+ * Update an existing row's timezone/chat (and recompute its next cron fire) in place —
+ * the tz-change reconciliation for Reflexion's daily row. Modeled on rearmDeadlineReminder.
+ * No-op when no matching active row exists.
+ */
+export async function retimeAutomation(agentHandle: string, dedupeKey: string, timezone: string, chatId: string): Promise<void> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('automations').select('*')
+        .eq('agent_handle', agentHandle).eq('dedupe_key', dedupeKey)
+        .eq('status', 'active').maybeSingle();
+      if (error) throw error;
+      if (!data) return;
+      const row = rowToAutomation(data);
+      if (row.timezone === timezone && row.chatId === chatId) return;
+      const patch: Record<string, unknown> = { timezone, chat_id: chatId };
+      if (row.scheduleKind === 'cron' && row.cron) patch.next_run_at = cronNextRunAt(row.cron, timezone, new Date());
+      const { error: upErr } = await supabase.from('automations').update(patch).eq('id', row.id);
+      if (upErr) throw upErr;
+      return;
+    } catch (error) {
+      logDbError('retimeAutomation', error);
+      return;
+    }
+  }
+  for (const [id, a] of mem.automations) {
+    if (a.agentHandle === agentHandle && a.dedupeKey === dedupeKey && a.status === 'active') {
+      if (a.timezone === timezone && a.chatId === chatId) return;
+      mem.automations.set(id, {
+        ...a, timezone, chatId,
+        nextRunAt: a.scheduleKind === 'cron' && a.cron ? cronNextRunAt(a.cron, timezone, new Date()) : a.nextRunAt,
       });
     }
   }

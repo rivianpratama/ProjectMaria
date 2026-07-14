@@ -165,7 +165,9 @@ export interface NewReminder {
 // ---------------------------------------------------------------------------
 export type AutomationStatus = 'active' | 'paused' | 'done' | 'cancelled' | 'failed';
 export type ScheduleKind = 'once' | 'cron';
-export type AutomationSource = 'convo' | 'email' | 'ops';
+// 'reflexion' rows are the memory curator's daily pass + self-scheduled wakes: claimed by the
+// same Autonome runner but routed to a SILENT branch (never voiced, never listed to the user).
+export type AutomationSource = 'convo' | 'email' | 'ops' | 'reflexion';
 
 export interface Automation {
   id: string;

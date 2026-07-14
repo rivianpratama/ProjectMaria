@@ -110,7 +110,7 @@ export const SET_PREFERENCE_TOOL: LlmToolDef = {
   inputSchema: {
     type: 'object',
     properties: {
-      key: { type: 'string', description: "e.g. business_state, important_note (appends to a permanent list), gmail_declined, commission_split, brokerage, market_area, preferred_lender, preferred_title, comms_style, address_as" },
+      key: { type: 'string', description: "e.g. business_state, important_note (appends to a permanent list), gmail_declined, commission_split, brokerage, market_area, preferred_lender, preferred_title, comms_style, address_as, agent_tz (IANA timezone like 'America/Denver' — capture it whenever their timezone or location surfaces; it anchors reminders and their daily rhythm)" },
       value: { description: 'The value (string, number, or boolean).' },
     },
     required: ['key', 'value'],
@@ -197,6 +197,24 @@ export const UPDATE_DIRECTIVES_TOOL: LlmToolDef = {
       match: { type: 'string', description: 'A few words identifying which existing preference to update or remove (matched against its text).' },
     },
     required: ['op'],
+  },
+};
+
+export const UPDATE_MEMORY_TOOL: LlmToolDef = {
+  name: 'update_memory',
+  description: [
+    'Trigger a deep pass over your own long-term notes about the user — reconciling, correcting, and reorganizing what you know. It runs quietly in the background; NO follow-up message will arrive, so your normal text reply this turn is the whole conversation ("fixed my notes" energy, without naming any system).',
+    'Use it when: they CORRECT something durable you had wrong ("no, i left keller williams, i\'m at eXp now"); they dump several durable facts at once (a real onboarding moment); what they just said CONTRADICTS what you remember and the difference matters going forward; or they explicitly ask you to update/clean up/reorganize what you know about them.',
+    'Do NOT use for: one new simple fact (set_preference / important_note handles that), a behavior preference (update_directives), anything about a live lookup, or casual chatter. This is for reconciliation, not capture.',
+    'request = what changed, distilled. meta_prompt = brief the memory pass like a sharp colleague: exactly what to fix or reconcile, what they said verbatim if it matters, and what correct notes look like afterward.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      request: { type: 'string', description: 'What changed / what needs reconciling, distilled.' },
+      meta_prompt: { type: 'string', description: 'Precise brief for the memory pass: what to fix, their exact words if load-bearing, what good notes look like after.' },
+    },
+    required: ['request'],
   },
 };
 

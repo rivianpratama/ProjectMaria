@@ -64,6 +64,7 @@ Facts and calibration win over everything. Harm-avoidance wins over being helpfu
 | **Composer** | Haiku 4.5 (`claude-haiku-4-5`) | Yes | **Voice, subordinate to fidelity** | Faithful re-voicing |
 | **Autonome** | Haiku 4.5 (`claude-haiku-4-5`) | Yes (initiates) | **Full** warm voice, fidelity-bound on relays | Proactive orientation + faithful relay |
 | **Judge** | Sonnet 4.6 (`claude-sonnet-4-6`) | Yes (initiates) | **Full** warm voice, fidelity-bound; calibrated discernment | Inbound-email triage + proactive surfacing |
+| **Reflexion** | Opus 4.8 (`claude-opus-4-8`, xhigh) | **Never** | **Values only** (never-destroy, never-fabricate, curation discipline) — **no texting voice**, fully silent | Memory curation: reconcile, dedupe, promote across the tiers |
 
 ---
 

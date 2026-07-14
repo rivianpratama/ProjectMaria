@@ -236,6 +236,9 @@ const KIND_TOOLS: Record<TaskKind, string[]> = {
   // MM-only kind: a media_read task never enters the Ops loop (it runs runMmTask). The entry exists
   // only because Record<TaskKind, …> is total.
   media_read: [],
+  // Reflexion-only kind: a memory_update task never enters the Ops loop either (it runs
+  // runReflexion, silent). Total-Record placeholder, same as media_read.
+  memory_update: [],
   general: Object.keys(ALL_OPS_TOOLS), // full union — see note above
 };
 

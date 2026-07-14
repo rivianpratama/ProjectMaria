@@ -5,6 +5,7 @@
 // without it, push is simply off and the backstop poll carries discovery.
 import { watchMailbox, stopWatch } from '../services/gmail.js';
 import { getMemory, setPreference, setPreferences } from '../db/repositories/memory.js';
+import { expireShortTermNow } from '../db/repositories/memoryShort.js';
 import { listConnectedHandles, getGmailToken, revokeGmailToken } from '../db/repositories/tokens.js';
 import { clearEmailIndex } from '../db/repositories/emails.js';
 import { GmailReauthRequired, revokeGoogleGrant } from '../oauth/google.js';
@@ -84,6 +85,8 @@ export async function disconnectGmail(handle: string): Promise<DisconnectResult>
   });
   // 5. Drop the local mail search index — a logout must leave no mail content behind.
   await clearEmailIndex(handle);
+  // 6. Expire the short-term email flags too — same "no mail residue" rule as the index.
+  await expireShortTermNow(handle, ['email_flag']);
   console.log(`[watch] disconnected Gmail for ${handle}`);
   return { wasConnected: true };
 }

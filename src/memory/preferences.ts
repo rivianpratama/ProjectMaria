@@ -81,14 +81,12 @@ export function sanitizeDirectives(directives: Directive[]): Directive[] {
 }
 
 /**
- * Render the "USER PREFERENCES (override style only)" block from a prefs blob. Pure — callers
- * that already have the memory loaded (buildContextBlock) use this directly to avoid a second
- * DB read. Returns '' when there are no safe directives, so the block only appears when it has
+ * Render the "USER PREFERENCES (override style only)" block from directive rows. Pure.
+ * Returns '' when there are no safe directives, so the block only appears when it has
  * content. Placed at the END of a system prompt (recency) while hard rules stay anchored at top.
  */
-export function renderPreferenceBlock(prefs: Record<string, unknown> | undefined): string {
-  const raw = Array.isArray(prefs?.directives) ? (prefs!.directives as Directive[]) : [];
-  const safe = sanitizeDirectives(raw.filter(d => d && typeof d.text === 'string'));
+export function renderDirectiveBlock(directives: Directive[]): string {
+  const safe = sanitizeDirectives(directives.filter(d => d && typeof d.text === 'string'));
   if (!safe.length) return '';
   const lines = safe.map(d => `- ${d.text.trim()}`).join('\n');
   return [
@@ -105,10 +103,26 @@ export function renderPreferenceBlock(prefs: Record<string, unknown> | undefined
   ].join('\n');
 }
 
-/** Async convenience for agents that don't already have memory loaded (Composer/Autonome/Judge). */
+/**
+ * Legacy prefs-blob variant — the transition-window fallback for rows not yet in
+ * memory_medium (renders prefs.directives). New code should pass rows to
+ * renderDirectiveBlock (via mediumTerm's loadMediumBundle) instead.
+ */
+export function renderPreferenceBlock(prefs: Record<string, unknown> | undefined): string {
+  const raw = Array.isArray(prefs?.directives) ? (prefs!.directives as Directive[]) : [];
+  return renderDirectiveBlock(raw);
+}
+
+/** Async convenience for agents that don't already have memory loaded (Composer/Autonome/Judge).
+ *  Reads the medium tier first; falls back to the legacy prefs array during the soak window. */
 export async function buildPreferenceBlock(handle: string | undefined): Promise<string> {
   if (!handle) return '';
   try {
+    const { listMediumActive } = await import('../db/repositories/memoryMedium.js');
+    const rows = await listMediumActive(handle, ['directive']);
+    if (rows.length) {
+      return renderDirectiveBlock(rows.map(r => ({ id: r.id, text: r.body, createdAt: r.createdAt })));
+    }
     const directives = await listDirectives(handle);
     return renderPreferenceBlock({ directives });
   } catch (err) {

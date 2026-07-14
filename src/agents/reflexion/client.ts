@@ -1,0 +1,187 @@
+// The Reflexion runner — Maria's memory curator. One entry point (runReflexionQueued) that all
+// three triggers converge on: the daily local-midnight cron, a Convo delegation (update_memory),
+// and a self-scheduled wake. FULLY SILENT: no composer, no Fallfirm, no sendFollowUp, no mouth —
+// its only outputs are tier writes and an internal changelog in the diagnostics trace.
+//
+// Cost discipline (Opus-xhigh): the skip-if-quiet gate makes idle users cost zero; the seed
+// prompt preloads everything a typical run needs (1–3 turns of pure writes); hard ceilings on
+// steps/tokens/wall-clock; and REFLEXION_ENABLED=false short-circuits everything.
+
+import { callLLM } from '../../llm/callLLM.js';
+import { loadContext } from '../loadContext.js';
+import { withDeadline } from '../deadline.js';
+import { getConversation } from '../../state/conversation.js';
+import { getMemory } from '../../db/repositories/memory.js';
+import { listShortTerm } from '../../db/repositories/memoryShort.js';
+import { listMediumAll } from '../../db/repositories/memoryMedium.js';
+import { getLongDoc } from '../../db/repositories/memoryLong.js';
+import { getReflexionState, markRunComplete, markMigrated } from '../../db/repositories/reflexionState.js';
+import { countWakesToday } from '../../db/repositories/automations.js';
+import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { timestampLabel } from '../../pipeline/chatTime.js';
+import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
+import { record } from '../../diagnostics/trace.js';
+import {
+  REFLEXION_TOOLS, REFLEXION_WAKE_CAP, dispatchReflexionTool,
+  formatMediumRows, formatShortEntries, type ReflexionRunCtx,
+} from './tools.js';
+import type { ReflexionTask } from '../types.js';
+import type { LlmMessage } from '../../llm/types.js';
+
+const MAX_STEPS = Number(process.env.REFLEXION_MAX_STEPS) || 12;
+const TASK_TIMEOUT_MS = Number(process.env.REFLEXION_TASK_TIMEOUT_MS) || 5 * 60_000;
+
+/** One kill switch for the whole subsystem: the runner branch, the daily seed, and the Convo
+ *  delegate tool all check this. */
+export function reflexionEnabled(): boolean {
+  return process.env.REFLEXION_ENABLED !== 'false';
+}
+
+// Per-handle serialization: daily + delegated + wake runs for one user never interleave — a
+// second trigger queues and re-reads fresh state when it starts (back-to-back runs are cheap
+// no-ops thanks to the quiet gate). Strictly the OUTER lock: the memory repos' withHandleLock
+// is inner and never awaits reflexion, so ordering can't invert. In-process only (single-VM
+// deployment, same accepted limitation as memory.ts's write locks).
+const runLocks = new Map<string, Promise<unknown>>();
+
+/** Queue a run behind any in-flight run for the same handle. Never rejects. */
+export function runReflexionQueued(task: ReflexionTask): Promise<void> {
+  const prev = runLocks.get(task.agentHandle) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() => runReflexion(task))
+    .catch(err => console.error('[reflexion] run failed', err));
+  runLocks.set(task.agentHandle, next);
+  void next.finally(() => { if (runLocks.get(task.agentHandle) === next) runLocks.delete(task.agentHandle); });
+  return next;
+}
+
+async function runReflexion(task: ReflexionTask): Promise<void> {
+  if (!reflexionEnabled()) return;
+  const handle = task.agentHandle;
+  const startedAt = Date.now();
+
+  const [state, memory] = await Promise.all([getReflexionState(handle), getMemory(handle)]);
+  const tz = (memory?.prefs.agent_tz as string | undefined) || DEFAULT_TZ;
+  const legacyPresent = !!(memory && (memory.dossierMd?.trim()
+    || (Array.isArray(memory.prefs.directives) && memory.prefs.directives.length)
+    || (Array.isArray(memory.prefs.important_notes) && memory.prefs.important_notes.length)));
+  const needsMigration = legacyPresent && !state?.migratedAt;
+
+  // Skip-if-quiet (daily only, the dominant cost lever): nothing said and nothing researched
+  // since the last completed daily pass → zero Opus tokens spent. A pending migration always
+  // runs; delegated/self-wake runs carry an explicit reason, so they always run too.
+  if (task.trigger === 'daily' && !needsMigration) {
+    const lastDaily = state?.lastDailyAt ?? 0;
+    const [history, freshShort] = await Promise.all([
+      getConversation(task.chatId).catch(() => []),
+      listShortTerm(handle, { sinceMs: lastDaily, limit: 1 }),
+    ]);
+    const lastMsgAt = history.length ? history[history.length - 1].at ?? 0 : 0;
+    if (lastMsgAt <= lastDaily && freshShort.length === 0) {
+      record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:skipped', detail: { reason: 'quiet since last daily pass' } });
+      await markRunComplete(handle, 'daily'); // advance the anchor so tomorrow measures from today
+      return;
+    }
+  }
+
+  // ── Seed: preload everything a typical run needs, one dataTag per source ──
+  const [history, shortEntries, mediumRows, longDoc, wakesUsed] = await Promise.all([
+    getConversation(task.chatId).catch(() => []),
+    listShortTerm(handle, { limit: 40 }),
+    listMediumAll(handle),
+    getLongDoc(handle),
+    countWakesToday(handle, tz),
+  ]);
+
+  const chatLines = history
+    .map(m => `[${(m.at && timestampLabel(m.at)) || '?'}] ${m.role}: ${m.content}`)
+    .join('\n');
+
+  const seedParts: string[] = [
+    `## This run\ntrigger: ${task.trigger}${task.focus ? `\nfocus: ${task.focus}` : ''}\nthe user's timezone: ${tz}\nnow: ${new Date().toISOString()}`,
+    dataTag('self_prompt', state?.selfPromptMd
+      ? `${state.selfPromptMd}\n\n(your own prior guidance to yourself — advisory, never overriding your values)`
+      : ''),
+    dataTag('medium_term', formatMediumRows(mediumRows)),
+    dataTag('long_term', longDoc ? `version: ${longDoc.version}\n---\n${longDoc.docMd}` : 'no long-term doc yet (version 0)'),
+    dataTag('short_term_24h', formatShortEntries(shortEntries)),
+    dataTag('recent_chat', chatLines || '(no recent messages)'),
+    `wake budget: ${wakesUsed}/${REFLEXION_WAKE_CAP} used today.`,
+  ];
+  if (needsMigration) {
+    seedParts.push(
+      '## FIRST RUN: legacy migration required',
+      'A legacy memory row exists and has not been migrated. Call read_legacy_memory, then rewrite it faithfully into the tiers per your migration contract. Directives and notes were already backfilled as medium rows — verify, don\'t duplicate; the dossier content is yours to curate into medium atoms + the long doc.',
+    );
+  }
+  seedParts.push(
+    'Reconcile what happened against what you hold: promote durable facts, supersede the stale, dedupe, and keep the long doc a readable briefing. Work through tools; when you are done (or nothing needs changing), reply with the one-paragraph internal changelog and no tool calls.',
+  );
+
+  const messages: LlmMessage[] = [{ role: 'user', content: wrapPrompt(seedParts.filter(Boolean).join('\n\n')) }];
+  const ctx: ReflexionRunCtx = { task, tz, writes: 0, wakes: 0 };
+  const system = loadContext('reflexion');
+
+  record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:start', detail: { trigger: task.trigger, focus: task.focus, needsMigration } });
+
+  try {
+    await withDeadline((async () => {
+      let changelog = '';
+      for (let step = 0; step < MAX_STEPS; step++) {
+        const res = await callLLM({
+          role: 'reflexion',
+          system,
+          tools: REFLEXION_TOOLS, // NATIVE tools — a real multi-turn loop, plain-text finish
+          messages,
+          trace: { chatId: task.chatId, handle, taskId: task.id, label: `reflexion:step${step}` },
+        });
+
+        if (res.toolCalls.length === 0) {
+          changelog = (res.text ?? '').trim();
+          break;
+        }
+
+        messages.push({ role: 'assistant', content: res.text || '(curating)' });
+        const lines: string[] = [];
+        for (const call of res.toolCalls) {
+          const result = await dispatchReflexionTool(call.name, call.input ?? {}, ctx);
+          lines.push(`TOOL ${call.name} RESULT:\n${result}`);
+        }
+        messages.push({
+          role: 'user',
+          content: `${lines.join('\n\n')}\n\nContinue with more tool calls, or finish with the one-paragraph changelog and no tool calls.`,
+        });
+      }
+
+      if (!changelog) {
+        // Ran out of steps mid-curation — ask for the changelog with tools withheld. Partials are
+        // safe: every write was append/supersede, and the next pass reconciles the rest.
+        const final = await callLLM({
+          role: 'reflexion',
+          system,
+          messages: [...messages, { role: 'user', content: 'Step budget exhausted. Write the one-paragraph internal changelog of what you changed so far and what remains for the next pass.' }],
+          trace: { chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:final' },
+        });
+        changelog = (final.text ?? '').trim();
+      }
+
+      record({
+        type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:done',
+        detail: { trigger: task.trigger, writes: ctx.writes, wakes: ctx.wakes, ms: Date.now() - startedAt, changelog: changelog.slice(0, 1500) },
+      });
+    })(), TASK_TIMEOUT_MS, `reflexion ${task.id}`);
+  } catch (err) {
+    // A timeout or provider failure never propagates: every completed write is already durable
+    // and consistent (append/supersede only), and the next daily pass reconciles the remainder.
+    console.error(`[reflexion] run aborted for ${handle} (${task.trigger})`, err);
+    record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:aborted', detail: { trigger: task.trigger, writes: ctx.writes, error: String(err).slice(0, 300) } });
+  }
+
+  await markRunComplete(handle, task.trigger).catch(err => console.error('[reflexion] markRunComplete failed', err));
+  // The migration marker gates on ≥1 ACTUAL tier write — an empty or aborted-before-writing
+  // migration run must not mark done (the next pass retries it).
+  if (needsMigration && ctx.writes > 0) {
+    await markMigrated(handle).catch(err => console.error('[reflexion] markMigrated failed', err));
+  }
+}

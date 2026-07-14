@@ -7,31 +7,28 @@ import { getMemory, saveDossier } from '../db/repositories/memory.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
 import { findDealsByAgent } from '../db/repositories/deals.js';
 import { sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
-import { renderPreferenceBlock } from './preferences.js';
-import { renderUserContextBlock } from './userContext.js';
+import { listShortTerm, SHORT_TTL_MS, type ShortTermEntry } from '../db/repositories/memoryShort.js';
+import { getLongDoc, saveLongDoc } from '../db/repositories/memoryLong.js';
+import { loadMediumBundle } from './mediumTerm.js';
+import { PENDING_EMAIL_TTL_MS } from './shortTerm.js';
+import { renderUserMemory } from './wrappers.js';
 import type { StoredMessage, UserProfile } from '../db/types.js';
 
 // stripScopeSections now lives in userContext.ts (so the shared renderer can reuse it without a
-// circular import). Re-exported here to keep the historical import path stable.
+// circular import). Re-exported here to keep the historical import path stable. Same for the
+// short-tier TTLs, which moved to shortTerm.ts with their renderers.
 export { stripScopeSections } from './userContext.js';
+export { RECENT_RESEARCH_TTL_MS, RECENT_RESEARCH_MAX_CHARS, PENDING_EMAIL_TTL_MS } from './shortTerm.js';
 
 const THROTTLE_MS = 2 * 60 * 1000; // refresh a dossier at most this often
 const lastUpdate = new Map<string, number>();
 
-// How long a stashed Ops result stays usable for follow-ups before Convo should re-delegate.
-const RECENT_RESEARCH_TTL_MS = 45 * 60 * 1000;
-const RECENT_RESEARCH_MAX_CHARS = 600;
-
 // How long a "Maria asked a steering question after a thin look" marker stays live. The agent's
 // reply within this window is treated as the answer to that question (Convo re-delegates a refined
 // second look). Exported so the Convo delegate path computes the same freshness/attempt bump.
+// Stays a prefs marker (not a memory tier): it is latest-only control flow with clear-on-condition
+// semantics, not memory.
 export const PENDING_CLARIFICATION_TTL_MS = 30 * 60 * 1000;
-
-// How long a Judge-flagged email stays in Convo's context so it can field the follow-up
-// ("yes, remind me") with the real facts (deadline/subject), not the chat thread. 12h so a
-// quiet-hours flag held overnight and voiced at ~8am still has context when they reply.
-const PENDING_EMAIL_TTL_MS = 12 * 60 * 60 * 1000;
-const PENDING_EMAIL_SHOW = 3; // render at most the few most-recent flagged emails
 
 interface RecentResearch { request?: string; kind?: string; summary?: string; at?: number }
 interface PendingClarificationCtx { request?: string; kind?: string; attempt?: number; at?: number; missingFields?: string[] }
@@ -78,20 +75,27 @@ function renderTenure(profile: UserProfile | null): string {
   return `## How long you've known them\n${line}\nThis is soft context for warmth only — a long-time contact is a regular, a brand-new one gets a lighter touch. Don't recite these dates back to them.`;
 }
 
-/** Assemble the memory + recent-context block injected into the Convo system prompt. */
+/**
+ * Assemble the full context block injected into the Convo system prompt: the Convo-only PLAIN
+ * sections (tenure, active deals, deadlines, pending-clarification — system-derived operational
+ * data, not memory tiers) followed by the WRAPPED memory tiers (wrappers.ts: preamble → short →
+ * medium → flexible LAST for recency). The wrapped part carries its own data tags + handling
+ * prose, so the caller injects this string bare — no dataTag('user_context') around it.
+ */
 export async function buildContextBlock(handle: string): Promise<string> {
-  const [memory, profile, deals, upcoming] = await Promise.all([
+  const [memory, profile, deals, upcoming, shortEntries, medium, longDoc] = await Promise.all([
     getMemory(handle),
     getUserProfile(handle),
     findDealsByAgent(handle),
     sweepUpcomingDeadlines(handle, 72),
+    listShortTerm(handle, { limit: 30 }),
+    loadMediumBundle(handle),
+    getLongDoc(handle),
   ]);
 
   const prefs = memory?.prefs ?? {};
 
-  // Identity + how-to-address + structured prefs + dossier facts come from the shared renderer (the
-  // same block every user-facing agent gets). Directives are appended LAST, below, for recency.
-  const parts: string[] = [renderUserContextBlock(memory, profile, { includeDirectives: false })];
+  const parts: string[] = [];
 
   // Convo-only: how long you've known them (tenure/recency), for relationship warmth.
   const tenure = renderTenure(profile);
@@ -110,16 +114,19 @@ export async function buildContextBlock(handle: string): Promise<string> {
     parts.push(`## Deadlines in the next 72h\n${lines.join('\n')}`);
   }
 
-  // Recent research: the raw Ops result we just voiced. Injected while fresh so Convo can
-  // answer same-topic follow-ups directly instead of re-delegating (see convo Context.md).
+  // Short-tier payload: memory_short rows are the source; the legacy prefs stashes
+  // (recent_research / pending_email_contexts) map into synthetic entries so the soak-window
+  // fallback flows through the same wrapped renderer. Per-kind: fall back only when the tier
+  // has nothing of that kind (dual-writing keeps them equivalent otherwise).
+  const researchEntries = shortEntries.filter(e => e.kind === 'ops_research' || e.kind === 'media_analysis');
   const rr = prefs.recent_research as RecentResearch | undefined;
-  if (rr?.summary && typeof rr.at === 'number' && Date.now() - rr.at <= RECENT_RESEARCH_TTL_MS) {
-    const summary = String(rr.summary).slice(0, RECENT_RESEARCH_MAX_CHARS);
-    // Framed as answer-what-they-ASK, never "re-deliver": the delivered parts are already on the
-    // user's screen (settled ground), and an ack/comment after delivery must get a beat, not a
-    // re-statement of this block in fresh words (the §7.8 re-assert failure).
-    parts.push(`## Recent research (you already delivered the answer from this — it's on their screen)\nthey asked: "${rr.request ?? ''}"\n${summary}\nUse this ONLY to answer a NEW question they actually ask about it. Never re-deliver or re-summarize what you already told them — that part is settled ground.`);
-  }
+  const legacyResearch: ShortTermEntry | null =
+    rr?.summary && typeof rr.at === 'number'
+      ? {
+          id: 'legacy:recent_research', agentHandle: handle, kind: 'ops_research',
+          request: rr.request, content: String(rr.summary), meta: {}, createdAt: rr.at, expiresAt: rr.at + SHORT_TTL_MS,
+        }
+      : null;
 
   // Pending clarification: you recently asked the agent a steering question because a look came
   // back thin (they never heard it was thin). Their next message is almost certainly them
@@ -130,26 +137,31 @@ export async function buildContextBlock(handle: string): Promise<string> {
     parts.push(`## You just asked them to narrow something down (their next reply likely answers it)\nA recent look at "${pc.request}" came back thin, so you asked them a quick steering question instead of telling them.${asked}\nWhen they reply, treat it as them narrowing THAT ask. delegate_to_ops again with the original ask plus what they just clarified, combined. Do NOT answer it from memory, and do NOT treat it as a brand-new topic. If they clearly changed the subject instead, handle the new thing normally.`);
   }
 
-  // Emails the Judge recently flagged to them, unprompted. This is the FACT channel for the
-  // follow-up (e.g. "yes, remind me 2 days before") — the deadline/subject come from here, not
-  // the chat thread. A batch can surface more than one, so we keep a short list; match the one
-  // the agent means. If they want a reminder, use schedule_automation with these facts.
-  const flagged = (Array.isArray(prefs.pending_email_contexts) ? (prefs.pending_email_contexts as PendingEmailContext[]) : [])
-    .filter(pe => pe?.summary && typeof pe.surfacedAt === 'number' && Date.now() - pe.surfacedAt <= PENDING_EMAIL_TTL_MS)
-    .slice(-PENDING_EMAIL_SHOW)
-    .reverse();
-  if (flagged.length) {
-    const items = flagged.map(pe => {
-      const due = pe.deadlineDate ? ` — deadline: ${pe.deadlineLabel ? `${pe.deadlineLabel} ` : ''}${pe.deadlineDate}` : '';
-      return `- from ${pe.from ?? '(unknown)'}, "${pe.subject ?? ''}": ${pe.summary}${due}`;
-    }).join('\n');
-    parts.push(`## Emails you just flagged to them (use these facts for the follow-up, not the chat)\n${items}\nif they want a reminder, set it with schedule_automation using the matching deadline/subject.`);
-  }
+  // Judge-flagged emails: same tier-first / legacy-fallback shape as research above.
+  const emailEntries = shortEntries.filter(e => e.kind === 'email_flag');
+  const legacyFlags: ShortTermEntry[] = emailEntries.length
+    ? []
+    : (Array.isArray(prefs.pending_email_contexts) ? (prefs.pending_email_contexts as PendingEmailContext[]) : [])
+        .filter(pe => pe?.summary && typeof pe.surfacedAt === 'number')
+        .map((pe, i) => ({
+          id: `legacy:email_flag:${pe.emailId ?? i}`, agentHandle: handle, kind: 'email_flag' as const,
+          request: pe.subject, content: String(pe.summary), createdAt: pe.surfacedAt!, expiresAt: pe.surfacedAt! + PENDING_EMAIL_TTL_MS,
+          meta: { from: pe.from, subject: pe.subject, deadlineDate: pe.deadlineDate, deadlineLabel: pe.deadlineLabel },
+        }))
+        .reverse(); // legacy list is oldest→newest; the wrapper expects newest first
 
-  // User preferences (free-form learned directives). LAST in the block so it sits in the
-  // recency zone; the persona's hard rules stay anchored at the top and outrank these.
-  const prefBlock = renderPreferenceBlock(prefs);
-  if (prefBlock) parts.push(prefBlock);
+  const shortForWrapper = [
+    ...(researchEntries.length ? researchEntries : legacyResearch ? [legacyResearch] : []),
+    ...(emailEntries.length ? emailEntries : legacyFlags),
+  ].sort((a, b) => b.createdAt - a.createdAt);
+
+  // The wrapped memory tiers LAST: preamble → short → medium → flexible (identity/addressing +
+  // long doc + directives) in the recency slot; the persona's hard rules stay anchored at the
+  // top of the system prompt and outrank all of it.
+  parts.push(renderUserMemory('convo', {
+    profile, memory, medium, short: shortForWrapper,
+    longDocMd: longDoc?.docMd ?? '',
+  }));
 
   return parts.join('\n\n');
 }
@@ -187,6 +199,20 @@ Merge new facts into the existing dossier, dedupe, drop anything contradicted, a
     if (updated && updated !== (memory?.dossierMd ?? '').trim()) {
       await saveDossier(handle, updated);
       console.log(`[memory] dossier updated for ${handle} (${updated.length} chars)`);
+      // Stage-1 dual-write: mirror the merged doc into the versioned long tier so it accrues
+      // a warm, revision-tracked history before Reflexion (Stage 3) takes over as its writer.
+      // Reads stay on dossier_md until then; a failure here is logged, never user-facing.
+      try {
+        const cur = await getLongDoc(handle);
+        const saved = await saveLongDoc(handle, updated, cur?.version ?? 0, 'dossier_llm');
+        if (saved == null) {
+          // Version conflict (another writer won the race) — re-read and retry once.
+          const cur2 = await getLongDoc(handle);
+          await saveLongDoc(handle, updated, cur2?.version ?? 0, 'dossier_llm');
+        }
+      } catch (err) {
+        console.error('[memory] long-doc dual-write failed (legacy dossier already saved)', err);
+      }
     }
   } catch (err) {
     console.error('[memory] updateDossier failed', err);

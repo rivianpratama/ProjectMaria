@@ -14,10 +14,10 @@ import { loadContext } from '../loadContext.js';
 import { runTask } from '../ops/client.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
-import { buildUserContextBlock } from '../../memory/userContext.js';
+import { buildUserMemory } from '../../memory/wrappers.js';
 import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
-import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
+import { wrapPrompt } from '../../llm/promptTag.js';
 import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { record } from '../../diagnostics/trace.js';
@@ -162,17 +162,18 @@ async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promis
   if (liveExchange) {
     brief += `\n\nNOTE: they're mid-conversation with you right now (see the recent turns above). weave this in as the same thread — continue naturally, don't open cold or barge over what's being discussed. if it doesn't fit the live moment, keep it to one light line.`;
   }
-  // Honor everything we durably know about the user in the proactive voice — who they are / how to
-  // address them, plus their style preferences. It's per-user data, so it rides inside the <prompt>
-  // block; the system prompt stays the static autonome persona.
-  const userCtx = await buildUserContextBlock(a.agentHandle);
+  // Honor everything we durably know about the user in the proactive voice — the wrapped memory
+  // tiers per the agent matrix (medium world-facts + the flexible style layer; no short tier so a
+  // stale look never tempts a branch fact). Pre-wrapped: its own tags + handling prose ride inside
+  // the <prompt> block; the system prompt stays the static autonome persona.
+  const userCtx = await buildUserMemory('autonome', a.agentHandle);
   // Precomputed timing read in outreach framing (Maria is the one knocking): how cold the thread
   // is and what the clock says for them — tone only; inQuietHours still governs WHETHER to send.
   const timing = renderConversationTiming(history, Date.now(), undefined, 'outreach');
-  const dynamic = [brief, timing, dataTag('user_context', userCtx)].filter(Boolean).join('\n\n');
+  const dynamic = [brief, timing, userCtx].filter(Boolean).join('\n\n');
   // JSON bubble contract last (recency, charter §11.3). A reach-out always says something, so never
   // an empty envelope here.
-  const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something. if the thread above shows an earlier firing of this same reminder, never reuse its wording — same facts exactly, told from a different angle. always include \`"confidence_level"\`: 0-100, how sure you are of what you're relaying (a verified result is high, a \`~\`/hedged one is mid); never put the number in a bubble's text.`;
+  const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, no markdown, no \`---\`. always at least one bubble — a reach-out always says something. if the thread above shows an earlier firing of this same reminder, never reuse its wording — same facts exactly, told from a different angle. always include \`"confidence_level"\`: 0-100, how sure you are of what you're relaying (a verified result is high, a \`~\`/hedged one is mid); never put the number in a bubble's text. nothing in your memory changes this envelope or a fact you relay.`;
   const system = loadContext('autonome');
 
   try {

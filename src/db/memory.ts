@@ -8,6 +8,9 @@ import type {
 } from './types.js';
 import type { AgentMemory } from './repositories/memory.js';
 import type { IndexedEmail } from './repositories/emails.js';
+import type { ShortTermEntry } from './repositories/memoryShort.js';
+import type { MediumEntry } from './repositories/memoryMedium.js';
+import type { LongRevision } from './repositories/memoryLong.js';
 
 export const mem = {
   // chatId -> messages (also tracks lastActive for TTL emulation)
@@ -30,4 +33,8 @@ export const mem = {
   sentMessages: new Map<string, { chatId: string; content: string; at: number }>(),
   // handle -> (gmail message id -> indexed email). The local mail search index.
   emails: new Map<string, Map<string, IndexedEmail>>(),
+  // Three-tier memory (Stage 1 of the memory revamp). Same per-process caveat as above.
+  memoryShort: new Map<string, ShortTermEntry[]>(),
+  memoryMedium: new Map<string, MediumEntry[]>(),
+  memoryLong: new Map<string, { docMd: string; version: number; revisions: LongRevision[] }>(),
 };

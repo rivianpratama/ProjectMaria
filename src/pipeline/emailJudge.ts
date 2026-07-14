@@ -9,9 +9,13 @@
 //   - a slow backstop poll (catches any dropped push notifications)
 import { fetchInbox, listNewMessageIds, fetchMessagesByIds, fetchRecentSent, stopWatch, type DealEmail } from '../services/gmail.js';
 import { judgeEmail, type JudgeVerdict } from '../agents/judge/client.js';
-import { renderUserContextBlock } from '../memory/userContext.js';
+import { renderUserMemory } from '../memory/wrappers.js';
+import { loadMediumBundle } from '../memory/mediumTerm.js';
+import { getLongDoc } from '../db/repositories/memoryLong.js';
 import { createAutomation } from '../db/repositories/automations.js';
 import { getMemory, setPreferences } from '../db/repositories/memory.js';
+import { addShortTerm, listShortTerm } from '../db/repositories/memoryShort.js';
+import { PENDING_EMAIL_TTL_MS } from '../memory/shortTerm.js';
 import { getUserProfile } from '../db/repositories/profiles.js';
 import { getConversation } from '../state/conversation.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
@@ -121,10 +125,18 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   const seen = new Set(surfaced);
   const tz = (prefs.agent_tz as string | undefined) || DEFAULT_TZ;
   const respectQuiet = prefs.respect_quiet_hours === true;
-  // The shared user-context block (who they are / how to address them + preferences). Built once
-  // per batch from the memory already loaded above + one profile read, then passed to every email.
-  const profile = await getUserProfile(handle);
-  const userCtx = renderUserContextBlock(memory, profile);
+  // The Judge's pre-wrapped memory block (own recent flags + the flexible layer, per the
+  // agent-tier matrix). Built once per batch from the memory already loaded above + one read
+  // per tier, then passed to every email.
+  const [profile, medium, ownFlags, longDoc] = await Promise.all([
+    getUserProfile(handle),
+    loadMediumBundle(handle),
+    listShortTerm(handle, { kinds: ['email_flag'], limit: 8 }),
+    getLongDoc(handle),
+  ]);
+  const userCtx = renderUserMemory('judge', {
+    profile, memory, medium, short: ownFlags, longDocMd: longDoc?.docMd ?? '',
+  });
   // Recent chat, fetched once per batch — passed to the Judge as READ-ONLY context so an
   // important flag surfaced mid-conversation reads as part of the live thread, not a cold barge.
   // It never feeds the verdict (see judge/client.ts renderChatContext).
@@ -210,7 +222,7 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       continue;
     }
 
-    const { verdict, message } = await judgeEmail(email, handle, { userContextBlock: userCtx, timezone: tz, recentHistory, chatId: targetChat });
+    const { verdict, message } = await judgeEmail(email, handle, { userMemoryBlock: userCtx, timezone: tz, recentHistory, chatId: targetChat });
     if (!verdict.important || !message) {
       // Nothing to deliver — safe to mark done so we don't re-judge it.
       seen.add(email.id);
@@ -256,6 +268,19 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   if (newContexts.length) {
     const prior: PendingContext[] = Array.isArray(prefs.pending_email_contexts) ? (prefs.pending_email_contexts as PendingContext[]) : [];
     updates.pending_email_contexts = [...prior, ...newContexts].slice(-PENDING_CONTEXTS);
+    // Durable short-term rows (the tier Convo's context block reads; the prefs list above is
+    // the soak-window dual-write). taskId = gmail message id, so the unique index makes this
+    // at-least-once loop's re-runs no-ops. Best-effort: a lost row degrades, never blocks.
+    for (const ctx of newContexts) {
+      await addShortTerm({
+        agentHandle: handle, chatId: targetChat, kind: 'email_flag',
+        request: ctx.subject, content: ctx.summary, taskId: ctx.emailId, ttlMs: PENDING_EMAIL_TTL_MS,
+        meta: {
+          from: ctx.from, subject: ctx.subject, severity: ctx.severity, category: ctx.category,
+          deadlineDate: ctx.deadlineDate, deadlineLabel: ctx.deadlineLabel, suggestReminder: ctx.suggestReminder,
+        },
+      }).catch(err => console.error(`[judge] failed to persist short-term email flag ${ctx.emailId}`, err));
+    }
   }
   if (!hadFailure) {
     // A fetch gap means a message we were told about couldn't be hydrated (transient). Hold BOTH

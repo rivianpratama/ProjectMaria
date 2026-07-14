@@ -31,7 +31,8 @@ import { beginTurn } from './diagnostics/trace.js';
 import { loadContext } from './agents/loadContext.js';
 import { redactInternalTools, stripOpsScaffolding } from './agents/guardrails.js';
 import { splitIntoBubbles } from './pipeline/bubbles.js';
-import { isMmTask, type OpsTask } from './agents/types.js';
+import { isMmTask, type OpsTask, type ReflexionTask } from './agents/types.js';
+import { runReflexionQueued } from './agents/reflexion/client.js';
 
 // Short, stable fingerprint of a persona body so /health can confirm which version is live.
 function personaFingerprint(body: string): { chars: number; hash: string } {
@@ -73,6 +74,8 @@ app.get('/health', (_req, res) => {
       composer: personaFingerprint(loadContext('composer')),
       autonome: personaFingerprint(loadContext('autonome')),
       judge: personaFingerprint(loadContext('judge')),
+      fallfirm: personaFingerprint(loadContext('fallfirm')),
+      reflexion: personaFingerprint(loadContext('reflexion')),
     },
   });
 });
@@ -107,6 +110,7 @@ interface AgentChatResult {
   groupChatIcon: { prompt: string } | null;
   removeMember: string | null;
   delegatedTask?: OpsTask | null;
+  reflexionTask?: ReflexionTask | null;
   gmailConsentUrl?: string | null;
 }
 
@@ -454,6 +458,9 @@ async function runDeferredTask(task: DeferredTask): Promise<boolean> {
       if (isMmTask(delegated)) void runMmAndFollowUp(delegated, sendFollowUp, (cancel as AbortController).signal);
       else void runOpsAndFollowUp(delegated, sendFollowUp, (cancel as AbortController).signal);
     }
+    // Same silent memory lane as the live-turn path.
+    const deferredReflexion = out ? (out as Awaited<ReturnType<typeof convoClient.chat>>).reflexionTask : null;
+    if (deferredReflexion) void runReflexionQueued(deferredReflexion);
     return delivered;
   } catch (err) {
     console.error('[main] runDeferredTask failed', err);
@@ -736,6 +743,11 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
     else void runOpsAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
   }
+  // Silent memory-curation lane — separate from the delegation slot: no markOpsStart, no holding
+  // line, no cancel wiring (nothing the user can see or cancel), no mouth. Per-handle queueing
+  // and in-flight dedupe live inside runReflexionQueued.
+  const reflexionTask = turnOut ? (turnOut as AgentChatResult).reflexionTask : null;
+  if (reflexionTask) void runReflexionQueued(reflexionTask);
 
   console.log(`[main] Reply sent to ${from}`);
 }

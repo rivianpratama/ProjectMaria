@@ -72,6 +72,14 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.FALLFIRM_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.FALLFIRM_MODEL_OPENROUTER || 'anthropic/claude-haiku-4.5',
   },
+  // Reflexion: the memory curator (daily reflection at local midnight, Convo-delegated memory
+  // updates, conservative self-wakes). Curation errors are permanent and compounding, so this
+  // role deliberately runs the strongest tier at xhigh effort — the same model on BOTH lanes:
+  // the role is about the reasoning tier, not lane diversity. Fully silent (never voices).
+  reflexion: {
+    anthropic: process.env.REFLEXION_MODEL || 'claude-opus-4-8',
+    openrouter: process.env.REFLEXION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
@@ -90,13 +98,15 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
   mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the ANSWER/SOURCE/FLAGS summary (env: MM_MAX_TOKENS)
   fallfirm: 8192,
+  reflexion: Number(process.env.REFLEXION_MAX_TOKENS) || 32000, // adaptive thinking + tool-loop writes; the long-doc rewrite is the largest single output (env: REFLEXION_MAX_TOKENS)
 };
 
 // ── Per-role reasoning / caching / sampling tuning ──────────────────────────
-// Only the Ops research tier opts in: it's the accuracy-first, multi-step tool loop where adaptive
-// thinking + reasoning effort + a cached system prefix actually pay off. Every other role runs a
-// Haiku/Sonnet voicer or a micro-classifier where `effort` would 400 (Haiku 4.5) or just add latency,
-// so they stay hard-off. Only the `ops` slots read env — a stray <ROLE>_* var can't arm another role.
+// The Ops research tier and Reflexion (the memory curator) opt in: accuracy-first, multi-step tool
+// loops where adaptive thinking + reasoning effort + a cached system prefix actually pay off. Every
+// other role runs a Haiku/Sonnet voicer or a micro-classifier where `effort` would 400 (Haiku 4.5)
+// or just add latency, so they stay hard-off. Only the ops/ops_escalation/reflexion slots read env —
+// a stray <ROLE>_* var can't arm another role.
 // All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
@@ -137,18 +147,21 @@ export const THINKING: Record<LlmRole, boolean> = {
   convo: false, ops: parseThinking(process.env.OPS_THINKING, true),
   ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true, 'OPS_ESCALATION_THINKING'), ops_mm: false, classify: false,
   autonome: false, judge: false, mm: false, fallfirm: false,
+  reflexion: parseThinking(process.env.REFLEXION_THINKING, true, 'REFLEXION_THINKING'),
 };
 /** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT). null = don't send. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
   convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
   ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh', 'OPS_ESCALATION_EFFORT'), ops_mm: null, classify: null,
   autonome: null, judge: null, mm: null, fallfirm: null,
+  reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM). */
 export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
   convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true),
   ops_escalation: parseBoolEnv(process.env.OPS_ESCALATION_CACHE_SYSTEM, true), ops_mm: false, classify: false,
   autonome: false, judge: false, mm: false, fallfirm: false,
+  reflexion: parseBoolEnv(process.env.REFLEXION_CACHE_SYSTEM, true), // multi-step native loop re-sends the big prefix every step
 };
 /** Sampling temperature, per role. Ops + Ops-Escalation (env: OPS_TEMPERATURE / OPS_ESCALATION_TEMPERATURE). null = don't send it.
  *  NOTE: temperature and extended thinking are mutually exclusive on Claude 4.x — the Anthropic path
@@ -157,6 +170,7 @@ export const TEMPERATURE: Record<LlmRole, number | null> = {
   convo: null, ops: parseTemp(process.env.OPS_TEMPERATURE, null),
   ops_escalation: parseTemp(process.env.OPS_ESCALATION_TEMPERATURE, null, 'OPS_ESCALATION_TEMPERATURE'), ops_mm: null, classify: null,
   autonome: null, judge: null, mm: null, fallfirm: null,
+  reflexion: parseTemp(process.env.REFLEXION_TEMPERATURE, null, 'REFLEXION_TEMPERATURE'),
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
@@ -193,6 +207,10 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   ops_mm: parseProvider('OPS_MM_PROVIDER', 'openrouter'),
   // Fallfirm: Anthropic primary like the other Haiku voicers, OpenRouter as transient fallback.
   fallfirm: parseProvider('FALLFIRM_PROVIDER'),
+  // Reflexion defaults to Anthropic even in the OpenRouter-primary deployment — the second
+  // deliberate exception besides the Judge/escalation lane: memory curation runs the strongest
+  // first-party tier, and both slugs point at the same model anyway (tier over lane diversity).
+  reflexion: parseProvider('REFLEXION_PROVIDER', 'anthropic'),
 };
 
 // ── Ops failure escalation (orchestration knobs; the model/provider live in the role above) ──
