@@ -123,6 +123,11 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
   const ctx: ReflexionRunCtx = { task, tz, writes: 0, wakes: 0 };
   const system = loadContext('reflexion');
 
+  // Delegated runs get a delegation-typed event too (same pattern as the Ops/MM runners), so the
+  // dashboard draws the Convo → Reflexion edge; scheduled runs enter via reflexion:start below.
+  if (task.trigger === 'delegated') {
+    record({ type: 'delegation', chatId: task.chatId, handle, taskId: task.id, label: 'delegate:memory_update', detail: { request: task.request } });
+  }
   record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:start', detail: { trigger: task.trigger, focus: task.focus, needsMigration } });
 
   try {

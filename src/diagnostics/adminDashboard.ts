@@ -7,8 +7,8 @@ import { diagnosticsEnabled } from './trace.js';
 // ---------------------------------------------------------------------------
 // /dashboard — password-gated admin GUI focused on the ORCHESTRATION GRAPH:
 // every prompt sent/received between the agents (Router, Convo, Ops, Composer,
-// Judge, Autonome, …) rendered as a live flow diagram, per chat, per user, with
-// full payload drill-down per hop. The most recent turn per chat is persisted
+// Judge, Autonome, Reflexion, …) rendered as a live flow diagram, per chat, per
+// user, with full payload drill-down per hop. The most recent turn per chat is persisted
 // (see diagnosticTurns repository) so the view survives restarts.
 //
 // Auth: DASHBOARD_PASSWORD (default "changeme1234"). A correct login sets a
@@ -303,9 +303,10 @@ var NODES = {
   convo:    {x:520, y:260, label:'Convo',     sub:'Maria · chat',    color:'#5bd6a0', icon:'💬'},
   mm:       {x:520, y:410, label:'MM',        sub:'media reader',    color:'#4cc9c0', icon:'🖼️'},
   fallfirm: {x:520, y:565, label:'Fallfirm',  sub:'fallback voicer', color:'#d7a3ff', icon:'🛟'},
-  memory:   {x:745, y:105, label:'Memory',    sub:'dossier · prefs', color:'#9aa5b1', icon:'🧠'},
+  memory:   {x:745, y:105, label:'Memory',    sub:'tiers · prefs',   color:'#9aa5b1', icon:'🧠'},
   ops:      {x:745, y:300, label:'Ops',       sub:'research engine', color:'#ffb454', icon:'🔎'},
-  composer: {x:745, y:490, label:'Composer',  sub:'answer voicer',   color:'#ff8fa3', icon:'✍️'}
+  composer: {x:745, y:490, label:'Composer',  sub:'answer voicer',   color:'#ff8fa3', icon:'✍️'},
+  reflexion:{x:745, y:640, label:'Reflexion', sub:'memory curator',  color:'#a3b8ff', icon:'🪞'}
 };
 var TOOL_X = 980, TOOL_Y0 = 120, TOOL_DY = 72;
 
@@ -323,6 +324,7 @@ function mapEvent(ev){
   else if (l==='classify'||l==='classify:effect'||r==='classify'){ edges=[{from:'router',to:'classify'},{from:'classify',to:'router',ret:true}]; }
   else if (l==='convo'){ edges=[{from:'router',to:'convo'}]; if(ev.response!=null) edges.push({from:'convo',to:'user',ret:true}); }
   else if (ev.type==='delegation' && l==='delegate:media_read'){ edges=[{from:'convo',to:'mm'}]; }
+  else if (ev.type==='delegation' && l==='delegate:memory_update'){ edges=[{from:'convo',to:'reflexion'}]; }
   else if (ev.type==='delegation' && l.indexOf('autonome')===0){ edges=[{from:'sched',to:'autonome'},{from:'autonome',to:'ops'}]; }
   else if (ev.type==='delegation'){ edges=[{from:'convo',to:'ops'}]; }
   else if (l==='mm:consult_ops'){ edges=[{from:'mm',to:'ops'}]; }
@@ -332,6 +334,10 @@ function mapEvent(ev){
   else if (l.indexOf('fallfirm')===0 || l==='voiceInstant' || r==='fallfirm'){ node='fallfirm'; if(ev.response!=null) edges=[{from:'fallfirm',to:'user'}]; }
   else if (l==='judge' || r==='judge'){ edges=[{from:'gmail',to:'judge'}]; if(ev.response!=null) edges.push({from:'judge',to:'user',ret:true}); }
   else if (l==='autonome' || r==='autonome'){ edges=[{from:'sched',to:'autonome'}]; if(ev.response!=null) edges.push({from:'autonome',to:'user',ret:true}); }
+  else if (l==='reflexion:wake_scheduled'){ edges=[{from:'reflexion',to:'sched'}]; }
+  else if (l==='reflexion:start'){ edges=[{from:(ev.detail&&ev.detail.trigger)==='delegated'?'convo':'sched',to:'reflexion'}]; }
+  else if (l==='reflexion:done'||l==='reflexion:aborted'){ node='reflexion'; edges=[{from:'reflexion',to:'memory',ret:true}]; }
+  else if (l.indexOf('reflexion')===0 || r==='reflexion'){ node='reflexion'; }
   else if (l==='dossier_update' || l==='directive_validate'){ node='memory'; }
   else { node='router'; }
   if (!edges.length && !node) node='router';
