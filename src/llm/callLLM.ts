@@ -229,6 +229,25 @@ function runOn(provider: LlmProvider, req: LlmRequest): Promise<LlmResult> {
   return provider === 'openrouter' ? callOpenRouter(req) : callAnthropic(req);
 }
 
+/** A failed call must leave BOTH trails: an ERROR trace event (with the provider that
+ *  failed — the dashboard renders it) and a status='error' row in the durable ledger. */
+function recordLlmError(req: LlmRequest, provider: LlmProvider, err: unknown, start: number): void {
+  const message = String((err as Error)?.message ?? err);
+  record({
+    type: 'llm', role: req.role, label: req.trace?.label,
+    chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+    provider, model: req.modelOverride || MODELS[req.role][provider],
+    system: req.system, messages: req.messages, response: `ERROR: ${message}`,
+    latencyMs: Date.now() - start,
+  });
+  void recordTokenUsage({
+    handle: req.trace?.handle, chatId: req.trace?.chatId, taskId: req.trace?.taskId,
+    role: req.role, label: req.trace?.label,
+    provider, model: req.modelOverride || MODELS[req.role][provider],
+    latencyMs: Date.now() - start, status: 'error', error: message,
+  }).catch(() => { /* swallow: never surface analytics failures */ });
+}
+
 /**
  * Single entry point used by every agent. Each role has a PRIMARY provider (its <ROLE>_PROVIDER,
  * default Anthropic); on a transient failure it falls back to the OTHER provider when that one is
@@ -249,19 +268,33 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   const fallbackUsable = !hasDocument(req) && !hasNativeMedia(req) && (fallback === 'anthropic' || !!openrouter);
 
   let result: LlmResult;
+  let fellBack = false;
   try {
     result = await runOn(primary, req);
   } catch (err) {
     if (fallbackUsable && shouldFallback(err)) {
       console.warn(`[llm] ${primary} call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to ${fallback}`);
-      result = await runOn(fallback, req);
-    } else {
+      // Make the lane switch visible: it shows in the orchestration graph and feeds
+      // the health overview's fallback counter (console.warn alone hid every one).
       record({
-        type: 'llm', role: req.role, label: req.trace?.label,
+        type: 'event', label: 'llm:fallback', role: req.role,
         chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
-        system: req.system, messages: req.messages, response: `ERROR: ${(err as Error)?.message ?? err}`,
-        latencyMs: Date.now() - start,
+        detail: {
+          from: primary, to: fallback,
+          status: (err as { status?: number })?.status ?? 'network',
+          message: String((err as Error)?.message ?? err).slice(0, 300),
+        },
       });
+      try {
+        result = await runOn(fallback, req);
+        fellBack = true;
+      } catch (fbErr) {
+        // The fallback lane failing was previously recorded NOWHERE — leave both trails.
+        recordLlmError(req, fallback, fbErr, start);
+        throw fbErr;
+      }
+    } else {
+      recordLlmError(req, primary, err, start);
       throw err;
     }
   }
@@ -290,15 +323,17 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
     raw: result.raw,
     latencyMs: Date.now() - start,
   });
-  // Persist token usage for analytics (per-call, bound to the phone number via trace.handle).
-  // Fire-and-forget: analytics must never break a reply.
-  if (result.usage) {
-    void recordTokenUsage({
-      handle: req.trace?.handle, chatId: req.trace?.chatId, taskId: req.trace?.taskId,
-      role: req.role, label: req.trace?.label,
-      provider: result.provider, model: result.model, usage: result.usage,
-    }).catch(() => { /* swallow: never surface analytics failures */ });
-  }
+  // Persist the call in the durable ledger (per-call, bound to the phone number via
+  // trace.handle). Recorded even when the provider returned no usage (zeros) so call
+  // counts stay complete. Fire-and-forget: analytics must never break a reply.
+  void recordTokenUsage({
+    handle: req.trace?.handle, chatId: req.trace?.chatId, taskId: req.trace?.taskId,
+    role: req.role, label: req.trace?.label,
+    provider: result.provider, model: result.model, usage: result.usage,
+    latencyMs: Date.now() - start,
+    fallbackFrom: fellBack ? primary : undefined,
+    status: 'ok',
+  }).catch(() => { /* swallow: never surface analytics failures */ });
   return result;
 }
 

@@ -95,6 +95,31 @@ export async function getMemory(handle: string): Promise<AgentMemory | null> {
   return mem.agentMemory.get(handle) ?? null;
 }
 
+/** Bulk prefs read for the dashboard roster (one .in() query instead of N getMemory calls). */
+export async function getPrefsBulk(handles: string[]): Promise<Map<string, Record<string, unknown>>> {
+  const out = new Map<string, Record<string, unknown>>();
+  if (!handles.length) return out;
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('agent_memory')
+        .select('handle, prefs')
+        .in('handle', handles);
+      if (error) throw error;
+      for (const row of data ?? []) out.set(row.handle as string, (row.prefs as Record<string, unknown>) ?? {});
+      return out;
+    } catch (error) {
+      logDbError('getPrefsBulk', error);
+    }
+  }
+  for (const h of handles) {
+    const m = mem.agentMemory.get(h);
+    if (m) out.set(h, m.prefs);
+  }
+  return out;
+}
+
 export async function saveDossier(handle: string, dossierMd: string): Promise<void> {
   return withHandleLock(handle, async () => {
     if (await upsertMemoryRow({ handle, dossier_md: dossierMd })) return;

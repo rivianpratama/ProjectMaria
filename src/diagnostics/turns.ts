@@ -40,6 +40,9 @@ const IDLE_SPLIT_MS = Number(process.env.DIAGNOSTICS_TURN_IDLE_MS || 10 * 60_000
 const TASK_INDEX_CAP = 500;
 
 let turnSeq = 0;
+// Turn ids must be unique ACROSS restarts: they are the upsert key for the persisted
+// turn history (key, turn_id), and a bare counter restarts at t1 on every boot.
+const BOOT_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 const turnsByKey = new Map<string, Turn[]>();
 // taskId -> the turn that delegated it, so late Ops/Composer events land on the right turn.
 const taskIndex = new Map<string, Turn>();
@@ -68,7 +71,7 @@ function inferSource(ev: TraceEvent): TurnSource {
 
 function newTurn(key: string, ev: TraceEvent, source: TurnSource, trigger?: string): Turn {
   const turn: Turn = {
-    id: `t${++turnSeq}`,
+    id: `t${++turnSeq}.${BOOT_ID}`,
     key,
     chatId: ev.chatId,
     handle: ev.handle,

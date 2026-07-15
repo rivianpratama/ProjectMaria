@@ -9,13 +9,21 @@ export interface TokenUsageRow {
   label?: string;
   provider: string;
   model: string;
-  usage: LlmUsage;
+  /** Absent on error rows and on providers that returned no usage — recorded as zeros. */
+  usage?: LlmUsage;
+  latencyMs?: number;
+  /** The PRIMARY provider when this call was served by the fallback lane. */
+  fallbackFrom?: string;
+  status?: 'ok' | 'error';
+  /** Capped error message when status='error'. */
+  error?: string;
 }
 
 /**
- * Record one LLM call's token usage. Fire-and-forget analytics: never throws,
- * and no-ops when Supabase isn't configured (nothing reads this on the in-memory
- * path, so there's no fallback store to keep).
+ * Record one LLM call in the durable call ledger (tokens + latency + status +
+ * fallback lane). Fire-and-forget analytics: never throws, and no-ops when
+ * Supabase isn't configured (nothing reads this on the in-memory path, so
+ * there's no fallback store to keep).
  */
 export async function recordTokenUsage(row: TokenUsageRow): Promise<void> {
   const supabase = getSupabase();
@@ -29,14 +37,144 @@ export async function recordTokenUsage(row: TokenUsageRow): Promise<void> {
       label: row.label ?? null,
       provider: row.provider,
       model: row.model,
-      input_tokens: row.usage.inputTokens,
-      output_tokens: row.usage.outputTokens,
-      cache_creation_input_tokens: row.usage.cacheCreationInputTokens,
-      cache_read_input_tokens: row.usage.cacheReadInputTokens,
+      input_tokens: row.usage?.inputTokens ?? 0,
+      output_tokens: row.usage?.outputTokens ?? 0,
+      cache_creation_input_tokens: row.usage?.cacheCreationInputTokens ?? 0,
+      cache_read_input_tokens: row.usage?.cacheReadInputTokens ?? 0,
       // total_tokens is a generated column — don't insert it.
+      latency_ms: row.latencyMs ?? null,
+      fallback_from: row.fallbackFrom ?? null,
+      status: row.status ?? 'ok',
+      error: row.error ? row.error.slice(0, 500) : null,
     });
     if (error) throw error;
   } catch (error) {
     logDbError('recordTokenUsage', error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Analytics readers (dashboard). Aggregates run in SQL RPCs — supabase-js has
+// no GROUP BY, and pulling a whole window of rows into Node on every dashboard
+// poll would be strictly worse than one indexed aggregate.
+// ---------------------------------------------------------------------------
+
+export interface LlmRoleStat {
+  role: string;
+  provider: string;
+  model: string;
+  calls: number;
+  errors: number;
+  fallbacks: number;
+  avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+}
+
+export interface LlmHourlyBucket {
+  bucket: number;          // epoch ms of the hour
+  calls: number;
+  errors: number;
+  fallbacks: number;
+  totalTokens: number;
+  avgLatencyMs: number | null;
+}
+
+export interface SlowLlmCall {
+  createdAt: number;
+  role: string;
+  label: string | null;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  totalTokens: number;
+  handle: string | null;
+  chatId: string | null;
+}
+
+const num = (v: unknown): number => (v == null ? 0 : Number(v));
+const numOrNull = (v: unknown): number | null => (v == null ? null : Number(v));
+
+export async function getLlmRoleStats(since: number, handle?: string): Promise<LlmRoleStat[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase.rpc('llm_role_stats', {
+      p_since: new Date(since).toISOString(),
+      p_handle: handle ?? null,
+    });
+    if (error) throw error;
+    return ((data ?? []) as Record<string, unknown>[]).map(r => ({
+      role: r.role as string,
+      provider: r.provider as string,
+      model: r.model as string,
+      calls: num(r.calls),
+      errors: num(r.errors),
+      fallbacks: num(r.fallbacks),
+      avgLatencyMs: numOrNull(r.avg_latency_ms),
+      p95LatencyMs: numOrNull(r.p95_latency_ms),
+      inputTokens: num(r.input_tokens),
+      outputTokens: num(r.output_tokens),
+      cacheReadTokens: num(r.cache_read_tokens),
+      cacheCreationTokens: num(r.cache_creation_tokens),
+      totalTokens: num(r.total_tokens),
+    }));
+  } catch (error) {
+    logDbError('getLlmRoleStats', error);
+    return [];
+  }
+}
+
+export async function getLlmHourly(since: number): Promise<LlmHourlyBucket[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase.rpc('llm_hourly', { p_since: new Date(since).toISOString() });
+    if (error) throw error;
+    return ((data ?? []) as Record<string, unknown>[]).map(r => ({
+      bucket: Date.parse(r.bucket as string),
+      calls: num(r.calls),
+      errors: num(r.errors),
+      fallbacks: num(r.fallbacks),
+      totalTokens: num(r.total_tokens),
+      avgLatencyMs: numOrNull(r.avg_latency_ms),
+    }));
+  } catch (error) {
+    logDbError('getLlmHourly', error);
+    return [];
+  }
+}
+
+export async function listSlowestCalls(since: number, limit = 20): Promise<SlowLlmCall[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('token_usage')
+      .select('created_at, role, label, provider, model, latency_ms, total_tokens, handle, chat_id')
+      .eq('status', 'ok')
+      .not('latency_ms', 'is', null)
+      .gte('created_at', new Date(since).toISOString())
+      .order('latency_ms', { ascending: false })
+      .limit(Math.min(Math.max(limit, 1), 50));
+    if (error) throw error;
+    return ((data ?? []) as Record<string, unknown>[]).map(r => ({
+      createdAt: Date.parse(r.created_at as string),
+      role: r.role as string,
+      label: (r.label as string | null) ?? null,
+      provider: r.provider as string,
+      model: r.model as string,
+      latencyMs: num(r.latency_ms),
+      totalTokens: num(r.total_tokens),
+      handle: (r.handle as string | null) ?? null,
+      chatId: (r.chat_id as string | null) ?? null,
+    }));
+  } catch (error) {
+    logDbError('listSlowestCalls', error);
+    return [];
   }
 }

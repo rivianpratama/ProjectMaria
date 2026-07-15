@@ -86,3 +86,26 @@ test('turns per key are capped', () => {
   const last = getTurns('c1').at(-1)!;
   assert.equal(last.trigger, 'm14');
 });
+
+test('turn ids carry a boot suffix (history upsert key must survive restarts)', () => {
+  addEvent(ev({ type: 'event', label: 'turn:start', chatId: 'c1', detail: { text: 'a' } }));
+  addEvent(ev({ type: 'event', label: 'turn:start', chatId: 'c1', detail: { text: 'b' } }));
+  const [t1, t2] = getTurns('c1');
+  // t<seq>.<boot> — same boot id within a process, distinct seq
+  assert.match(t1.id, /^t\d+\.[a-z0-9]+$/);
+  assert.match(t2.id, /^t\d+\.[a-z0-9]+$/);
+  assert.notEqual(t1.id, t2.id);
+  assert.equal(t1.id.split('.')[1], t2.id.split('.')[1]);
+});
+
+test('onTurnChange receives the CHANGED turn when a late event lands on an older turn', () => {
+  addEvent(ev({ type: 'event', label: 'turn:start', chatId: 'c1', detail: { text: 'first' } }));
+  addEvent(ev({ type: 'delegation', label: 'delegate:deal_lookup', chatId: 'c1', taskId: 'task-1' }));
+  addEvent(ev({ type: 'event', label: 'turn:start', chatId: 'c1', detail: { text: 'second' } }));
+  const [older, newer] = getTurns('c1');
+  const changed: string[] = [];
+  setOnTurnChange(t => changed.push(t.id));
+  addEvent(ev({ label: 'ops:step0', chatId: 'c1', taskId: 'task-1', role: 'ops' }));
+  assert.deepEqual(changed, [older.id]);
+  assert.notEqual(older.id, newer.id);
+});
