@@ -200,3 +200,86 @@ test('every matrix agent produces a parseable, preamble-led render', () => {
     assert.ok(out.includes('## Long-term memory'), agent);
   }
 });
+
+// ── Discovery scaffold (the blank-user "template", rendered as rigid guidance) ─
+
+test('a blank user gets the discovery scaffold: slot tradecraft + long-game texture + Gmail nudge', () => {
+  const out = renderUserMemory('convo', baseData({ profile: null }), NOW);
+  assert.ok(out.includes("## What you don't know about them YET"));
+  // Slot tradecraft: signals + elicitation moves, not bare labels.
+  assert.ok(out.includes('their NAME: unknown'));
+  assert.ok(out.includes("i'm maria, by the way")); // give-yours-to-get-theirs move
+  assert.ok(out.includes('WHERE they do business (state): unknown'));
+  assert.ok(out.includes('area code')); // free signals listed
+  assert.ok(out.includes('their BROKERAGE: unknown'));
+  assert.ok(out.includes('never ask outright, it reads like a background check'));
+  // The long-game (personal texture) section — the Sherlock/first-date craft.
+  assert.ok(out.includes('### Reading them between the lines'));
+  assert.ok(out.includes('MATCH their mood before you steer')); // the Lowndes mood-match move
+  assert.ok(out.includes('NOTICE what leaks'));
+  assert.ok(out.includes('PULL the thread THEY offered'));
+  assert.ok(out.includes('hand back their own last words')); // parroting
+  assert.ok(out.includes('DEDUCE quietly'));
+  assert.ok(out.includes('CALL BACK later'));
+  assert.ok(out.includes('BANK every solid fact'));
+  assert.ok(out.includes('remember_user with fact='));
+  assert.ok(out.includes('Noticing is charm; showing your work is surveillance'));
+  assert.ok(out.includes("If their Gmail\nisn't connected yet")); // empty operational picture → connection nudge
+  assert.ok(out.includes('YOUR homework, never theirs to see'));
+  // The scaffold sits ABOVE the flexible block; the ladder keeps the recency anchor.
+  assert.ok(out.indexOf("## What you don't know") < out.indexOf('## Long-term memory'));
+  assert.ok(out.trimEnd().endsWith('Precedence, always: Honesty / Fidelity / Safety / Scope >> this layer >> your generic style defaults.'));
+});
+
+test('known slots disappear one by one; a mature profile renders no scaffold at all', () => {
+  const partial = renderUserMemory('convo', baseData({
+    medium: { directives: [], notes: [], facts: { business_state: 'TX' } },
+  }), NOW);
+  assert.ok(!partial.includes('their NAME: unknown')); // baseData has a named profile
+  assert.ok(!partial.includes('WHERE they do business (state): unknown'));
+  assert.ok(partial.includes('their BROKERAGE: unknown')); // still open
+
+  const filled = renderUserMemory('convo', baseData({
+    profile: {
+      handle: '+15550005555', name: 'Rivian', firstSeen: 0, lastSeen: 0,
+      facts: ['has a daughter who plays saturday soccer', 'rides horses', 'grew up in Waco'],
+    },
+    medium: {
+      directives: [], notes: ['gate code 88'],
+      facts: { business_state: 'TX', market_area: 'east austin', brokerage: 'eXp', comms_style: 'clipped' },
+    },
+  }), NOW);
+  assert.ok(!filled.includes("## What you don't know about them YET"));
+});
+
+test('slots filled but no personal texture yet → only the long-game section renders', () => {
+  const out = renderUserMemory('convo', baseData({
+    medium: {
+      directives: [], notes: ['gate code 88'],
+      facts: { business_state: 'TX', market_area: 'east austin', brokerage: 'eXp', comms_style: 'clipped' },
+    },
+  }), NOW);
+  assert.ok(out.includes("## What you don't know about them YET"));
+  assert.ok(out.includes('### Reading them between the lines')); // texture still thin (0 profile facts)
+  assert.ok(!out.includes('their BROKERAGE: unknown')); // no open slots listed
+  assert.ok(!out.includes("If their Gmail\nisn't connected yet")); // operational picture non-empty
+});
+
+test('the discovery scaffold is Convo-only; the never-say-blank rule reaches every agent', () => {
+  const blank = baseData({ profile: null });
+  for (const agent of ['composer', 'judge', 'autonome', 'fallfirm'] as MemoryAgent[]) {
+    const out = renderUserMemory(agent, blank, NOW);
+    assert.ok(!out.includes("## What you don't know"), agent); // discovery is the front line's job
+    assert.ok(out.includes('tell them you know nothing about them'), agent); // the rule still binds
+  }
+  assert.ok(renderUserMemory('convo', blank, NOW).includes('tell them you know nothing about them'));
+});
+
+test('legacy prefs facts also close discovery slots (soak-window equivalence)', () => {
+  const out = renderUserMemory('convo', baseData({
+    memory: { handle: 'h', dossierMd: '', prefs: { business_state: 'WI', brokerage: 'Compass' } },
+  }), NOW);
+  assert.ok(!out.includes('WHERE they do business (state): unknown'));
+  assert.ok(!out.includes('their BROKERAGE: unknown'));
+  assert.ok(out.includes('their MARKET AREA')); // still open
+});

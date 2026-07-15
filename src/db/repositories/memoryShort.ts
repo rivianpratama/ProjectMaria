@@ -164,6 +164,9 @@ export async function listShortTerm(
     .filter(e => !opts.kinds?.length || opts.kinds.includes(e.kind))
     .filter(e => !opts.chatId || e.chatId === opts.chatId)
     .filter(e => !opts.sinceMs || e.createdAt > opts.sinceMs)
+    // Reverse (newest insertion first) BEFORE the stable sort so same-millisecond entries
+    // still come back newest-first — two inserts can land in one ms under load.
+    .reverse()
     .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, limit);
 }

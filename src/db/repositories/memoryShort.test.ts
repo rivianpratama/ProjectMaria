@@ -21,6 +21,7 @@ function reset() {
 test('addShortTerm + listShortTerm round-trip, newest first, default 24h expiry', async () => {
   reset();
   await addShortTerm({ agentHandle: HANDLE, kind: 'ops_research', request: 'comps for maplewood', content: 'three comps found', taskId: 't1' });
+  await new Promise(r => setTimeout(r, 5)); // distinct createdAt — ordering must not rely on tie-break luck
   await addShortTerm({ agentHandle: HANDLE, kind: 'media_analysis', request: 'read the contract', content: 'contract says closing 8/1', taskId: 't2' });
 
   const list = await listShortTerm(HANDLE);
