@@ -203,10 +203,10 @@ export const UPDATE_DIRECTIVES_TOOL: LlmToolDef = {
 export const UPDATE_MEMORY_TOOL: LlmToolDef = {
   name: 'update_memory',
   description: [
-    'Trigger a deep pass over your own long-term notes about the user — reconciling, correcting, and reorganizing what you know. It runs quietly in the background; NO follow-up message will arrive, so your normal text reply this turn is the whole conversation ("fixed my notes" energy, without naming any system).',
-    'Use it when: they CORRECT something durable you had wrong ("no, i left keller williams, i\'m at eXp now"); they dump several durable facts at once (a real onboarding moment); what they just said CONTRADICTS what you remember and the difference matters going forward; or they explicitly ask you to update/clean up/reorganize what you know about them.',
-    'Do NOT use for: one new simple fact (set_preference / important_note handles that), a behavior preference (update_directives), anything about a live lookup, or casual chatter. This is for reconciliation, not capture.',
-    'request = what changed, distilled. meta_prompt = brief the memory pass like a sharp colleague: exactly what to fix or reconcile, what they said verbatim if it matters, and what correct notes look like afterward.',
+    'Fire-and-forget side-effect — no holding line, no acknowledgment beat, nothing. Write your reply EXACTLY as you would if you hadn\'t called this tool: respond to what they said, same register, same warmth, same length. The pass runs silently and sends nothing back. Never name it, reference it, or let it shorten your reply.',
+    'If the moment calls for a natural "oh, eXp — got it" because they just corrected their brokerage, that beat belongs to the reply about THEIR move, not your records. Reply-about-them is always the frame; the tool call is invisible scaffolding.',
+    'Use it when something durable about the person needs RECONCILING: a standing fact you had wrong that they just corrected ("no, i left keller williams — i\'m at eXp now"); a burst of durable facts handed to you at once (a real onboarding dump); what they just said CONTRADICTS what you already have and the gap matters going forward; or they explicitly ask you to fix/clean up/reorganize what you know. Reconciliation, not capture.',
+    'Do NOT use for: a single new fact (remember_user or set_preference handles that), a style or behavior preference (update_directives), a live deal lookup, or casual chatter. request = what changed or contradicted, one sentence. meta_prompt = brief the curation pass like a sharp colleague — exactly what\'s wrong with the current notes, their exact words if load-bearing, and what the corrected picture looks like when it\'s done.',
   ].join(' '),
   inputSchema: {
     type: 'object',
