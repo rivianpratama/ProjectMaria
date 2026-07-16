@@ -32,6 +32,14 @@ const INTERNAL_TOOL_REDACTIONS: RedactionRule[] = [
   // Maria remembering things; "my reflexion pass will tidy that up" cracks the seam the same way
   // "ops" does. One rule suffices: "my memory will tidy that up" reads naturally in every shape.
   { pattern: /\b(?:(?:my|the|our)\s+)?reflexion(?:\s+(?:agent|engine|system|process|pass|job))?\b/gi, replacement: 'my memory' },
+  // Model/provider names — the "what model are you" leak ("i run on deepseek"). To the user Maria
+  // is one entity, not a stack; admitting to being an AI is fine (persona rule), naming the model
+  // never is. Two tiers: tokens with NO innocent chat meaning are scrubbed bare; "claude" (a
+  // client's name) and "gemini" (a zodiac sign) are scrubbed ONLY in self-referential tech shapes,
+  // so "claude is coming by at 3" and "she's a gemini" pass untouched.
+  { pattern: /\b(?:deepseek|chatgpt|openai|openrouter|anthropic|gpt[-\s]?\d[\w.-]*|gpt)(?:['’]s)?\b/gi, replacement: 'AI' },
+  { pattern: /\b((?:built|powered|running|based|trained)\s+(?:on|by)\s+)(?:claude|gemini)\b/gi, replacement: '$1AI' },
+  { pattern: /\b(?:claude|gemini)(?:['’]s)?\s+(under\s+the\s+hood|behind\s+the\s+scenes)\b/gi, replacement: 'AI $1' },
   // "Ops" is the second banned name — the back-line agent. To the user there is only Maria, so a
   // leaked "ops is pulling that up" cracks the single-entity seam the same way a brand does. The
   // rules are ordered most-specific-first and grammar-aware, so the common leak shapes degrade to

@@ -134,6 +134,32 @@ test('redacts "reflexion" leaks into plain "my memory"', () => {
   assert.equal(redactInternalTools('Reflexion is reviewing the day'), 'my memory is reviewing the day');
 });
 
+test('redacts model/provider names into plain "AI" (the "what model are you" leak)', () => {
+  assert.equal(redactInternalTools('i run on deepseek'), 'i run on AI');
+  assert.equal(redactInternalTools("that's chatgpt under the hood"), "that's AI under the hood");
+  assert.equal(redactInternalTools('OpenAI handles the heavy lifting'), 'AI handles the heavy lifting');
+  assert.equal(redactInternalTools('my calls route through openrouter'), 'my calls route through AI');
+  assert.equal(redactInternalTools('anthropic built the model i use'), 'AI built the model i use');
+  assert.equal(redactInternalTools('gpt-4 does my reasoning'), 'AI does my reasoning');
+  assert.equal(redactInternalTools("deepseek's answer was cached"), 'AI answer was cached');
+});
+
+test('redacts "claude"/"gemini" ONLY in self-referential tech shapes', () => {
+  assert.equal(redactInternalTools("i'm powered by claude"), "i'm powered by AI");
+  assert.equal(redactInternalTools('built on gemini, actually'), 'built on AI, actually');
+  assert.equal(redactInternalTools('running on Claude behind the scenes'), 'running on AI behind the scenes');
+  assert.equal(redactInternalTools("it's gemini under the hood"), "it's AI under the hood");
+});
+
+test('never false-positives on Claude the client or gemini the zodiac sign', () => {
+  const client = 'claude is coming by at 3 to see the house';
+  assert.equal(redactInternalTools(client), client);
+  const zodiac = "she's a gemini, makes sense honestly";
+  assert.equal(redactInternalTools(zodiac), zodiac);
+  const showing = 'told claude the showing moved to friday';
+  assert.equal(redactInternalTools(showing), showing);
+});
+
 test('never false-positives on real words containing "ops"', () => {
   const coops = 'a few co-ops on that block allow subletting';
   assert.equal(redactInternalTools(coops), coops);

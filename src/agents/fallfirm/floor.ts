@@ -104,7 +104,7 @@ export function stillOnItText(): string {
 const GMAIL_CONNECT_POOL: readonly string[] = [
   'tap the link to connect your gmail (read-only) and i can dig in',
   'connect your gmail there, read-only, and i can get into it',
-  "that link connects your gmail, read-only — then i'm in",
+  "that link connects your gmail, read-only, then i'm in",
 ];
 
 /** Instant prompt when a consent link was generated but the model wrote no text of its own. */
@@ -116,7 +116,7 @@ export function gmailConnectPrompt(): string {
 // (roughly 40%) rolls that skip the hint even when one's available, so leaning on the hint never
 // becomes its own predictable pattern.
 const HEARTBEAT_GENERIC: readonly string[] = [
-  "still on it — this one's a bigger pull",
+  "still on it, this one's a bigger pull",
   "still digging, this one's taking a bit longer",
   "not done yet, there's more to this one than usual",
   'still working through it, hang tight',
@@ -126,7 +126,7 @@ const HEARTBEAT_GENERIC: readonly string[] = [
 // Hint-aware variants — used when the task names an address/deal, so the reassurance names the
 // actual thing it's stuck on instead of a generic "it".
 const HEARTBEAT_WITH_HINT: readonly ((hint: string) => string)[] = [
-  hint => `still digging on ${hint} — bigger pull than usual`,
+  hint => `still digging on ${hint}, bigger pull than usual`,
   hint => `${hint}'s turning out to be a bigger pull`,
   hint => `still on ${hint}, taking a little longer than usual`,
   hint => `more to dig through on ${hint} than i expected`,
@@ -147,15 +147,15 @@ export function heartbeatText(task?: HeartbeatHint): string {
 // off a second, deeper look. Frames it as thoroughness, never as a failure (the user never learns a
 // pass came up empty). Hint-aware like the heartbeat so it names the actual thing when there is one.
 const DEEPER_LOOK_GENERIC: readonly string[] = [
-  "this one's taking more digging than usual — staying on it",
+  "this one's taking more digging than usual, staying on it",
   'taking a closer look at this one, hang tight',
   'going a little deeper on this one, give me a bit',
-  "still on it — this one needs a closer look",
+  "still on it, this one needs a closer look",
 ];
 const DEEPER_LOOK_WITH_HINT: readonly ((hint: string) => string)[] = [
   hint => `taking a closer look at ${hint}, hang tight`,
   hint => `going a bit deeper on ${hint}, give me a sec`,
-  hint => `${hint}'s taking more digging than usual — staying on it`,
+  hint => `${hint}'s taking more digging than usual, staying on it`,
 ];
 
 /** Floor for the deeper-look ping fired when a first Ops pass came up short and a second look starts. */
