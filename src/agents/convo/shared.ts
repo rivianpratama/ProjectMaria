@@ -218,6 +218,19 @@ export function handleCancelResearch(match: string, chatId: string): Outcome | n
 // Save/change/remove a free-form user preference ("directive"). Returns null on a clean success
 // (Convo's own confirmation stands) or an OUTCOME to voice when it can't be done.
 // Validation is the write-time guard from the charter's data-vs-instructions boundary.
+//
+// End-state semantics, not bookkeeping semantics (a person who remembers, never a system that
+// stores): the user asks for a BEHAVIOR, and the ledger is our own business. So:
+//   • remove with nothing stored / no match → the absence they asked for already holds. That IS
+//     success — return null and let Convo's own "got it" stand. Voicing "you have no preferences
+//     saved" at someone who just said "stop doing X" is a system's-eye reply, the exact
+//     mechanism leak that reads unnatural (settings-menu mode).
+//   • update with nothing stored / no match → they handed us the NEW rule; whether an old row
+//     existed is bookkeeping. Fall through to add.
+//   • Only a genuinely ambiguous ask (several stored rules match) earns a question — phrased
+//     about what THEY asked for, never about storage.
+// The remaining failure outcomes are briefs for Fallfirm: behavior language only, no
+// save/store/settings vocabulary for it to pick up.
 async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<Outcome | null> {
   const op = String(input.op ?? '').toLowerCase();
   const text = String(input.text ?? '').trim();
@@ -225,39 +238,49 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
 
   // A durable-write failure on this tier is VOICED, never silently mirrored — Maria must not
   // confirm a preference that didn't actually persist (the medium tier's no-error-margin rule).
-  const snag = (what: string): Outcome =>
-    ({ kind: 'failed', summary: `${what} hit a snag on your end`, nextStep: 'ask them to try again in a minute' });
+  const snag: Outcome = {
+    kind: 'failed',
+    summary: "that didn't stick just now (a hiccup on your end, not theirs)",
+    nextStep: 'ask them to tell you again in a minute',
+  };
+
+  const addAsNew = async (t: string): Promise<Outcome | null> => {
+    const v = await validateDirective(t);
+    if (!v.ok) return { kind: 'failed', summary: `you can't take that one on because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
+    await addDirective(handle, t); // dedupes a restated ask silently; Convo's own confirmation stands
+    return null;
+  };
 
   try {
     if (op === 'add') {
       if (!text) return null;
-      const v = await validateDirective(text);
-      if (!v.ok) return { kind: 'failed', summary: `that can't be saved as a preference because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
-      await addDirective(handle, text); // dedupes a restated pref silently; Convo's own confirmation stands
-      return null;
+      return await addAsNew(text);
     }
 
     const rows = await listMediumActive(handle, ['directive']);
     const directives = rows.map(r => ({ id: r.id, text: r.body }));
-    if (!directives.length) return { kind: 'nothing_found', summary: "they haven't set any preferences with you yet" };
     const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
-    if (hits.length === 0) return { kind: 'nothing_found', summary: "couldn't find a preference matching that", nextStep: 'mention you can list what they told you' };
-    if (hits.length > 1) return { kind: 'failed', summary: 'several of their preferences match that', nextStep: 'ask which one they mean' };
 
     if (op === 'remove') {
+      // Nothing stored, or nothing matching: the end-state they asked for already holds.
+      if (hits.length === 0) return null;
+      if (hits.length > 1) return { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want dropped", nextStep: 'ask which one they mean, in plain behavior terms' };
       const ok = await retractEntry(handle, hits[0].id);
-      return ok ? null : { kind: 'failed', summary: 'dropping that preference hit a snag', nextStep: 'ask them to try again' };
+      return ok ? null : snag;
     }
     if (op === 'update') {
       if (!text) return null;
+      // No old rule to change? They just told us the new one — take it as new.
+      if (hits.length === 0) return await addAsNew(text);
+      if (hits.length > 1) return { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want changed", nextStep: 'ask which one they mean, in plain behavior terms' };
       const v = await validateDirective(text);
       if (!v.ok) return { kind: 'failed', summary: `that change can't be made because it ${v.reason}` };
       const ok = await updateDirective(handle, hits[0].id, text);
-      return ok ? null : { kind: 'failed', summary: 'updating that preference hit a snag', nextStep: 'ask them to try again' };
+      return ok ? null : snag;
     }
     return null;
   } catch (err) {
-    if (err instanceof MediumWriteError) return snag('saving that preference');
+    if (err instanceof MediumWriteError) return snag;
     throw err;
   }
 }
@@ -606,12 +629,13 @@ export async function processConvoResult(args: {
       if (String(input.key) === 'important_note' && input.value != null) {
         try {
           const saved = await addImportantNote(handle, String(input.value));
-          if (saved) noteConfirmation = { kind: 'confirmed', summary: "their note is saved — you'll keep it in mind" };
+          if (saved) noteConfirmation = { kind: 'confirmed', summary: "you've got it — you'll keep that in mind from here on" };
         } catch (err) {
           if (!(err instanceof MediumWriteError)) throw err;
           // The old path silently mirrored a failed write and confirmed anyway; the medium tier
-          // is fail-loud — voice the snag instead of confirming a save that didn't happen.
-          noteConfirmation = { kind: 'failed', summary: 'saving that note hit a snag on your end', nextStep: 'ask them to try again in a minute' };
+          // is fail-loud — voice the miss instead of confirming a keep that didn't happen.
+          // Behavior language for the voicer, never storage language ("saving hit a snag").
+          noteConfirmation = { kind: 'failed', summary: "that one didn't stick just now (a hiccup on your end, not theirs)", nextStep: 'ask them to tell you once more in a minute' };
         }
       } else if (input.key && FACT_KEYS.has(String(input.key))) {
         // Medium tier first; legacy prefs copy keeps the soak-window fallback readable. A medium
