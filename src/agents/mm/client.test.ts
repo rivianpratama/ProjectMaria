@@ -174,3 +174,12 @@ test('buildMmPrompt: partial-loss note names the missing file and asks for the r
   assert.ok(p.includes('resend'));
   assert.ok(!buildMmPrompt(task({}), []).includes('NOT seeing'));
 });
+
+test('buildMmPrompt: the thread law renders only when a voice window precedes the message', () => {
+  const withThread = buildMmPrompt(task({}), [], '', 6);
+  assert.ok(withThread.includes('REGISTER and CONTINUITY only'));
+  assert.ok(withThread.includes('NEVER a fact source'));
+  assert.ok(withThread.includes('[timestamps]'));
+  assert.ok(!buildMmPrompt(task({}), [], '', 0).includes('REGISTER and CONTINUITY only'));
+  assert.ok(!buildMmPrompt(task({}), []).includes('REGISTER and CONTINUITY only'));
+});

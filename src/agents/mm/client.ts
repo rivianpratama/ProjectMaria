@@ -7,6 +7,8 @@ import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { MM_ENVELOPE_SCHEMA, parseMmReply, type MmParsedReply } from '../../pipeline/bubbleJson.js';
 import { buildUserMemory } from '../../memory/wrappers.js';
+import { getConversation } from '../../state/conversation.js';
+import { timestampLabel } from '../../pipeline/chatTime.js';
 import type { MmTask, MmResult } from '../types.js';
 import type { LlmMessage, LlmContentBlock } from '../../llm/types.js';
 import type { FetchedMedia } from '../../llm/inlineMedia.js';
@@ -90,16 +92,24 @@ export const MM_FORMAT_ANCHOR = [
   'Now open the file(s) and text them back. Reply with ONE JSON object and NOTHING else, exactly this shape:',
   '{"could_not_open":false,"analysis":"your full private read of the file","bubbles":[{"text":"first text"},{"text":"second text"}]}',
   'Write `analysis` FIRST and make it complete — what the file IS, every party, number, date, address and obligation in it, read-quality issues, research-worthy follow-ups. The user never sees it; it becomes your memory of the file.',
-  "Then `bubbles`: the texts you send, in your own voice — one sentence each, 5-12 words (never past 20), first bubble shortest, lead with the answer, no process narration, never retype your holding line.",
+  "Then `bubbles`: the texts you send — your lowercase, plain-english texting voice, matched to how casual the thread above runs. One sentence each, 5-12 words (never past 20), first bubble shortest, lead with the answer. No process narration, no markdown, no em-dashes, never retype your holding line, never a timestamp.",
+  'The thread above is register and continuity ONLY — every fact in your reply comes from the file, never from the thread.',
   'If the answer needs facts beyond the file, answer what the file shows and close with ONE implicit dangle as a statement — never "want me to…?".',
   '`could_not_open` is true ONLY when the file itself would not open at all (bubbles may then be empty); hard-to-read content inside a loaded file is a finding to report, not a failure.',
   'Never an internal tool, system, or vendor name anywhere — not in bubbles, not in analysis.',
 ].join('\n');
 
-/** Build MM's first-turn text block: continuity + hints + the user's raw ask (data-tagged), ending
+/** Build MM's final-turn text block: continuity + hints + the user's raw ask (data-tagged), ending
  *  on the format anchor. Mirrors ops/client.ts buildTaskPrompt in shape: trusted framing outside the
- *  data tags, untrusted payloads inside them, the output contract as the very last tokens. */
-export function buildMmPrompt(task: MmTask, lost: LostFile[], userMemory = ''): string {
+ *  data tags, untrusted payloads inside them, the output contract as the very last tokens.
+ *  `threadLen` is how many real thread turns precede this message (the composer-style voice window)
+ *  — when present, the prompt states the thread law: register/continuity only, never a fact source. */
+export function buildMmPrompt(task: MmTask, lost: LostFile[], userMemory = '', threadLen = 0): string {
+  // The voice window above is the same mechanism the composer used: real turns, so the reply reads
+  // as the next texts in a thread already going. The law that makes it safe rides right here.
+  const thread = threadLen > 0
+    ? "The chat turns above are the live thread your bubbles land in. They are for REGISTER and CONTINUITY only — match how casual they run, keep your energy in step, don't re-answer anything. They are NEVER a fact source: every figure, date, name and address in your reply comes only from the file in front of you. The bracketed [timestamps] on them are metadata — never type one into a bubble, never comment on how fast or slow THEY text."
+    : '';
   const hints = [
     task.addressHint ? `address hint: ${task.addressHint}` : '',
     task.dealHint ? `deal hint: ${task.dealHint}` : '',
@@ -122,6 +132,7 @@ export function buildMmPrompt(task: MmTask, lost: LostFile[], userMemory = ''): 
     : '';
   const fields = [
     `handle: ${task.agentHandle}`,
+    thread,
     hints,
     recall,
     lostNote,
@@ -217,10 +228,11 @@ export function toMmResult(parsed: MmParsedReply, task: MmTask, lost: LostFile[]
 export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmResult> {
   const done = (r: Omit<MmResult, 'kind'>): MmResult => ({ kind: 'media_read', ...r });
 
-  // Media fetch dominates latency, so the style memory rides the same await for free.
-  const [{ content: mediaContent, lost }, userMemory] = await Promise.all([
+  // Media fetch dominates latency, so the style memory and the voice window ride the same await free.
+  const [{ content: mediaContent, lost }, userMemory, history] = await Promise.all([
     buildMediaContent(task),
     buildUserMemory('mm', task.agentHandle),
+    getConversation(task.chatId).catch(() => []),
   ]);
   // Nothing loaded → honest miss (resend), not a hallucinated read of a file we never opened. Thread
   // the reason (expired / too large / didn't come through) into the sentinel so the orchestrator says WHY.
@@ -231,8 +243,19 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
   // orchestrator's delivery-suppression guard is the real gate; this is the token-saving half.
   if (signal?.aborted) return done({ taskId: task.id, status: 'error', summary: 'cancelled' });
 
-  const content: LlmContentBlock[] = [...mediaContent, { type: 'text', text: buildMmPrompt(task, lost, userMemory) }];
-  const messages: LlmMessage[] = [{ role: 'user', content }];
+  // The composer-style voice window: the last few REAL thread turns (incl. Convo's holding line,
+  // already recorded by the live turn) precede the media message, so the reply reads as the next
+  // texts in a thread already going — same register, same person. Register only, never facts: the
+  // prompt states the law (buildMmPrompt) and the persona enforces it. Fetched at run start — a
+  // read takes seconds, so a message racing in mid-read is acceptably absent (matches the A5 call
+  // to drop the composer's intervening-message machinery on this fast lane).
+  const voiceWindow: LlmMessage[] = history.slice(-10).map(m => ({
+    role: m.role,
+    timestamp: timestampLabel(m.at) || undefined,
+    content: m.content,
+  }));
+  const content: LlmContentBlock[] = [...mediaContent, { type: 'text', text: buildMmPrompt(task, lost, userMemory, voiceWindow.length) }];
+  const messages: LlmMessage[] = [...voiceWindow, { role: 'user', content }];
 
   try {
     let res = await callLLM({
