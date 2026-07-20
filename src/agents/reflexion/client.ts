@@ -27,6 +27,7 @@ import {
 } from './tools.js';
 import type { ReflexionTask } from '../types.js';
 import type { LlmMessage } from '../../llm/types.js';
+import type { StoredMessage } from '../../db/types.js';
 
 const MAX_STEPS = Number(process.env.REFLEXION_MAX_STEPS) || 12;
 const TASK_TIMEOUT_MS = Number(process.env.REFLEXION_TASK_TIMEOUT_MS) || 5 * 60_000;
@@ -35,6 +36,30 @@ const TASK_TIMEOUT_MS = Number(process.env.REFLEXION_TASK_TIMEOUT_MS) || 5 * 60_
  *  delegate tool all check this. */
 export function reflexionEnabled(): boolean {
   return process.env.REFLEXION_ENABLED !== 'false';
+}
+
+/** Newest INBOUND (user-role) message timestamp in a loaded history window, or 0 if none.
+ *  Maria's own assistant/outbound messages are ignored on purpose — see isQuietSinceLastDaily. */
+export function lastUserMessageAt(history: StoredMessage[]): number {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].role === 'user') return history[i].at ?? 0;
+  }
+  return 0;
+}
+
+/** The daily skip-if-quiet decision, isolated here so "what counts as added material" lives in
+ *  one place and is unit-testable without the LLM/DB. A daily pass has nothing to do when — since
+ *  the last completed daily pass — there was NO inbound user message AND no fresh short-term
+ *  record (Ops research, MM media analysis, Judge email flag). Maria's OWN proactive outbound
+ *  (deadline reminders, progress pings, an unanswered reach-out) is NOT added material: a day
+ *  where only Maria spoke stays silent, UNLESS it also produced short-term — a surfaced email or
+ *  background research — which the short-term signal catches independently of the chat log. */
+export function isQuietSinceLastDaily(opts: {
+  history: StoredMessage[];
+  lastDailyAt: number;
+  freshShortCount: number;
+}): boolean {
+  return lastUserMessageAt(opts.history) <= opts.lastDailyAt && opts.freshShortCount === 0;
 }
 
 // Per-handle serialization: daily + delegated + wake runs for one user never interleave — a
@@ -68,18 +93,21 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     || (Array.isArray(memory.prefs.important_notes) && memory.prefs.important_notes.length)));
   const needsMigration = legacyPresent && !state?.migratedAt;
 
-  // Skip-if-quiet (daily only, the dominant cost lever): nothing said and nothing researched
-  // since the last completed daily pass → zero Opus tokens spent. A pending migration always
-  // runs; delegated/self-wake runs carry an explicit reason, so they always run too.
+  // Skip-if-quiet (daily only, the dominant cost lever): no inbound user message and nothing
+  // researched since the last completed daily pass → zero Opus tokens spent. Measuring INBOUND
+  // (not any message) is deliberate — a day where only Maria's proactive outbound fired (a
+  // deadline reminder, a progress ping the user never answered) is a silent day and must not
+  // trigger a full curation run; the genuinely-durable outbound (a surfaced email, background
+  // research) registers through the short-term signal instead. A pending migration always runs;
+  // delegated/self-wake runs carry an explicit reason, so they always run too.
   if (task.trigger === 'daily' && !needsMigration) {
     const lastDaily = state?.lastDailyAt ?? 0;
     const [history, freshShort] = await Promise.all([
       getConversation(task.chatId).catch(() => []),
       listShortTerm(handle, { sinceMs: lastDaily, limit: 1 }),
     ]);
-    const lastMsgAt = history.length ? history[history.length - 1].at ?? 0 : 0;
-    if (lastMsgAt <= lastDaily && freshShort.length === 0) {
-      record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:skipped', detail: { reason: 'quiet since last daily pass' } });
+    if (isQuietSinceLastDaily({ history, lastDailyAt: lastDaily, freshShortCount: freshShort.length })) {
+      record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:skipped', detail: { reason: 'no inbound message or research since last daily pass' } });
       await markRunComplete(handle, 'daily'); // advance the anchor so tomorrow measures from today
       return;
     }

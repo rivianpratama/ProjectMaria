@@ -1,0 +1,63 @@
+// Run with: npm test   (TZ=UTC tsx --test)
+// The daily skip-if-quiet decision (isQuietSinceLastDaily): what counts as "added material"
+// before a daily Reflexion pass is allowed to spend Opus tokens. The load-bearing rule the
+// user asked for — a silent day (no inbound message, nothing researched) must NOT run, and a
+// day where only Maria's OWN proactive outbound fired counts as silent.
+process.env.TZ = 'UTC';
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { isQuietSinceLastDaily, lastUserMessageAt } from './client.js';
+import type { StoredMessage } from '../../db/types.js';
+
+const DAILY = 1_000_000; // the last-completed-daily anchor for these cases
+const before = DAILY - 5_000;
+const after = DAILY + 5_000;
+
+function msg(role: 'user' | 'assistant', at: number, content = 'x'): StoredMessage {
+  return { role, content, at };
+}
+
+// ── lastUserMessageAt ────────────────────────────────────────────────────────
+
+test('lastUserMessageAt returns the newest USER message, ignoring later assistant messages', () => {
+  const history = [msg('user', after), msg('assistant', after + 1_000)];
+  assert.equal(lastUserMessageAt(history), after);
+});
+
+test('lastUserMessageAt is 0 when the window holds no user messages', () => {
+  assert.equal(lastUserMessageAt([msg('assistant', after), msg('assistant', after + 1)]), 0);
+  assert.equal(lastUserMessageAt([]), 0);
+});
+
+// ── isQuietSinceLastDaily ────────────────────────────────────────────────────
+
+test('QUIET (skip) when nothing happened at all since the last daily pass', () => {
+  assert.equal(isQuietSinceLastDaily({ history: [], lastDailyAt: DAILY, freshShortCount: 0 }), true);
+});
+
+test('QUIET (skip) when only stale (pre-anchor) user messages remain in the window', () => {
+  const history = [msg('user', before)];
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 0 }), true);
+});
+
+test('QUIET (skip) on an outbound-only day — Maria pinged, the user never replied', () => {
+  // The exact gap this fix closes: assistant messages after the anchor are NOT added material.
+  const history = [msg('user', before), msg('assistant', after), msg('assistant', after + 2_000)];
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 0 }), true);
+});
+
+test('RUN when the user sent a message since the last daily pass', () => {
+  const history = [msg('assistant', before), msg('user', after)];
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 0 }), false);
+});
+
+test('RUN on an outbound-only day IF it also produced short-term (surfaced email / research)', () => {
+  const history = [msg('assistant', after)];
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 1 }), false);
+});
+
+test('first-ever pass (anchor 0): a real user message runs, pure silence skips', () => {
+  assert.equal(isQuietSinceLastDaily({ history: [msg('user', 1)], lastDailyAt: 0, freshShortCount: 0 }), false);
+  assert.equal(isQuietSinceLastDaily({ history: [], lastDailyAt: 0, freshShortCount: 0 }), true);
+});
