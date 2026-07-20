@@ -96,9 +96,9 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   // (output_config.format, GA — coexists with tools exactly like OpenRouter's response_format).
   // This closes the fallback hole where a transient OpenRouter failure landed a jsonBubbles turn on
   // Anthropic with NO schema enforcement, letting prompt-only prose slip out to the bubble splitter.
-  const buildOutputConfig = (withFormat: boolean): Record<string, unknown> | undefined => {
+  const buildOutputConfig = (withFormat: boolean, withEffort = true): Record<string, unknown> | undefined => {
     const cfg: Record<string, unknown> = {};
-    if (effort) cfg.effort = effort;
+    if (withEffort && effort) cfg.effort = effort;
     if (withFormat && req.jsonBubbles) {
       cfg.format = { type: 'json_schema', schema: req.envelopeSchema ?? (req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA) };
     }
@@ -125,12 +125,16 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     // Never let schema enforcement take down a chat turn: on a 400 for a jsonBubbles request
     // (e.g. a model/schema-shape rejection), retry once WITHOUT the format — the persona's own
     // JSON contract still applies, and parseReply's passthrough remains the floor beneath that.
+    // The retry ALSO drops effort: a jsonBubbles role that opts into reasoning effort (Convo/MM)
+    // can land its Anthropic FALLBACK on a model that rejects output_config.effort (MM -> Haiku 4.5),
+    // and effort is exactly as likely as the schema to be what 400'd — dropping both lets the fallback
+    // degrade to a plain reply instead of erroring the whole turn.
     // Under toolsViaJson the retry deliberately does NOT re-attach native tools: the system prompt
     // still documents the full tool_calls protocol, so a prompt-only envelope carries the turn
     // (mixing native tools back in is the one way to double-dispatch the same action).
     if (req.jsonBubbles && (err as { status?: number })?.status === 400) {
-      console.warn('[llm] output_config.format rejected on Anthropic — retrying without schema enforcement (prompt-level JSON only)');
-      resp = await create(buildOutputConfig(false));
+      console.warn('[llm] output_config rejected on Anthropic — retrying without schema enforcement or effort (prompt-level JSON only)');
+      resp = await create(buildOutputConfig(false, false));
     } else {
       throw err;
     }

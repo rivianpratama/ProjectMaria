@@ -86,10 +86,15 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // Voicer ceilings are deliberately HIGH and non-binding. On OpenRouter, reasoning models
   // (deepseek-v4-flash) spend chain-of-thought tokens AGAINST max_tokens before any content —
   // a "right-sized" budget (the old 512/2560) got fully eaten by reasoning (finish_reason=length,
-  // content=null) and the reply degraded to Fallfirm. Output only costs what's generated, so 8192
-  // is a runaway backstop, not a tuning knob. classify keeps a tiny cap ON PURPOSE:
+  // content=null) and the reply degraded to Fallfirm. Output only costs what's generated, so these
+  // are runaway backstops, not tuning knobs. classify keeps a tiny cap ON PURPOSE:
   // it's an output constraint (one word), not a budget.
-  convo: 8192,
+  // Convo now arms reasoning (CONVO_EFFORT), which spends CoT against this ceiling — so it's raised to
+  // a non-binding 64000 (env CONVO_MAX_TOKENS) so xhigh reasoning + the reply can NEVER starve. 64000
+  // is the max safe non-streaming on Convo's Sonnet 5 fallback (same limit + rationale as OPS_MAX_TOKENS;
+  // the deepseek OpenRouter primary caps far higher). A chat reply uses a sliver of it — it just costs
+  // what's generated — so this imposes no real budget, only a runaway backstop.
+  convo: Number(process.env.CONVO_MAX_TOKENS) || 64000,
   ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). 64k is the max safe on both lanes non-streaming — 128K (Opus 4.8's cap) needs streaming, and gpt-5.4 may cap lower.
   ops_escalation: Number(process.env.OPS_ESCALATION_MAX_TOKENS) || Number(process.env.OPS_MAX_TOKENS) || 64000, // mirrors ops (env: OPS_ESCALATION_MAX_TOKENS, falls back to OPS_MAX_TOKENS)
   ops_mm: 8192, // describes/transcribes one attachment — voicer-tier budget is plenty
@@ -102,11 +107,19 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 };
 
 // ── Per-role reasoning / caching / sampling tuning ──────────────────────────
-// The Ops research tier and Reflexion (the memory curator) opt in: accuracy-first, multi-step tool
-// loops where adaptive thinking + reasoning effort + a cached system prefix actually pay off. Every
-// other role runs a Haiku/Sonnet voicer or a micro-classifier where `effort` would 400 (Haiku 4.5)
-// or just add latency, so they stay hard-off. Only the ops/ops_escalation/reflexion slots read env —
-// a stray <ROLE>_* var can't arm another role.
+// The Ops research tier and Reflexion (the memory curator) opt in on ALL knobs: accuracy-first,
+// multi-step tool loops where adaptive thinking + reasoning effort + a cached system prefix actually
+// pay off. Convo and MM additionally opt in on EFFORT ONLY (CONVO_EFFORT / MM_EFFORT, default off) so
+// the two user-facing voicers can be dialed up per deploy without touching code. Every remaining role
+// runs a Haiku voicer or a micro-classifier where `effort` just adds latency, so they stay hard-off —
+// only the slots below read env, a stray <ROLE>_* var can't arm another role.
+// CAVEATS for the two voicer opt-ins:
+//   • OpenRouter's unified `reasoning` param caps effort at 'high' (toOpenRouterEffort maps xhigh/max
+//     down), so on the OpenRouter primary lane 'high'/'xhigh'/'max' are indistinguishable.
+//   • Effort ARMS reasoning on OpenRouter (the THINKING||effort gate), so it spends chain-of-thought
+//     tokens against max_tokens — watch for length-starvation on the tight voicer budgets.
+//   • MM's Anthropic FALLBACK is Haiku 4.5, which rejects output_config.effort; callLLM's jsonBubbles
+//     retry strips effort so that fallback degrades gracefully instead of 400ing the turn.
 // All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
@@ -149,11 +162,12 @@ export const THINKING: Record<LlmRole, boolean> = {
   autonome: false, judge: false, mm: false, fallfirm: false,
   reflexion: parseThinking(process.env.REFLEXION_THINKING, true, 'REFLEXION_THINKING'),
 };
-/** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT). null = don't send. */
+/** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT), plus
+ *  the two user-facing voicers Convo + MM (env: CONVO_EFFORT / MM_EFFORT, default off). null = don't send. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
-  convo: null, ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
+  convo: parseEffort(process.env.CONVO_EFFORT, null, 'CONVO_EFFORT'), ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
   ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh', 'OPS_ESCALATION_EFFORT'), ops_mm: null, classify: null,
-  autonome: null, judge: null, mm: null, fallfirm: null,
+  autonome: null, judge: null, mm: parseEffort(process.env.MM_EFFORT, null, 'MM_EFFORT'), fallfirm: null,
   reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM). */
