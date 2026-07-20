@@ -649,7 +649,8 @@ export async function processConvoResult(args: {
       // One delegation per turn wins (deterministic first-wins). delegatedTask is a single slot;
       // without this guard a turn that emits BOTH a delegate_to_ops and a delegate_to_mm would build
       // two tasks and silently drop whichever came first, leaving a holding promise nothing keeps.
-      // A file that also needs facts is still ONE delegate_to_mm (MM pulls them via consult_ops).
+      // A NEW file always goes through delegate_to_mm first (the fast look); research that refers
+      // back to an already-seen file is THIS tool with media_scope "earlier" — Ops re-opens it.
       if (delegatedTask) continue;
       // If a recent look came up thin and Maria asked a steering question, this delegation is
       // the refined second look: bump the attempt (so the composer does its soft "couldn't find
@@ -691,6 +692,30 @@ export async function processConvoResult(args: {
         const enumerate = 'This is a CROSS-DEAL question: enumerate the full set of deals first (list_all_deals, or the matching pipeline_* sweep) and confirm you covered every one before answering. Never answer a portfolio question from a single email search.';
         metaPrompt = metaPrompt ? `${enumerate}\n\n${metaPrompt}` : enumerate;
       }
+      // Attach the chat file(s) the research is grounded in, so Ops can open them itself
+      // (read_chat_attachment). Default: this turn's attachments ride along automatically (a safety
+      // net — new files normally route through delegate_to_mm first); media_scope 'earlier' recalls
+      // the 24h stash (the "yes, check it" follow-up after MM's read + dangle); 'none' opts out for
+      // research unrelated to a file the same message happens to carry. An empty recall does NOT
+      // kill the delegation — the research may stand alone — but the brief tells Ops the file is
+      // gone so it answers honestly and asks for a resend if the file itself is essential.
+      const opsMediaScope = String(input.media_scope ?? '');
+      let opsMedia: IncomingMedia | undefined;
+      let opsRecalledAgeMs: number | undefined;
+      if (opsMediaScope !== 'none') {
+        if (opsMediaScope !== 'earlier' && hasMedia(media)) {
+          opsMedia = media;
+        } else if (opsMediaScope === 'earlier' && handle) {
+          const rec = await recallMedia(handle, chatId);
+          if (rec && Date.now() - rec.at <= MEDIA_RECALL_TTL_MS) {
+            opsMedia = rec.media;
+            opsRecalledAgeMs = Date.now() - rec.at;
+          } else {
+            const gone = "(note: the file they're referring back to is no longer retrievable — answer what you can without it, and if the file itself is required, say so and ask them to resend it.)";
+            metaPrompt = metaPrompt ? `${gone}\n\n${metaPrompt}` : gone;
+          }
+        }
+      }
       if (!isRefinement) {
         // ONLY 'in_flight' suppresses: the original task's follow-up is genuinely coming, so the
         // model's fresh holding line stays honest. A 'recent' duplicate is NOT suppressed anymore:
@@ -722,6 +747,8 @@ export async function processConvoResult(args: {
         // This turn's comprehension score rides the task (in-flight, never persisted) so the
         // composer can caveat a look launched from a shaky read.
         originConfidence: reply.confidenceLevel,
+        media: opsMedia,
+        recalledAgeMs: opsRecalledAgeMs,
         createdAt: Date.now(),
       };
     } else if (call.name === 'delegate_to_mm' && chatContext?.senderHandle) {

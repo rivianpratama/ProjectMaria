@@ -13,7 +13,8 @@ import { getMemory } from '../../db/repositories/memory.js';
 import { DEFAULT_TZ, dateTimeInZone } from '../../pipeline/zonedTime.js';
 import { searchMessages } from '../../db/repositories/conversations.js';
 import { extractContractFacts } from '../../services/contracts.js';
-import { readEmailAttachment } from '../../services/attachments.js';
+import { readEmailAttachment, readChatAttachment } from '../../services/attachments.js';
+import type { IncomingMedia, ExtractedMedia } from '../../webhook/types.js';
 import { assemblePartyMap } from '../../services/parties.js';
 import { clientHistory } from '../../services/clientHistory.js';
 import { draftEmail, DraftType } from '../../services/drafting.js';
@@ -242,8 +243,46 @@ const KIND_TOOLS: Record<TaskKind, string[]> = {
   general: Object.keys(ALL_OPS_TOOLS), // full union — see note above
 };
 
-export function toolsForKind(kind: TaskKind): LlmToolDef[] {
-  return (KIND_TOOLS[kind] ?? KIND_TOOLS.general).map(n => ALL_OPS_TOOLS[n]);
+/** Canonical flatten order for a task's chat attachments — the <chat_attachments> manifest in the
+ *  task prompt and the `attachment` index arg of read_chat_attachment MUST agree, so both go through
+ *  this. Order mirrors MM's buildMediaContent: images → video → audio → docs. Exported for tests. */
+export function flattenChatMedia(media?: IncomingMedia): Array<{ item: ExtractedMedia; noun: string }> {
+  if (!media) return [];
+  return [
+    ...media.images.map(item => ({ item, noun: 'photo/image' })),
+    ...media.video.map(item => ({ item, noun: 'video' })),
+    ...media.audio.map(item => ({ item, noun: 'voice memo/audio' })),
+    ...media.docs.map(item => ({ item, noun: 'document' })),
+  ];
+}
+
+// Deliberately NOT in ALL_OPS_TOOLS: `general` takes the full union (Object.keys above), and this
+// tool must exist only when the task actually carries chat media — toolsForKind appends it then,
+// for EVERY kind, so a contract_intel or dealmachine run grounded in a texted file can open it too.
+export const CHAT_ATTACHMENT_TOOL: LlmToolDef = {
+  name: 'read_chat_attachment',
+  description:
+    'OPEN and read a file the user texted in this chat — the <chat_attachments> manifest in your task ' +
+    'prompt lists them, numbered. PDFs, photos/images, Office files (converted to text), text files, ' +
+    'even audio/video. Pass the attachment number from the manifest and a question saying what to find, ' +
+    'or "summarize this document". Use it whenever the answer lives INSIDE the file; when a ' +
+    '<media_analysis> block already covers the question, answer from that and re-open the file only for ' +
+    'detail beyond it. If the read fails (expired link, too large, did not come through), the tool says ' +
+    'so — relay that honestly in your ANSWER and ask the user to resend the file. Chat files only; ' +
+    'email attachments still go through read_attachment with a message_id.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      attachment: { type: 'number', description: 'The attachment number from the <chat_attachments> manifest (1-based). Omit when only one file is listed.' },
+      question: { type: 'string', description: 'What to find or answer from the file, or "summarize this document".' },
+    },
+    required: ['question'],
+  },
+};
+
+export function toolsForKind(kind: TaskKind, opts: { chatMediaCount?: number } = {}): LlmToolDef[] {
+  const base = (KIND_TOOLS[kind] ?? KIND_TOOLS.general).map(n => ALL_OPS_TOOLS[n]);
+  return (opts.chatMediaCount ?? 0) > 0 ? [...base, CHAT_ATTACHMENT_TOOL] : base;
 }
 
 /** The kind's primary tools, for the task prompt ("lead with these, reach wider if needed"). */
@@ -524,6 +563,24 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           filename: input.filename ? String(input.filename) : undefined,
           mimeType: input.mime_type ? String(input.mime_type) : undefined,
           sizeBytes: input.size_bytes ? Number(input.size_bytes) : undefined,
+          chatId: task.chatId,
+          taskId: task.id,
+        });
+        if (r.status !== 'ok' || !r.answer) return { result: `attachment read ${r.status}${r.warning ? `: ${r.warning}` : ''}` };
+        return { result: r.answer };
+      }
+      case 'read_chat_attachment': {
+        const flat = flattenChatMedia(task.media);
+        if (!flat.length) {
+          return { result: 'no chat attachments are on this task — the user did not text a file with this request. If the answer depends on one, say so in the ANSWER and ask them to send it.' };
+        }
+        const idx = Math.trunc(Number(input.attachment ?? 1));
+        const chosen = flat[idx - 1];
+        if (!chosen) return { result: `no attachment #${idx} — the manifest lists ${flat.length} file(s), numbered from 1` };
+        const r = await readChatAttachment({
+          media: chosen.item,
+          question: String(input.question ?? ''),
+          handle: task.agentHandle,
           chatId: task.chatId,
           taskId: task.id,
         });

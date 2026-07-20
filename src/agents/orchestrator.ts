@@ -27,7 +27,7 @@ import { record } from '../diagnostics/trace.js';
 import { peekPendingInbound, selectUnseenPending } from '../state/inboundGlance.js';
 import type { SpeakContent, SpeakOpts, SpeakResult } from '../state/mouth.js';
 import type { LlmMessage } from '../llm/types.js';
-import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink, MmTask } from './types.js';
+import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink, MmTask, MmResult } from './types.js';
 
 // Shape Ops may (optionally) surface in result.data to request proactive follow-ups.
 // The primary path is Ops' schedule_followup tool (writes directly); this is a
@@ -85,9 +85,9 @@ export type SendFollowUp = (chatId: string, content: SpeakContent, opts?: SpeakO
 // dedup stay truthful for the task's whole actual lifetime. On timeout the normal catch below
 // sends the honest snag line and `finally` clears the in-flight marker, so a re-ask runs fresh.
 const OPS_TASK_TIMEOUT_MS = Number(process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000);
-// Hard deadline on one MM media read (+ its inline consult_ops). Independent knob from Ops so the
-// media lane can be tuned separately. MM runs SILENTLY (no progress pings), so this is the only
-// backstop against a dangling holding line.
+// Hard deadline on one MM media read (a single read+voice pass — MM has no research leg).
+// Independent knob from Ops so the media lane can be tuned separately. MM runs SILENTLY (no
+// progress pings), so this is the only backstop against a dangling holding line.
 const MM_TASK_TIMEOUT_MS = Number(process.env.MM_TASK_TIMEOUT_MS || 4 * 60_000);
 
 /** Combine the user-cancel signal with an internal one (a per-leg timeout abort) so aborting EITHER
@@ -650,18 +650,25 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
 }
 
 /**
- * Fire-and-forget: run a delegated MM (media-analysis) task, then send the re-voiced follow-up.
- * A slim sibling of runOpsAndFollowUp — it reuses classifyResult, composeFollowUp and the whole
- * Fallfirm/cancellation machinery verbatim (MM returns a plain OpsResult). The DELIBERATE
- * differences from the Ops path, each load-bearing:
+ * Fire-and-forget: run a delegated MM (media-read) task, then deliver MM's OWN reply. MM voices
+ * Maria's bubbles itself (runMmTask returns a pre-voiced MmResult) — there is NO composer hop on
+ * this lane; the one flash pass that read the file also wrote the texts. A slim sibling of
+ * runOpsAndFollowUp — it reuses classifyResult and the Fallfirm/cancellation machinery. The
+ * DELIBERATE differences from the Ops path, each load-bearing:
  *   • SILENT — no ProgressGate, no heartbeat, no "still on it" pings. A media read is a quick look;
  *     the holding beat was Convo's own minimal bubble at delegation time. This is the Ops-vs-MM
  *     progress split the whole revamp turns on, and it lives right here at the runner level.
+ *   • DIRECT VOICE — on 'answer' the summary ships as-is (stripEchoedHolding + redactInternalTools
+ *     are the only nets); the composer's intervening-message nod and wait-time beat are deliberately
+ *     dropped (a read is seconds-fast, replyTo anchors the reply to the asking message).
+ *   • No auth leg — MM lost consult_ops, so needs_auth can no longer occur here; a file question
+ *     that needs their Gmail dangles the research and the follow-up turn rides delegate_to_ops.
  *   • No triage / escalation — there is no second-model leg for a media read.
  *   • No pending_clarification two-strike — a media miss is "resend it", not a steer-and-refine loop.
- * Kept verbatim from the Ops path: the isOpsCancelled delivery-suppression guard, the needs_auth
- * consent-link block, the recent_research stash on a real answer, replyToMessageId threading, and
- * the finally { markOpsDone }. Never rejects: all errors are handled so the floating promise is safe.
+ * Kept verbatim from the Ops path: the isOpsCancelled delivery-suppression guard, the
+ * media_analysis/recent_research stash on a real answer (now storing MM's RICH private analysis,
+ * not the voiced text), replyToMessageId threading, and the finally { markOpsDone }. Never rejects:
+ * all errors are handled so the floating promise is safe.
  */
 export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp, signal?: AbortSignal): Promise<void> {
   let finalSent = false;
@@ -676,7 +683,7 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
       },
     });
 
-    let result: OpsResult;
+    let result: MmResult;
     try {
       result = await withDeadline(runMmTask(task, signal), MM_TASK_TIMEOUT_MS, `mm task ${task.id}`);
     } catch (err) {
@@ -694,19 +701,11 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
       return;
     }
 
-    if (result.status === 'needs_auth' && !result.authUrl) {
-      result.authUrl = await createConsentLink(task.agentHandle, task.chatId, {
-        kind: 'reply_in_chat', chatId: task.chatId, agentHandle: task.agentHandle, request: task.request,
-      });
-    }
-
     // A file MM literally couldn't open is a distinct beat from an Ops "which one did you mean?" miss:
-    // the ASK was clear, the FILE didn't come through. The composer's miss beat is tuned to narrow a
-    // data question and would wrongly re-aim ("which contract?"), and an MmTask is always attempt 1 so
-    // it can never reach the soft give-up wording either. Voice an honest resend request directly via
-    // Fallfirm instead. (Matches both the exact sentinel and the persona's "NO RESULT: could not open
-    // the attachment" phrasing.)
-    if (result.status !== 'needs_auth' && (result.summary ?? '').toLowerCase().includes(CANNOT_OPEN)) {
+    // the ASK was clear, the FILE didn't come through. An MmTask is always attempt 1, so it can never
+    // reach the soft give-up wording either. Voice an honest resend request directly via Fallfirm.
+    // (Matches the exact sentinel runMmTask emits on every unopenable-file path.)
+    if ((result.summary ?? '').toLowerCase().includes(CANNOT_OPEN)) {
       const cannotOpenDelivery = await sendFollowUp(
         task.chatId,
         () => voiceOutcome(cannotOpenOutcome(result.summary ?? '', task.request), task.chatId, task.agentHandle),
@@ -722,27 +721,49 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
 
     const moment = classifyResult(result);
 
-    // Same mouth-held delivery as the Ops path: the research stash commits and the composer voices
-    // INSIDE the per-chat lock, so the late media reply reads the genuinely-latest thread and can
-    // never jump a reply Convo sent while MM was reading the file.
+    // Same mouth-held delivery as the Ops path: the analysis stash commits and the reply goes out
+    // INSIDE the per-chat lock, so the late media reply can never jump a reply Convo sent while MM
+    // was reading the file. MM's summary is ALREADY Maria's bubbles — no composer hop.
     const delivery = await sendFollowUp(task.chatId, async () => {
       if (isOpsCancelled(task.chatId, task.id)) return null;
 
-      // Stash a real answer so Convo can field same-topic follow-ups about the file without re-delegating.
       if (moment === 'answer') {
-        const summary = redactInternalTools(result.summary);
-        // Durable 24h short-term row — see the Ops path above for the invariant. Legacy prefs
-        // stash follows as the soak-window dual-write.
+        // Stash the RICH private analysis (never the voiced text) so Convo can field same-topic
+        // follow-ups and a later Ops run can research from the full read without re-opening the
+        // file. Durable 24h short-term row first (see the Ops path above for the invariant);
+        // legacy prefs stash follows as the soak-window dual-write. meta.voiced keeps a short
+        // record of what was actually said on screen (retell-never-replay debugging).
+        const analysis = redactInternalTools((result.analysis ?? '').trim() || result.summary);
         await addShortTerm({
           agentHandle: task.agentHandle, chatId: task.chatId, kind: 'media_analysis',
-          request: task.request, content: summary, meta: { taskKind: task.kind }, taskId: task.id,
+          request: task.request, content: analysis,
+          meta: { taskKind: task.kind, voiced: result.summary.slice(0, 300) }, taskId: task.id,
         }).catch(err => console.error('[orchestrator] failed to persist short-term media analysis', err));
         await setPreference(task.agentHandle, 'recent_research', {
-          request: task.request, kind: task.kind, summary, at: Date.now(),
+          request: task.request, kind: task.kind, summary: analysis, at: Date.now(),
         }).catch(err => console.error('[orchestrator] failed to persist recent_research (mm)', err));
+        record({
+          type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          label: 'mm:direct-voice',
+          detail: { bubbles: result.summary.split('\n---\n').length, analysisChars: analysis.length },
+        });
+        // Pre-voiced delivery: strip a re-typed holding line (the same fused-echo tripwire the
+        // composer ran) and the internal-name net, then MM's bubbles ship verbatim.
+        return stripEchoedHolding(redactInternalTools(result.summary), task.holdingText);
       }
 
-      return composeFollowUp(result, task, moment);
+      // 'miss' | 'transient' ('auth' is impossible — MM has no research leg): the run failed or
+      // produced nothing voiceable. Same honest-snag Outcome as the catch below — Fallfirm words
+      // it; a failure path never ships raw MM output.
+      return voiceOutcome(
+        {
+          kind: 'failed',
+          summary: 'you hit a snag opening that on your end (not their fault)',
+          nextStep: "tell them to resend it in a bit and you'll take a look",
+          originalRequest: task.request,
+        },
+        task.chatId, task.agentHandle,
+      );
     }, {
       replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
       dropIf: () => isOpsCancelled(task.chatId, task.id),

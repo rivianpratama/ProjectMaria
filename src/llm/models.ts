@@ -53,12 +53,12 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.JUDGE_MODEL || 'claude-sonnet-4-6',
     openrouter: process.env.JUDGE_MODEL_OPENROUTER || 'anthropic/claude-sonnet-4.6',
   },
-  // MM: the media-analysis engine. Convo (text-only) delegates any non-text file the user texts —
-  // photo/video/voice memo/PDF/document — to this Ops-level back-line agent, which ingests media
-  // NATIVELY (default Gemini flash) and reflects a plain-text ANSWER/SOURCE/FLAGS summary back
-  // through the composer, exactly like Ops. The `anthropic` slug is a required placeholder — this
-  // role runs on OpenRouter and never falls back (Anthropic has no native audio/video; see
-  // hasNativeMedia in callLLM). Role id and persona folder are both `mm` (src/agents/mm/Context.md).
+  // MM: the media agent, USER-FACING. Convo (text-only) delegates any non-text file the user texts —
+  // photo/video/voice memo/PDF/document — here; MM ingests media NATIVELY (default Gemini flash) and
+  // voices Maria's reply ITSELF as a {could_not_open, analysis, bubbles} JSON envelope (no composer
+  // hop) — one pass, no tools. The `anthropic` slug is the fallback lane for image/doc-free turns
+  // only; audio/video turns never fall back (Anthropic has no native audio/video; see hasNativeMedia
+  // in callLLM). Role id and persona folder are both `mm` (src/agents/mm/Context.md).
   mm: {
     anthropic: process.env.MM_MODEL || 'claude-haiku-4-5',
     openrouter: process.env.MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
@@ -96,7 +96,7 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   classify: 20,
   autonome: 8192,
   judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
-  mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the ANSWER/SOURCE/FLAGS summary (env: MM_MAX_TOKENS)
+  mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the {analysis, bubbles} envelope in one pass (env: MM_MAX_TOKENS)
   fallfirm: 8192,
   reflexion: Number(process.env.REFLEXION_MAX_TOKENS) || 32000, // adaptive thinking + tool-loop writes; the long-doc rewrite is the largest single output (env: REFLEXION_MAX_TOKENS)
 };

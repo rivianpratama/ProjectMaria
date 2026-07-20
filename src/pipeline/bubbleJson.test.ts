@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, parseReply, buildEnvelopeSchema, BUBBLE_ENVELOPE_SCHEMA, MAX_BUBBLES } from './bubbleJson.js';
+import { parseBubblesJson, bubblesToLegacyText, normalizeLlmText, parseReply, parseMmReply, buildEnvelopeSchema, BUBBLE_ENVELOPE_SCHEMA, MM_ENVELOPE_SCHEMA, MAX_BUBBLES } from './bubbleJson.js';
 import { splitIntoBubbles } from './bubbles.js';
 import { resolveOutboundBubbles } from '../state/replyThreading.js';
 
@@ -371,4 +371,74 @@ test('buildEnvelopeSchema: name enum, flat nullable args union, truncation-safe 
   assert.deepEqual(args.properties.flag.type, ['boolean', 'null']);
   assert.deepEqual(args.properties.kind.type, ['string', 'null']); // enum flattens to string (values in description)
   assert.deepEqual(args.properties.note.type, ['string', 'null']); // untyped arg defaults to string
+});
+
+// ── the MM envelope (direct-voice media agent: {could_not_open, analysis, bubbles}) ─────────────
+
+test('MM_ENVELOPE_SCHEMA is strict-mode + Gemini-safe: all fields required, no type unions', () => {
+  const s = MM_ENVELOPE_SCHEMA as { required: string[]; additionalProperties: boolean; properties: Record<string, { type?: unknown }> };
+  assert.deepEqual(s.required, ['could_not_open', 'analysis', 'bubbles']); // property order = chain-of-thought order
+  assert.equal(s.additionalProperties, false);
+  // No nullable/multi-primitive unions anywhere — Gemini's classic schema-translation 400.
+  for (const [key, def] of Object.entries(s.properties)) {
+    assert.equal(typeof def.type, 'string', `property ${key} must have a single primitive type`);
+  }
+  const bubbles = s.properties.bubbles as { items: { required: string[]; additionalProperties: boolean; properties: { text: { type: string } } } };
+  assert.deepEqual(bubbles.items.required, ['text']);
+  assert.equal(bubbles.items.additionalProperties, false);
+  assert.equal(bubbles.items.properties.text.type, 'string');
+});
+
+test('parseMmReply: a clean MM envelope yields bridged bubbles + the private analysis', () => {
+  const raw = '{"could_not_open":false,"analysis":"page 3 of a purchase agreement; price $310,000; closing ~Jul 24","bubbles":[{"text":"it\'s page 3 of the purchase agreement"},{"text":"price reads $310,000"}]}';
+  const r = parseMmReply(raw);
+  assert.equal(r.wasEnvelope, true);
+  assert.equal(r.couldNotOpen, false);
+  assert.equal(r.legacyText, "it's page 3 of the purchase agreement\n---\nprice reads $310,000");
+  assert.match(r.analysis ?? '', /\$310,000/);
+});
+
+test('parseMmReply: fenced and prose-wrapped MM envelopes still parse (tiered walk)', () => {
+  const fenced = '```json\n{"could_not_open":false,"analysis":"a porch photo","bubbles":[{"text":"that porch post has visible rot"}]}\n```';
+  assert.equal(parseMmReply(fenced).legacyText, 'that porch post has visible rot');
+  const wrapped = 'sure! {"could_not_open":false,"analysis":"a memo","bubbles":[{"text":"the memo confirms friday"}]} hope that helps';
+  assert.equal(parseMmReply(wrapped).legacyText, 'the memo confirms friday');
+});
+
+test('parseMmReply: jsonrepair rescues a lightly malformed MM envelope', () => {
+  const sloppy = "{could_not_open: false, analysis: 'a listing screenshot', bubbles: [{text: 'list price shows $415k'},]}";
+  const r = parseMmReply(sloppy);
+  assert.equal(r.wasEnvelope, true);
+  assert.equal(r.legacyText, 'list price shows $415k');
+  assert.equal(r.analysis, 'a listing screenshot');
+});
+
+test('parseMmReply: could_not_open true with empty bubbles → couldNotOpen flag, null text', () => {
+  const r = parseMmReply('{"could_not_open":true,"analysis":"the file would not decode","bubbles":[]}');
+  assert.equal(r.couldNotOpen, true);
+  assert.equal(r.legacyText, null);
+  assert.equal(r.wasEnvelope, true);
+});
+
+test('parseMmReply: missing/empty analysis normalizes to null', () => {
+  assert.equal(parseMmReply('{"could_not_open":false,"analysis":"","bubbles":[{"text":"hi"}]}').analysis, null);
+  assert.equal(parseMmReply('{"bubbles":[{"text":"hi"}]}').analysis, null);
+});
+
+test('parseMmReply: NO raw-text passthrough — a prose slip yields null text, wasEnvelope false', () => {
+  const r = parseMmReply('I looked at the photo and it shows a porch with wood rot.');
+  assert.equal(r.wasEnvelope, false);
+  assert.equal(r.legacyText, null); // unlike parseReply, raw prose must never ship as MM's reply
+  assert.equal(r.analysis, null);
+  assert.equal(r.couldNotOpen, false);
+  // empty input behaves the same
+  assert.equal(parseMmReply('').wasEnvelope, false);
+  assert.equal(parseMmReply(null).legacyText, null);
+});
+
+test('parseReply regression: an MM envelope still bridges through the shared parser unchanged', () => {
+  const raw = '{"could_not_open":false,"analysis":"private","bubbles":[{"text":"one"},{"text":"two"}]}';
+  const shared = parseReply(raw);
+  assert.equal(shared.wasEnvelope, true);
+  assert.equal(shared.legacyText, 'one\n---\ntwo'); // bubbles key is the canonical envelope marker
 });

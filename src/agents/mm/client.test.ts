@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildMediaContent, cannotOpenSummary, describeLost, isMediaRejection, CANNOT_OPEN,
+  buildMediaContent, buildMmPrompt, cannotOpenSummary, describeLost, isMediaRejection, toMmResult,
+  withLostNote, CANNOT_OPEN, MM_FORMAT_ANCHOR,
 } from './client.js';
-import type { VerifiedFetch } from './fetchMedia.js';
+import type { VerifiedFetch, LostFile } from './fetchMedia.js';
 import type { FetchedMedia } from '../../llm/inlineMedia.js';
 import type { ExtractedMedia, IncomingMedia } from '../../webhook/types.js';
-import type { MmTask } from '../types.js';
+import type { MmParsedReply } from '../../pipeline/bubbleJson.js';
+import { isMmTask, type MmTask, type OpsTask } from '../types.js';
 
 // Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/agents/mm/client.test.ts
 
@@ -91,4 +93,84 @@ test('isMediaRejection: only a 400/422 payload rejection — not auth, not-found
   assert.equal(isMediaRejection({ status: 500 }), false);
   assert.equal(isMediaRejection(new Error('x')), false);
   assert.equal(isMediaRejection(undefined), false);
+});
+
+test('isMmTask narrows only media_read tasks', () => {
+  const base: OpsTask = { id: 't', chatId: 'c', agentHandle: 'h', kind: 'general', request: 'x', createdAt: 0 };
+  assert.equal(isMmTask(base), false);
+  assert.equal(isMmTask({ ...base, kind: 'dealmachine' }), false);
+  assert.equal(isMmTask({ ...base, kind: 'media_read' }), true);
+});
+
+// ── toMmResult mapping (parsed envelope → MmResult contract) ─────────────────
+
+const parsedOk = (over: Partial<MmParsedReply> = {}): MmParsedReply => ({
+  legacyText: 'quick look done\n---\nprice reads $310,000', analysis: 'page 3 of a purchase agreement; price $310,000',
+  couldNotOpen: false, wasEnvelope: true, ...over,
+});
+
+test('toMmResult: voiced answer → ok with pre-voiced summary + analysis', () => {
+  const r = toMmResult(parsedOk(), task({}), []);
+  assert.equal(r.status, 'ok');
+  assert.equal(r.summary, 'quick look done\n---\nprice reads $310,000');
+  assert.equal(r.analysis, 'page 3 of a purchase agreement; price $310,000');
+});
+
+test('toMmResult: prose slip (no envelope) → transient snag, raw text never ships', () => {
+  const r = toMmResult({ legacyText: null, analysis: null, couldNotOpen: false, wasEnvelope: false }, task({}), []);
+  assert.equal(r.status, 'error');
+  assert.equal(r.summary, 'ran into a problem completing that');
+  assert.equal(r.analysis, undefined);
+});
+
+test('toMmResult: could_not_open → CANNOT_OPEN sentinel (with the loss reason when known)', () => {
+  const plain = toMmResult(parsedOk({ couldNotOpen: true }), task({}), []);
+  assert.ok(plain.summary.includes(CANNOT_OPEN));
+  const lost: LostFile[] = [{ kind: 'photo', reason: 'expired' }];
+  const reasoned = toMmResult(parsedOk({ couldNotOpen: true }), task({}), lost);
+  assert.equal(reasoned.summary, 'could not open the attachment (the link expired)');
+});
+
+test('toMmResult: valid envelope with no bubbles (not could_not_open) → transient snag, never silence', () => {
+  const r = toMmResult(parsedOk({ legacyText: null }), task({}), []);
+  assert.equal(r.status, 'error');
+  assert.equal(r.summary, 'ran into a problem completing that');
+});
+
+test('withLostNote appends the deterministic loss note to analysis (and stands alone when analysis is empty)', () => {
+  const lost: LostFile[] = [{ kind: 'document', filename: 'A.pdf', reason: 'expired' }];
+  assert.equal(withLostNote('the read', lost), "the read\n[not seen: the document 'A.pdf' — the link expired]");
+  assert.equal(withLostNote(null, lost), "[not seen: the document 'A.pdf' — the link expired]");
+  assert.equal(withLostNote('the read', []), 'the read');
+  const viaResult = toMmResult(parsedOk(), task({}), lost);
+  assert.ok(viaResult.analysis!.includes('[not seen:'));
+});
+
+// ── buildMmPrompt sections ────────────────────────────────────────────────────
+
+test('buildMmPrompt: ends on the format anchor and data-tags the raw ask', () => {
+  const p = buildMmPrompt(task({}), []);
+  assert.ok(p.trimEnd().endsWith(MM_FORMAT_ANCHOR));
+  assert.ok(p.includes('<user_request>'));
+});
+
+test('buildMmPrompt: holding-line continuity renders only when holdingText is set', () => {
+  const withHold = buildMmPrompt({ ...task({}), holdingText: 'one sec, opening that' }, []);
+  assert.ok(withHold.includes('ALREADY on their screen'));
+  assert.ok(withHold.includes('one sec, opening that'));
+  assert.ok(!buildMmPrompt(task({}), []).includes('ALREADY on their screen'));
+});
+
+test('buildMmPrompt: shaky-confidence caveat renders only under 60', () => {
+  assert.ok(buildMmPrompt({ ...task({}), originConfidence: 45 }, []).includes('shaky'));
+  assert.ok(!buildMmPrompt({ ...task({}), originConfidence: 80 }, []).includes('shaky'));
+});
+
+test('buildMmPrompt: partial-loss note names the missing file and asks for the resend beat', () => {
+  const lost: LostFile[] = [{ kind: 'photo', reason: 'unfetchable' }];
+  const p = buildMmPrompt(task({}), lost);
+  assert.ok(p.includes('NOT seeing'));
+  assert.ok(p.includes('a photo'));
+  assert.ok(p.includes('resend'));
+  assert.ok(!buildMmPrompt(task({}), []).includes('NOT seeing'));
 });

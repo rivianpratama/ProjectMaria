@@ -52,19 +52,26 @@ export interface OpsTask {
   // Force the grounding backstop ON regardless of kind (the routing gate sets this so a data
   // question it pushes into the open-reasoning 'general' kind still can't ship an ungrounded fact).
   forceGrounding?: boolean;
+  // iMessage attachment refs the task is grounded in (remote Linq CDN URLs + mimeTypes; the URLs
+  // die in ~15min but attachmentId re-signs at read time). Set by the delegate handlers — this
+  // turn's files, or the 24h recall stash — so Ops can open them with read_chat_attachment. On an
+  // MmTask this is the read subject itself (required there).
+  media?: IncomingMedia;
+  recalledAgeMs?: number;    // set when the media came from the 24h stash (drives "sent X ago" framing)
   createdAt: number;
 }
 
 /**
  * An MM (media-analysis) task. Structurally an OpsTask with `kind` pinned to 'media_read' plus the
- * actual attachments to open. Because it extends OpsTask and MM returns a plain OpsResult, the whole
- * back-line — markOpsStart/Done, isDuplicateDelegation, cancellation, classifyResult, the composer
- * and Fallfirm fallback — is reused verbatim; only the runner (runMmTask/runMmAndFollowUp) is new.
+ * actual attachments to open. Because it extends OpsTask and MM returns an MmResult (an OpsResult
+ * whose `summary` is already Maria-voiced bubble text), the shared back-line plumbing —
+ * markOpsStart/Done, isDuplicateDelegation, cancellation, classifyResult, the Fallfirm failure
+ * floor — is reused verbatim; only the runner (runMmTask/runMmAndFollowUp) differs, and MM's answer
+ * is delivered DIRECTLY (no composer re-voice).
  */
 export interface MmTask extends OpsTask {
   kind: 'media_read';
   media: IncomingMedia;      // the files the user texted (remote CDN URLs + mimeTypes)
-  recalledAgeMs?: number;    // set when the media came from the 24h stash (drives recall framing)
 }
 
 /** Narrows an OpsTask to an MmTask so the launch site can pick runMmAndFollowUp over runOpsAndFollowUp. */
@@ -147,6 +154,18 @@ export interface OpsResult {
   data?: Record<string, unknown>;
   authUrl?: string;         // set when status === 'needs_auth'
   debrief?: OpsDebrief;     // what the run did + why it failed; fuels triage + escalation
+}
+
+/**
+ * MM's result. `summary` stays the delivery string — pre-voiced legacy bubble text ("a\n---\nb")
+ * on success, and byte-identical failure sentinels (CANNOT_OPEN…, 'cancelled', the crash phrase)
+ * on every other path — so classifyResult, the includes(CANNOT_OPEN) seam, timeout and
+ * cancellation machinery all work unchanged. `analysis` is the rich user-invisible extraction
+ * persisted to the media_analysis short-term row (Convo context + Ops research briefs).
+ */
+export interface MmResult extends OpsResult {
+  kind: 'media_read';
+  analysis?: string;        // set only on a voiced answer
 }
 
 /**

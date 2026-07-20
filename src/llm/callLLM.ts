@@ -100,7 +100,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     const cfg: Record<string, unknown> = {};
     if (effort) cfg.effort = effort;
     if (withFormat && req.jsonBubbles) {
-      cfg.format = { type: 'json_schema', schema: req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA };
+      cfg.format = { type: 'json_schema', schema: req.envelopeSchema ?? (req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA) };
     }
     return Object.keys(cfg).length ? cfg : undefined;
   };

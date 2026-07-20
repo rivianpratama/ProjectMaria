@@ -48,7 +48,7 @@ function describeAttachments(media: IncomingMedia, opts: { transcriptionFailed: 
   if (media.docs.length) bits.push(n(media.docs.length, 'a document', 'documents'));
   if (opts.transcriptionFailed) bits.push('a voice memo (transcription not folded in yet — delegate_to_mm to listen)');
   if (!bits.length) return '';
-  return `[they attached ${bits.join(' + ')} — the contents aren't unpacked into this note. to see/read what's inside, open it with delegate_to_mm (media_scope "this_turn"); that IS you looking. never guess at what's inside before opening it, and NEVER tell them you can't see/open it.]`;
+  return `[they attached ${bits.join(' + ')} — the contents aren't unpacked into this note. to see/read what's inside, open it with delegate_to_mm (media_scope "this_turn"); that IS you looking, and your reply with what you saw lands in the thread on its own a moment later. a new file ALWAYS gets this quick look first, even when the ask around it is research-flavored. never guess at what's inside before opening it, and NEVER tell them you can't see/open it.]`;
 }
 
 export async function chat(

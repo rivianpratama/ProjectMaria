@@ -1,7 +1,7 @@
 // A hard deadline for one background agent run. Without it, a hung tool HTTP call or a slow
-// multi-step loop leaves the user's holding text dangling forever. Shared by the Ops orchestrator
-// (runOpsAndFollowUp / runMmAndFollowUp) and the MM agent's inline consult_ops sub-call — a
-// standalone module so those two don't import each other (which would be a cycle).
+// multi-step loop leaves the user's holding text dangling forever. Used by the orchestrator
+// (runOpsAndFollowUp / runMmAndFollowUp / the escalation leg) — a standalone module so the
+// orchestrator and agent clients don't import each other (which would be a cycle).
 
 /** Thrown by withDeadline on timeout (as opposed to a real error from the work). Callers use
  *  `instanceof` to convert a timeout into a triageable result while re-throwing genuine failures. */

@@ -145,7 +145,7 @@ export const ORCH_JS = `
     else if (ev.type==='delegation' && l.indexOf('autonome')===0){ edges=[{from:'sched',to:'autonome'},{from:'autonome',to:'ops'}]; }
     else if (ev.type==='delegation'){ edges=[{from:'convo',to:'ops'}]; }
     else if (l==='llm:fallback'){ node = roleNode(r); }
-    else if (l==='mm:consult_ops'){ edges=[{from:'mm',to:'ops'}]; }
+    else if (l==='mm:direct-voice'){ edges=[{from:'mm',to:'user',ret:true}]; }
     else if (l.indexOf('mm:')===0 || r==='mm'){ node='mm'; }
     else if (l.indexOf('ops:')===0 || r==='ops'){ node='ops'; edges=toolEdges(); }
     else if (l==='composer'){ edges=[{from:'ops',to:'composer'}]; if(ev.response!=null) edges.push({from:'composer',to:'user',ret:true}); }

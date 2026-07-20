@@ -41,11 +41,25 @@ export interface ParsedReply {
   wasEnvelope: boolean;
 }
 
-/** Internal: a validated envelope — bubbles + optional confidence/tool calls — pre-bridge. */
+/** MM's parsed reply: bridged bubbles plus the two MM-only channels. Unlike ParsedReply there is
+ *  deliberately NO raw-text passthrough — MM output is user-bound pre-voiced text, so a non-envelope
+ *  reply yields legacyText null (the caller retries, then degrades to Fallfirm; raw model text must
+ *  never ship unbridged). */
+export interface MmParsedReply {
+  legacyText: string | null;   // bridged bubbles ("a\n---\nb"), null when empty or not an envelope
+  analysis: string | null;     // the user-invisible full read of the file, null when absent/empty
+  couldNotOpen: boolean;       // the envelope's could_not_open flag (strict === true)
+  wasEnvelope: boolean;        // false = no tier validated (drives the corrective retry)
+}
+
+/** Internal: a validated envelope — bubbles + optional confidence/tool calls — pre-bridge.
+ *  `source` is the canonical object that validated (first object wins in the merged-array case),
+ *  so schema-specific parsers (parseMmReply) can read their extra fields; parseReply ignores it. */
 interface Envelope {
   bubbles: BubbleJson[];
   confidenceLevel?: number;
   toolCalls?: EnvelopeToolCall[];
+  source?: Record<string, unknown>;
 }
 
 // A reply over this many bubbles is a persona failure, not a real text — cap it so a runaway model
@@ -76,6 +90,35 @@ export const BUBBLE_ENVELOPE_SCHEMA: Record<string, unknown> = {
         properties: {
           text: { type: 'string', description: 'one short thought — one sentence or question, ideally 5-12 words, never past 20' },
           re: { type: ['integer', 'null'], description: '1-based index of the incoming burst message this bubble quotes, or null' },
+        },
+      },
+    },
+  },
+};
+
+// MM's direct-voice envelope (the media agent texts the user itself — no composer re-voice).
+// Two channels in one reply: `bubbles` (the texts Maria sends) and `analysis` (the rich private
+// read persisted for the other agents; the user never sees it). Property order is deliberate
+// chain-of-thought: the model writes could_not_open (the gate), then the full extraction, THEN the
+// bubbles it grounds in that extraction. Strict-mode + Gemini-safe: every field required,
+// additionalProperties false, NO nullable/multi-primitive unions (MM is the first role sending
+// response_format to Gemini via OpenRouter — type unions are its classic schema-translation 400).
+export const MM_ENVELOPE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['could_not_open', 'analysis', 'bubbles'],
+  properties: {
+    could_not_open: { type: 'boolean', description: 'true ONLY when the file itself could not be read at all (corrupt/blank/unopenable) — false otherwise, including when the content is merely hard to read' },
+    analysis: { type: 'string', description: 'your full private read of the file — what it is, every party/number/date/address/obligation extracted, read-quality issues, research-worthy follow-ups. The user never sees this.' },
+    bubbles: {
+      type: 'array',
+      description: 'the texts you send the user, in order (empty only when could_not_open is true)',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: {
+          text: { type: 'string', description: 'one short thought — one sentence or question, ideally 5-12 words, never past 20' },
         },
       },
     },
@@ -332,7 +375,7 @@ function collectBubbles(items: unknown[]): BubbleJson[] {
 function validateEnvelope(v: unknown, allowBareArray: boolean): Envelope | null {
   if (isEnvelopeObject(v)) {
     const bubbles = Array.isArray(v.bubbles) ? (v.bubbles as unknown[]) : [];
-    return { bubbles: collectBubbles(bubbles), confidenceLevel: extractConfidence(v), toolCalls: extractToolCalls(v) };
+    return { bubbles: collectBubbles(bubbles), confidenceLevel: extractConfidence(v), toolCalls: extractToolCalls(v), source: v };
   }
   if (Array.isArray(v) && v.length > 0 && v.every(isEnvelopeObject)) {
     const merged: unknown[] = [];
@@ -343,7 +386,7 @@ function validateEnvelope(v: unknown, allowBareArray: boolean): Envelope | null 
       if (confidenceLevel == null) confidenceLevel = extractConfidence(o);
       mergedCalls.push(...(extractToolCalls(o) ?? []));
     }
-    return { bubbles: collectBubbles(merged), confidenceLevel, toolCalls: mergedCalls.length ? mergedCalls : undefined };
+    return { bubbles: collectBubbles(merged), confidenceLevel, toolCalls: mergedCalls.length ? mergedCalls : undefined, source: v[0] };
   }
   if (allowBareArray && Array.isArray(v)) {
     const out = collectBubbles(v);
@@ -462,6 +505,27 @@ export function normalizeLlmText(raw: string | null | undefined): string | null 
  *   - non-envelope prose (not-yet-flipped persona or garble) → { legacyText: raw } (no confidence)
  *   - empty/whitespace/null → { legacyText: null }
  */
+/**
+ * MM's parse of its {could_not_open, analysis, bubbles} envelope. Same 4-tier walk as parseReply,
+ * with ONE deliberate divergence: NO raw-text passthrough. parseReply falls back to the raw string
+ * so a not-yet-flipped persona's prose still ships; MM's reply is pre-voiced user-bound text, so a
+ * prose slip must NOT ship — it returns legacyText null / wasEnvelope false, the client retries once
+ * with a format corrective, and a second miss degrades to the honest-snag floor (Fallfirm).
+ */
+export function parseMmReply(raw: string | null | undefined): MmParsedReply {
+  const env = parseEnvelope(raw);
+  if (env == null) return { legacyText: null, analysis: null, couldNotOpen: false, wasEnvelope: false };
+  const src = env.source;
+  const rawAnalysis = src?.analysis;
+  const analysis = typeof rawAnalysis === 'string' && rawAnalysis.trim() ? rawAnalysis.trim() : null;
+  return {
+    legacyText: bubblesToLegacyText(env.bubbles),
+    analysis,
+    couldNotOpen: src?.could_not_open === true,
+    wasEnvelope: true,
+  };
+}
+
 export function parseReply(raw: string | null | undefined): ParsedReply {
   if (raw == null) return { legacyText: null, wasEnvelope: false };
   const env = parseEnvelope(raw);

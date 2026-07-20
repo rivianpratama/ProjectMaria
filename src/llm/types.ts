@@ -65,6 +65,11 @@ export interface LlmRequest {
   // it's the transient-error FALLBACK for the OpenRouter-primary chat roles, and an unenforced
   // fallback turn is exactly where prose used to slip out to the bubble splitter.
   jsonBubbles?: boolean;
+  // Custom envelope schema for a jsonBubbles role whose reply carries extra structured fields
+  // beyond the shared bubble envelope (MM's {could_not_open, analysis, bubbles}). Only read when
+  // jsonBubbles is set; it replaces the default schema at BOTH provider boundaries. Parsing the
+  // extra fields back out stays the caller's job (parseMmReply, not parseReply).
+  envelopeSchema?: Record<string, unknown>;
   // Written tool calls (single-shot roles only — Convo/Convo-MM never see a tool result). The
   // request's `tools` are NOT sent as the native API param; instead they (a) build the extended
   // envelope schema (buildEnvelopeSchema: a `tool_calls` field with a hard name enum) and (b) are

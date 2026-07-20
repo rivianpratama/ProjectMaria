@@ -128,7 +128,7 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
   // param), making response_format the single output channel. require_parameters routes only to a
   // provider that supports every param we send (fail loud rather than silently drop the constraint).
   if (req.jsonBubbles) {
-    const schema = req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA;
+    const schema = req.envelopeSchema ?? (req.toolsViaJson ? buildEnvelopeSchema(req.tools) : BUBBLE_ENVELOPE_SCHEMA);
     params.response_format = {
       type: 'json_schema',
       json_schema: { name: 'maria_reply', strict: true, schema },

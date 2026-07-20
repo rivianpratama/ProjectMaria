@@ -13,7 +13,9 @@ import { callLLM } from '../llm/callLLM.js';
 import { getAttachment } from './gmail.js';
 import { looksLikePdf } from './contracts.js';
 import { formatFromMime } from '../llm/transcribe.js';
+import { fetchVerified, type LostReason } from './linqMedia.js';
 import type { LlmContentBlock, LlmRole } from '../llm/types.js';
+import type { ExtractedMedia } from '../webhook/types.js';
 
 const MAX_DOC_BYTES = 30 * 1024 * 1024;   // PDFs: headroom under Anthropic's 32MB request cap
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // images/audio/video as base64 data URLs
@@ -155,9 +157,9 @@ export function isImageDenial(text: string): boolean {
   return text.trim().startsWith(NO_IMAGE_SENTINEL);
 }
 
-function buildPrompt(kindNoun: string, question: string, filename?: string, imageGuard = false): string {
+function buildPrompt(kindNoun: string, question: string, filename?: string, imageGuard = false, sourceNoun = 'emailed'): string {
   return [
-    `You are examining an emailed ${kindNoun}${filename ? ` (filename "${filename}")` : ''} for a licensed real-estate agent.`,
+    `You are examining ${/^[aeiou]/i.test(sourceNoun) ? 'an' : 'a'} ${sourceNoun} ${kindNoun}${filename ? ` (filename "${filename}")` : ''} for a licensed real-estate agent.`,
     `Task: ${question.trim() || 'Describe what this is and its key facts.'}`,
     'Start by stating what this actually is (its own title/heading/subject), then answer from what is literally in it.',
     'Quote exact dates, amounts, and names verbatim. If the requested information is not present, say so explicitly — never infer or fill gaps. This is read-only intelligence, never legal advice.',
@@ -202,7 +204,11 @@ export async function readEmailAttachment(args: {
  *  directly with raw bytes (tests, probes). `llm` is injectable for tests. */
 export async function readAttachmentBuffer(
   buffer: Buffer,
-  args: { question: string; filename?: string; mimeType?: string; handle?: string; chatId?: string; taskId?: string },
+  args: {
+    question: string; filename?: string; mimeType?: string; handle?: string; chatId?: string; taskId?: string;
+    /** Where the file came from — flavors the read prompt ('emailed' default) and the trace label. */
+    source?: 'email' | 'chat';
+  },
   llm: typeof callLLM = callLLM,
 ): Promise<ReadAttachmentResult> {
   const detected = detectAttachmentKind(buffer, args.mimeType, args.filename);
@@ -264,7 +270,8 @@ export async function readAttachmentBuffer(
     }
   }
   const imageGuard = detected.kind === 'image';
-  content.push({ type: 'text', text: buildPrompt(kindNoun, args.question, args.filename, imageGuard) });
+  const sourceNoun = args.source === 'chat' ? 'texted' : 'emailed';
+  content.push({ type: 'text', text: buildPrompt(kindNoun, args.question, args.filename, imageGuard, sourceNoun) });
 
   const attempt = async (lane: LlmRole, label: string): Promise<string | null> => {
     const res = await llm({
@@ -275,9 +282,10 @@ export async function readAttachmentBuffer(
     return res.text?.trim() || null;
   };
 
+  const traceBase = args.source === 'chat' ? 'ops:read_chat_attachment' : 'ops:read_attachment';
   const backup = backupRoleForAttachment(detected.kind);
   try {
-    const answer = await attempt(role, 'ops:read_attachment');
+    const answer = await attempt(role, traceBase);
     // Primary succeeded and (for images) actually saw the file → done.
     if (answer && !(imageGuard && isImageDenial(answer))) return { status: 'ok', answer };
     if (!backup) {
@@ -294,11 +302,49 @@ export async function readAttachmentBuffer(
 
   // Backup lane (images only): the multimodal reader gets the same request verbatim.
   try {
-    const answer = await attempt(backup!, 'ops:read_attachment:backup');
+    const answer = await attempt(backup!, `${traceBase}:backup`);
     if (answer && !isImageDenial(answer)) return { status: 'ok', answer };
     return { status: 'error', answer: null, warning: 'could not read the image on either lane — it may be blank or corrupt; ask the sender for a proper scan' };
   } catch (err) {
     console.error('[attachments] backup read failed', err);
     return { status: 'error', answer: null, warning: 'could not read the attachment' };
   }
+}
+
+// Honest, agent-relayable prose for each typed Linq fetch loss. These land in the tool result, so
+// they tell Ops exactly what to say (resend ask) — never a vendor/system name, never a guess.
+const CHAT_LOSS_WARNING: Record<LostReason, string> = {
+  expired: 'the file link has expired (chat attachments stay fetchable only briefly) — say so in your ANSWER and ask the user to resend the file',
+  oversize: 'the file is too large to open inline — ask the user for a smaller version or the key page(s)',
+  unfetchable: 'the file did not come through — ask the user to resend it',
+};
+
+/**
+ * Open an iMessage attachment (a Linq CDN ref off the task's media manifest) and answer a question
+ * about it — the Ops `read_chat_attachment` tool. The fetch is verified with one re-sign retry
+ * (fetchVerified, same guarantees MM's own read has); the read itself reuses readAttachmentBuffer
+ * verbatim: strong Ops lane first, ops_mm for audio/video, and the NO_IMAGE_RECEIVED backup retry
+ * for images. Size note: this path binds at the Linq fetch cap (LLM_MAX_MEDIA_BYTES, default 10MB)
+ * before the Gmail-tier 20/30MB caps ever apply — iMessage files are small; raise by env if needed.
+ * Deps injectable for tests.
+ */
+export async function readChatAttachment(
+  args: { media: ExtractedMedia; question: string; handle?: string; chatId?: string; taskId?: string },
+  deps: { fetch?: typeof fetchVerified; llm?: typeof callLLM } = {},
+): Promise<ReadAttachmentResult> {
+  const got = await (deps.fetch ?? fetchVerified)(args.media);
+  if (!got.ok) {
+    return {
+      status: got.reason === 'oversize' ? 'too_large' : 'error',
+      answer: null,
+      warning: CHAT_LOSS_WARNING[got.reason],
+    };
+  }
+  return readAttachmentBuffer(Buffer.from(got.media.base64, 'base64'), {
+    question: args.question,
+    filename: args.media.filename,
+    mimeType: got.media.mime || args.media.mimeType,
+    handle: args.handle, chatId: args.chatId, taskId: args.taskId,
+    source: 'chat',
+  }, deps.llm ?? callLLM);
 }

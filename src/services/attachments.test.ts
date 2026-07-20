@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectAttachmentKind, roleForAttachment, backupRoleForAttachment,
-  readAttachmentBuffer, isImageDenial, NO_IMAGE_SENTINEL,
+  readAttachmentBuffer, readChatAttachment, isImageDenial, NO_IMAGE_SENTINEL,
 } from './attachments.js';
+import type { fetchVerified } from './linqMedia.js';
+import type { ExtractedMedia } from '../webhook/types.js';
 import type { LlmRequest, LlmResult } from '../llm/types.js';
 
 // The classifier is what decides whether an attachment reaches a model at all, and via which
@@ -177,4 +179,53 @@ test('text read has no backup: an empty reply is an error, with one single call'
   const res = await readAttachmentBuffer(Buffer.from('hello world'), { question: 'what?', filename: 'x.txt' }, llm);
   assert.equal(res.status, 'error');
   assert.equal(calls.length, 1);
+});
+
+// ── readChatAttachment (Linq/iMessage lane: verified fetch → same read engine) ──────────────────
+
+const chatRef = (over: Partial<ExtractedMedia> = {}): ExtractedMedia =>
+  ({ url: 'https://cdn.linqapp.com/x.jpg', mimeType: 'image/jpeg', attachmentId: 'att1', filename: 'x.jpg', ...over });
+const fetchOk = (buffer: Buffer): typeof fetchVerified =>
+  async () => ({ ok: true, media: { base64: buffer.toString('base64'), mime: 'image/jpeg', bytes: buffer.byteLength } });
+const fetchLost = (reason: 'expired' | 'oversize' | 'unfetchable'): typeof fetchVerified =>
+  async () => ({ ok: false, reason });
+
+test('readChatAttachment: fetched image reads on the strong ops lane with the chat trace label + "texted" framing', async () => {
+  const seen: Array<{ role: string; label?: string; text: string }> = [];
+  const llm = async (req: LlmRequest): Promise<LlmResult> => {
+    const content = req.messages[0].content;
+    const text = Array.isArray(content) ? content.map(b => (b.type === 'text' ? b.text : '')).join('\n') : String(content);
+    seen.push({ role: req.role, label: req.trace?.label, text });
+    return llmResult('A porch with visible wood rot on the left post.');
+  };
+  const res = await readChatAttachment({ media: chatRef(), question: 'condition?' }, { fetch: fetchOk(PNG_1PX), llm });
+  assert.equal(res.status, 'ok');
+  assert.match(res.answer ?? '', /porch/);
+  assert.equal(seen[0].role, 'ops');
+  assert.equal(seen[0].label, 'ops:read_chat_attachment');
+  assert.match(seen[0].text, /texted image/);
+});
+
+test('readChatAttachment: expired link → honest error telling the agent to ask for a resend', async () => {
+  const res = await readChatAttachment({ media: chatRef(), question: 'what?' }, { fetch: fetchLost('expired') });
+  assert.equal(res.status, 'error');
+  assert.equal(res.answer, null);
+  assert.match(res.warning ?? '', /resend/);
+});
+
+test('readChatAttachment: oversize → too_large with a smaller-version ask', async () => {
+  const res = await readChatAttachment({ media: chatRef(), question: 'what?' }, { fetch: fetchLost('oversize') });
+  assert.equal(res.status, 'too_large');
+  assert.match(res.warning ?? '', /smaller/);
+});
+
+test('readChatAttachment: image denial on ops → gemini ops_mm backup answers, chat labels throughout', async () => {
+  const { llm, calls } = scriptedLlm([
+    { expectRole: 'ops', reply: NO_IMAGE_SENTINEL },
+    { expectRole: 'ops_mm', reply: 'A blank white square.' },
+  ]);
+  const res = await readChatAttachment({ media: chatRef(), question: 'what?' }, { fetch: fetchOk(PNG_1PX), llm });
+  assert.equal(res.status, 'ok');
+  assert.match(res.answer ?? '', /blank/);
+  assert.deepEqual(calls.map(c => c.label), ['ops:read_chat_attachment', 'ops:read_chat_attachment:backup']);
 });

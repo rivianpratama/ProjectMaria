@@ -50,8 +50,11 @@ import type { Directive } from '../db/repositories/memory.js';
 //              world-facts are safe framing.
 //   fallfirm — voices a pre-decided <outcome> word-for-word; any extra fact channel is pure
 //              hazard → voice tuning only.
-// Ops and MM stay excluded entirely (they work from the brief Convo distills).
-export type MemoryAgent = 'convo' | 'composer' | 'judge' | 'autonome' | 'fallfirm';
+//   mm       — voices its media read to the user DIRECTLY (no composer re-voice), so it needs
+//              the flexible style layer for parity; its facts come only from the file it read,
+//              so every fact channel stays off (same row as composer).
+// Ops stays excluded entirely (it works from the brief Convo distills).
+export type MemoryAgent = 'convo' | 'composer' | 'judge' | 'autonome' | 'fallfirm' | 'mm';
 
 export const AGENT_MEMORY_MATRIX: Record<MemoryAgent, { short: 'all' | 'own_flags' | 'none'; medium: boolean; flexible: true }> = {
   convo:    { short: 'all',       medium: true,  flexible: true },
@@ -59,6 +62,7 @@ export const AGENT_MEMORY_MATRIX: Record<MemoryAgent, { short: 'all' | 'own_flag
   judge:    { short: 'own_flags', medium: false, flexible: true },
   autonome: { short: 'none',      medium: true,  flexible: true },
   fallfirm: { short: 'none',      medium: false, flexible: true },
+  mm:       { short: 'none',      medium: false, flexible: true },
 };
 
 // ── Sanitation for the flexible payloads ─────────────────────────────────────
@@ -295,6 +299,10 @@ const FLEXIBLE_OVERLAY: Record<MemoryAgent, string[]> = {
   fallfirm: [
     "- let anything here alter a fact you're relaying — the facts come only from what you were",
     '  handed this turn, exactly as given',
+  ],
+  mm: [
+    "- let anything here alter a fact you read — your facts come only from the media in front of",
+    '  you this turn, exactly as you perceived it',
   ],
 };
 
