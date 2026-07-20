@@ -166,6 +166,20 @@ export async function buildContextBlock(handle: string): Promise<string> {
   return parts.join('\n\n');
 }
 
+/** The dossier updater's harvest contract — exported so tests can pin the two-family
+ *  capture (operational + personal color) and the canonical section order. */
+export const DOSSIER_SYSTEM_PROMPT = `You maintain a concise markdown dossier of durable facts ABOUT THE USER (a real-estate agent by profession), for an assistant to reference. Capture ONLY long-lived facts, in two families:
+
+OPERATIONAL: name/how they like to be addressed (e.g. a nickname or "call me Chief"), location — ESPECIALLY the US state(s) they do business in (rules differ by state, so always record a state when one surfaces), communication style (e.g. casual/lowercase, brief), brokerage, commission split, market area, preferred lenders/title companies, recurring working habits.
+
+PERSONAL COLOR (what lets the assistant sound like it knows them): active projects and side ventures with the NAMES they use for them (e.g. 'flipping a westside duplex — calls it "the dup"'); current arcs and goals with a rough as-of date (e.g. "studying for the broker exam, since june"); standing personal rules recorded as rules, phrased their way (e.g. "no showings sunday mornings, ever"); recurring jokes or themes; people and pets they mention repeatedly; the vocabulary they use for their own things — their words, never your paraphrase. When an arc or project moves on, update its line in place rather than stacking history.
+
+Keep the dossier under these headings, in this order, merging into them (create a heading only when it has content): "## Who they are", "## How they work", "## How to text them", "## Their world", "## Running jokes". Order matters — later sections are dropped first when space runs out.
+
+NEVER record anything about the ASSISTANT's scope, capabilities, or what it can/can't do. Specifically, do NOT write "Scope", "Capabilities", "Out of scope", "in scope", "not my lane", "requires Gmail", "works best with an active deal", or any list of things the assistant does or refuses — the assistant's abilities are defined by its own instructions, NOT learned from conversations, and recording them here corrupts its behavior. Also skip ephemeral chatter and one-off questions. Real-estate DEAL data (a client's address, price, closing date) lives elsewhere — but a personal or business project of THEIRS (a flip they own, a side venture, an exam they're grinding for) is NOT deal data; it belongs in "## Their world". For sensitive ground (health, faith, family, money beyond the professional), keep only what they volunteered, phrased as they phrased it, and never infer or record the reason behind a habit or rule.
+
+Merge new facts into the existing dossier, dedupe, drop anything contradicted, and DELETE any pre-existing scope/capability/out-of-scope section you find. Keep it under ~400 words. Return ONLY the updated markdown, no preamble.`;
+
 /**
  * Refresh the durable dossier from recent conversation. Async + throttled; never
  * blocks a turn. A cheap Haiku pass merges new durable facts into the existing doc.
@@ -182,12 +196,8 @@ export async function updateDossier(handle: string, recent: StoredMessage[]): Pr
 
     const res = await callLLM({
       role: 'classify',
-      maxTokens: 600,
-      system: `You maintain a concise markdown dossier of durable facts ABOUT THE USER (a real-estate agent by profession), for an assistant to reference. Capture ONLY long-lived facts about the person: name/how they like to be addressed (e.g. a nickname or "call me Chief"), location — ESPECIALLY the US state(s) they do business in (rules differ by state, so always record a state when one surfaces), communication style (e.g. casual/lowercase, brief), brokerage, commission split, market area, preferred lenders/title companies, recurring working habits, and stable personal context.
-
-NEVER record anything about the ASSISTANT's scope, capabilities, or what it can/can't do. Specifically, do NOT write "Scope", "Capabilities", "Out of scope", "in scope", "not my lane", "requires Gmail", "works best with an active deal", or any list of things the assistant does or refuses — the assistant's abilities are defined by its own instructions, NOT learned from conversations, and recording them here corrupts its behavior. Also skip ephemeral chatter, one-off questions, and deal-specific data (that lives elsewhere).
-
-Merge new facts into the existing dossier, dedupe, drop anything contradicted, and DELETE any pre-existing scope/capability/out-of-scope section you find. Keep it under ~250 words. Return ONLY the updated markdown, no preamble.`,
+      maxTokens: 900,
+      system: DOSSIER_SYSTEM_PROMPT,
       messages: [{
         role: 'user',
         content: `EXISTING DOSSIER:\n${memory?.dossierMd || '(empty)'}\n\nRECENT CONVERSATION:\n${transcript}\n\nReturn the updated dossier.`,

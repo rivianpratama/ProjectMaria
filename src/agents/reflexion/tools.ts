@@ -116,7 +116,7 @@ export const REFLEXION_TOOLS: LlmToolDef[] = [
   },
   {
     name: 'rewrite_long_term',
-    description: 'Replace the long-term markdown doc (the one readable briefing: who they are, how they work, how Maria should be with them). The previous version is snapshotted automatically — but you still MERGE, never drop unresolved material. Pass the version you read (read_long_term).',
+    description: 'Replace the long-term markdown doc (the one readable briefing: who they are, how they work, their world — projects, arcs, rules, running jokes — and how Maria should be with them). The previous version is snapshotted automatically — but you still MERGE, never drop unresolved material. Pass the version you read (read_long_term).',
     inputSchema: {
       type: 'object',
       properties: {

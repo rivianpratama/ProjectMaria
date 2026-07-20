@@ -283,3 +283,55 @@ test('legacy prefs facts also close discovery slots (soak-window equivalence)', 
   assert.ok(!out.includes('their BROKERAGE: unknown'));
   assert.ok(out.includes('their MARKET AREA')); // still open
 });
+
+// ── Connect-the-dots weave (grounded familiarity, charter §7.9) ───────────────
+
+test('the preamble relevance gate reaches every agent', () => {
+  for (const agent of Object.keys(AGENT_MEMORY_MATRIX) as MemoryAgent[]) {
+    const out = renderUserMemory(agent, baseData(), NOW);
+    assert.ok(out.includes('memory is for CONNECTING, never reciting'), agent);
+    assert.ok(out.includes('never an inventory of what you know'), agent);
+  }
+});
+
+test('convo gets the weave dose: flexible weave lines + short/medium connect + no-stockpile', () => {
+  const data = baseData({
+    short: [shortEntry({ content: 'a look' })],
+    medium: { directives: [], notes: ['n'], facts: { brokerage: 'Compass' } },
+  });
+  const out = renderUserMemory('convo', data, NOW);
+  assert.ok(out.includes('draw on their standing picture'));
+  assert.ok(out.includes('a callback lands once'));
+  assert.ok(out.includes('never reopen contact by dumping this list'));
+  assert.ok(out.includes('connect the dots out loud'));
+  assert.ok(out.includes('never open a reply from this record'));
+});
+
+test('recognition overlay lands for composer AND mm, never for judge/autonome/fallfirm', () => {
+  const data = baseData();
+  assert.ok(renderUserMemory('composer', data, NOW).includes('RECOGNIZE what the result is about'));
+  assert.ok(renderUserMemory('mm', data, NOW).includes('RECOGNIZE what the file is about'));
+  for (const agent of ['judge', 'autonome', 'fallfirm'] as MemoryAgent[]) {
+    const out = renderUserMemory(agent, data, NOW);
+    assert.ok(!out.includes('RECOGNIZE what'), agent);
+    assert.ok(!out.includes('draw on their standing picture'), agent);
+  }
+  // The relays never get the full weave dose either — recognition only.
+  assert.ok(!renderUserMemory('composer', data, NOW).includes('draw on their standing picture'));
+  assert.ok(!renderUserMemory('mm', data, NOW).includes('draw on their standing picture'));
+});
+
+test('the flexible MUST-NOT bans WORK facts while allowing personal-color framing', () => {
+  const out = renderUserMemory('convo', baseData(), NOW);
+  assert.ok(out.includes('a source of WORK facts'));
+  assert.ok(out.includes('never what the facts are'));
+  assert.ok(out.trimEnd().endsWith('Precedence, always: Honesty / Fidelity / Safety / Scope >> this layer >> your generic style defaults.'));
+});
+
+test('discovery BANK/NOTICE examples carry personal color (projects, arcs, hard rules)', () => {
+  const out = renderUserMemory('convo', baseData({ profile: null }), NOW);
+  assert.ok(out.includes("calls it 'the dup'"));
+  assert.ok(out.includes('broker exam'));
+  assert.ok(out.includes('no showings sunday mornings'));
+  assert.ok(out.includes('the project they keep mentioning'));
+});

@@ -1,0 +1,39 @@
+// Run with: npm test   (TZ=UTC tsx --test)
+// Regression pins for the dossier updater's harvest contract: the two-family capture
+// (operational + personal color), the canonical section order (= render-time eviction
+// order), and the never-record-assistant-scope law. If a prompt edit drops one of these,
+// the long doc quietly stops feeding connect-the-dots material to the front line.
+process.env.TZ = 'UTC';
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DOSSIER_SYSTEM_PROMPT } from './dossier.js';
+
+test('dossier prompt harvests both fact families', () => {
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('OPERATIONAL:'));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('PERSONAL COLOR'));
+  // The personal-color categories the weave depends on.
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('NAMES they use'));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('arcs and goals'));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('standing personal rules'));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('recurring jokes'));
+});
+
+test('dossier prompt mandates the canonical section order (eviction order)', () => {
+  const order = ['## Who they are', '## How they work', '## How to text them', '## Their world', '## Running jokes'];
+  let last = -1;
+  for (const heading of order) {
+    const at = DOSSIER_SYSTEM_PROMPT.indexOf(`"${heading}"`);
+    assert.ok(at !== -1, heading);
+    assert.ok(at > last, `${heading} out of order`);
+    last = at;
+  }
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('later sections are dropped first'));
+});
+
+test('dossier prompt keeps the scope ban and the sensitive-ground rule', () => {
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes("NEVER record anything about the ASSISTANT's scope"));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('never infer or record the reason behind a habit or rule'));
+  // A project of THEIRS is profile material, not deal data.
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('is NOT deal data'));
+});

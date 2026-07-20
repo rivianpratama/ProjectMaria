@@ -28,7 +28,7 @@ export const EFFECT_TOOL: LlmToolDef = {
 
 export const REMEMBER_USER_TOOL: LlmToolDef = {
   name: 'remember_user',
-  description: "Save NEW info about the user (their name, brokerage, preferences). Only for genuinely new info. You MUST also write a text response.",
+  description: "Save NEW info about the user — their name and brokerage, and the personal color that makes them feel known: a project and what they call it (\"flipping a duplex, calls it 'the dup'\"), a current arc or goal (\"studying for the broker exam\"), a habit, a hard personal rule, a running joke. Only for genuinely new info. You MUST also write a text response.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -108,7 +108,7 @@ export const DISCONNECT_GMAIL_TOOL: LlmToolDef = {
 
 export const SET_PREFERENCE_TOOL: LlmToolDef = {
   name: 'set_preference',
-  description: "Record a durable preference or onboarding fact about the user. Use for things like the state(s) they do business in (key 'business_state', value as two-letter codes like 'WI' or 'TX, OK' — capture this whenever it surfaces; real-estate rules differ by state and it shapes every answer), declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, communication style, or how they want to be addressed (key 'address_as', e.g. value 'Chief' or 'Mr. Smith' — whatever they ask to be called). Special key 'important_note': APPENDS one fact to a permanent remember-this list instead of overwriting — use it whenever they say \"remember this\" or restate something you'd forgotten (value = the fact, self-contained, e.g. 'the Hendersons only want a ranch under $400k in Pine Valley'). Persisted and remembered across conversations. You usually also write a normal text reply.",
+  description: "Record a durable preference or onboarding fact about the user. Use for things like the state(s) they do business in (key 'business_state', value as two-letter codes like 'WI' or 'TX, OK' — capture this whenever it surfaces; real-estate rules differ by state and it shapes every answer), declining Gmail (key 'gmail_declined', value true), their commission split, brokerage, market area, preferred lender/title, communication style, or how they want to be addressed (key 'address_as', e.g. value 'Chief' or 'Mr. Smith' — whatever they ask to be called). Special key 'important_note': APPENDS one fact to a permanent remember-this list instead of overwriting — use it whenever they say \"remember this\" or restate something you'd forgotten (value = the fact, self-contained, e.g. 'the Hendersons only want a ranch under $400k in Pine Valley'), and for a hard personal rule stated as one (they say 'never book me sunday mornings, ever' → value 'hard rule: no showings or calls sunday mornings'). Persisted and remembered across conversations. You usually also write a normal text reply.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -208,7 +208,7 @@ export const UPDATE_MEMORY_TOOL: LlmToolDef = {
   description: [
     'Fire-and-forget side-effect — no holding line, no acknowledgment beat, nothing. Write your reply EXACTLY as you would if you hadn\'t called this tool: respond to what they said, same register, same warmth, same length. The pass runs silently and sends nothing back. Never name it, reference it, or let it shorten your reply.',
     'If the moment calls for a natural "oh eXp, got it" because they just corrected their brokerage, that beat belongs to the reply about THEIR move, not your records. Reply-about-them is always the frame; the tool call is invisible scaffolding.',
-    'Use it when something durable about the person needs RECONCILING: a standing fact you had wrong that they just corrected ("no, i left keller williams, i\'m at eXp now"); a burst of durable facts handed to you at once (a real onboarding dump); what they just said CONTRADICTS what you already have and the gap matters going forward; or they explicitly ask you to fix/clean up/reorganize what you know. Reconciliation, not capture.',
+    'Use it when something durable about the person needs RECONCILING: a standing fact you had wrong that they just corrected ("no, i left keller williams, i\'m at eXp now"); a burst of durable facts handed to you at once (a real onboarding dump); what they just said CONTRADICTS what you already have and the gap matters going forward; a project or arc of theirs takes a real turn (kicked off, renamed, finished, abandoned) and the standing picture should change today rather than at the nightly pass; or they explicitly ask you to fix/clean up/reorganize what you know. Reconciliation, not capture.',
     'Do NOT use for: a single new fact (remember_user or set_preference handles that), a style or behavior preference (update_directives), a live deal lookup, or casual chatter. request = what changed or contradicted, one sentence. meta_prompt = brief the curation pass like a sharp colleague — exactly what\'s wrong with the current notes, their exact words if load-bearing, and what the corrected picture looks like when it\'s done.',
   ].join(' '),
   inputSchema: {
