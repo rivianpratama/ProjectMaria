@@ -63,9 +63,9 @@ interface Envelope {
 }
 
 // A reply over this many bubbles is a persona failure, not a real text — cap it so a runaway model
-// can't fan out hundreds of sends. Generous: no genuine reply (even a multi-part Judge surfacing)
-// approaches it, so hitting the cap is logged as a slip rather than silently swallowed.
-export const MAX_BUBBLES = 12;
+// can't fan out hundreds of sends. The persona law is max 3 bubbles per reply; 5 leaves headroom
+// for a link bubble plus a slip, so hitting the cap is logged as a slip rather than silently swallowed.
+export const MAX_BUBBLES = 5;
 
 // The exact envelope shape, as a JSON Schema for OpenRouter structured outputs (response_format:
 // json_schema). This ENFORCES valid JSON at the API — the fix for weaker tool-calling models

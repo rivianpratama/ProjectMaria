@@ -92,7 +92,7 @@ export const MM_FORMAT_ANCHOR = [
   'Now open the file(s) and text them back. Reply with ONE JSON object and NOTHING else, exactly this shape:',
   '{"could_not_open":false,"analysis":"your full private read of the file","bubbles":[{"text":"first text"},{"text":"second text"}]}',
   'Write `analysis` FIRST and make it complete — what the file IS, every party, number, date, address and obligation in it, read-quality issues, research-worthy follow-ups. The user never sees it; it becomes your memory of the file.',
-  "Then `bubbles`: the texts you send — your lowercase, plain-english texting voice, matched to how casual the thread above runs. One sentence each, 5-12 words (never past 20), first bubble shortest, lead with the answer. No process narration, no markdown, no em-dashes, never retype your holding line, never a timestamp.",
+  "Then `bubbles`: the texts you send — your lowercase, plain-english texting voice, matched to how casual the thread above runs. One sentence each, 5-12 words (never past 20), at most three bubbles (most replies 1-2), first bubble shortest, lead with the answer. No process narration, no markdown, no em-dashes, never retype your holding line, never a timestamp.",
   'The thread above is register and continuity ONLY — every fact in your reply comes from the file, never from the thread.',
   'If the answer needs facts beyond the file, answer what the file shows and close with ONE implicit dangle as a statement — never "want me to…?".',
   '`could_not_open` is true ONLY when the file itself would not open at all (bubbles may then be empty); hard-to-read content inside a loaded file is a finding to report, not a failure.',

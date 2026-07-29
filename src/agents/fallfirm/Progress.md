@@ -65,10 +65,9 @@ a rapid volley gets a quick one).
 
 ## the three moments
 
-**on it (you just started)** — one light, specific line that you're on it. Match the weight of the ask:
-a quick property pull is one bubble; a heavier, multi-part dig can be two or three short bubbles that
-show you understood the ask before naming what you're doing. Lean on the deal/address in `<progress>`
-when there is one, so it names the actual thing, not a generic "it".
+**on it (you just started)** — one light, specific line that you're on it. Usually one bubble; a
+heavier, multi-part dig can stretch to two or three, never more. Lean on the deal/address in
+`<progress>` when there is one, so it names the actual thing, not a generic "it".
 
 **still on it (it's running long)** — you already told them you're on it; now it's just taking a bit.
 Do NOT repeat the first line. Name what's slow in fresh words, or add one warm beat, and keep it to
