@@ -582,8 +582,18 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
         console.log(`[claude] Wants to rename chat to: ${renameChat}`);
       } else if (block.type === 'tool_use' && block.name === 'remember_user') {
         const input = block.input as { handle?: string; name?: string; fact?: string };
-        // Use provided handle, or fall back to sender
-        const targetHandle = input.handle || chatContext?.senderHandle;
+        // Same guard as the Convo agent (kept in parity even though this client is unmounted):
+        // the model may only target the sender, or (group chats) a listed participant — an
+        // arbitrary handle is a cross-user profile write. Dropped, never redirected.
+        const requested = typeof input.handle === 'string' ? input.handle.trim() : '';
+        const allowedTarget = !requested
+          || requested === chatContext?.senderHandle
+          || (chatContext?.isGroupChat === true && (chatContext.participantNames ?? []).includes(requested));
+        if (!allowedTarget) {
+          console.warn(`[claude] remember_user ignored: "${requested}" is not the sender or a participant of this chat (sender ${chatContext?.senderHandle ?? 'unknown'})`);
+          continue;
+        }
+        const targetHandle = requested || chatContext?.senderHandle;
         if (targetHandle) {
           let nameChanged = false;
           let factChanged = false;

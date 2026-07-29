@@ -33,6 +33,7 @@ import { getLongDoc } from '../db/repositories/memoryLong.js';
 import { loadMediumBundle, renderFactsBlock, type MediumBundle } from './mediumTerm.js';
 import { looksUnsafe, sanitizeDirectives } from './preferences.js';
 import { stripScopeSections } from './userContext.js';
+import { isGroupHandle } from './identity.js';
 import { renderStateContext } from './stateContext.js';
 import { dataTag } from '../llm/promptTag.js';
 import type { UserProfile } from '../db/types.js';
@@ -274,12 +275,27 @@ export function renderMediumBlock(bundle: MediumBundle): string {
   ].join('\n');
 }
 
+/** Who the flexible layer is describing: one person (a 1:1 memory handle) or a group chat's
+ *  own shared identity (a `group:<chatId>` memory handle). */
+export type MemoryAudience = 'individual' | 'group';
+
 /** The one addressing rule, rendered as flexible-header prose (it IS the marquee example of a
  *  style default the flexible layer tunes). Same precedence as the legacy renderAddressing:
- *  explicit address_as > known name > "boss". */
-function renderAddressingHeader(profile: UserProfile | null, prefs: Record<string, unknown>): string {
+ *  explicit address_as > known name > "boss". A GROUP identity gets no personal fallbacks —
+ *  people are addressed by name from the labeled messages; a group-level address_as (set by
+ *  the members, e.g. "call us the A-team") still wins for addressing the room. */
+function renderAddressingHeader(profile: UserProfile | null, prefs: Record<string, unknown>, audience: MemoryAudience = 'individual'): string {
   const name = profile?.name?.trim() || '';
   const addressAs = typeof prefs.address_as === 'string' ? prefs.address_as.trim() : '';
+  if (audience === 'group') {
+    const lines: string[] = ['This is a GROUP chat with its own shared memory (nobody\'s personal profile).'];
+    if (addressAs) lines.push(`The group asked to be addressed as: "${addressAs}"`);
+    const rule = addressAs
+      ? `when you speak to the whole room, call them "${addressAs}" — the group asked for that; individuals still go by their own names`
+      : `address each person by their name as the labeled messages show who's speaking; if you don't know someone's name yet, just talk to them naturally — never invent a nickname for the room`;
+    lines.push(`How to address them: ${rule}.`);
+    return lines.join('\n');
+  }
   const lines: string[] = [`Name: ${name || "unknown — you haven't learned it yet"}`];
   if (profile?.facts?.length) lines.push(`Known facts:\n- ${profile.facts.join('\n- ')}`);
   if (addressAs) lines.push(`They asked to be addressed as: "${addressAs}"`);
@@ -364,11 +380,12 @@ export function renderFlexibleBlock(
   profile: UserProfile | null,
   prefs: Record<string, unknown>,
   agent: MemoryAgent,
+  audience: MemoryAudience = 'individual',
 ): string {
   const doc = sanitizeLongDoc(longDocMd);
   const safeDirectives = sanitizeDirectives(directives.filter(d => d && typeof d.text === 'string'));
   const directiveList = safeDirectives.map(d => `- ${neutralizeTagBreakouts(d.text.trim())}`).join('\n');
-  const addressing = renderAddressingHeader(profile, prefs);
+  const addressing = renderAddressingHeader(profile, prefs, audience);
 
   return [
     '## Long-term memory — how they want you to work (the ONE layer that may retune you)',
@@ -544,9 +561,10 @@ export interface UserMemoryData {
  * flexible (LAST, recency). Empty tiers render nothing; a fully-empty memory renders ''
  * (consumers .filter(Boolean), so the section simply doesn't appear).
  */
-export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs: number = Date.now()): string {
+export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs: number = Date.now(), opts: { audience?: MemoryAudience } = {}): string {
   const matrix = AGENT_MEMORY_MATRIX[agent];
   const prefs = data.memory?.prefs ?? {};
+  const audience = opts.audience ?? 'individual';
 
   const blocks: string[] = [];
   if (matrix.short !== 'none') {
@@ -559,7 +577,9 @@ export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs
   }
   // Convo-only: the discovery scaffold for a thin profile (unknown slots + go-learn-them
   // nudges). Sits just above the flexible block so the ladder keeps the recency anchor.
-  if (agent === 'convo') {
+  // Individuals only — its name-elicitation tradecraft ("give yours to get theirs") is
+  // 1:1-flavored and has no business running against a group's shared identity.
+  if (agent === 'convo' && audience !== 'group') {
     const discovery = renderDiscoveryBlock(data);
     if (discovery) blocks.push(discovery);
   }
@@ -570,7 +590,11 @@ export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs
   const directives = data.medium.directives.length
     ? data.medium.directives
     : (Array.isArray(prefs.directives) ? (prefs.directives as Directive[]) : []);
-  blocks.push(renderFlexibleBlock(longDoc, directives, data.profile, prefs, agent));
+  // The addressing header must see MEDIUM facts too (a Reflexion-written address_as lives only
+  // there), merged under the same prefs-wins soak order the discovery block already uses — a
+  // rare failed medium write must never mask a newer prefs value.
+  const factView: Record<string, unknown> = { ...data.medium.facts, ...prefs };
+  blocks.push(renderFlexibleBlock(longDoc, directives, data.profile, factView, agent, audience));
 
   return [renderMemoryPreamble(), ...blocks].join('\n\n');
 }
@@ -596,7 +620,7 @@ export async function buildUserMemory(agent: MemoryAgent, handle: string | undef
     return renderUserMemory(agent, {
       profile, memory, medium, short,
       longDocMd: longDoc?.docMd ?? '',
-    });
+    }, Date.now(), { audience: isGroupHandle(handle) ? 'group' : 'individual' });
   } catch (err) {
     console.error('[wrappers] buildUserMemory failed', err);
     return '';

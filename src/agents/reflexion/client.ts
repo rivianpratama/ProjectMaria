@@ -25,6 +25,7 @@ import {
   REFLEXION_TOOLS, REFLEXION_WAKE_CAP, dispatchReflexionTool,
   formatMediumRows, formatShortEntries, type ReflexionRunCtx,
 } from './tools.js';
+import { scopeHistoryToUser } from '../../memory/transcript.js';
 import type { ReflexionTask } from '../types.js';
 import type { LlmMessage } from '../../llm/types.js';
 import type { StoredMessage } from '../../db/types.js';
@@ -106,7 +107,9 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
       getConversation(task.chatId).catch(() => []),
       listShortTerm(handle, { sinceMs: lastDaily, limit: 1 }),
     ]);
-    if (isQuietSinceLastDaily({ history, lastDailyAt: lastDaily, freshShortCount: freshShort.length })) {
+    // Scope to THIS user's rows first: another participant chatting in a shared/mis-bound
+    // thread must not count as added material for this user's daily curation.
+    if (isQuietSinceLastDaily({ history: scopeHistoryToUser(history, handle), lastDailyAt: lastDaily, freshShortCount: freshShort.length })) {
       record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:skipped', detail: { reason: 'no inbound message or research since last daily pass' } });
       await markRunComplete(handle, 'daily'); // advance the anchor so tomorrow measures from today
       return;
@@ -122,8 +125,13 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     countWakesToday(handle, tz),
   ]);
 
-  const chatLines = history
-    .map(m => `[${(m.at && timestampLabel(m.at)) || '?'}] ${m.role}: ${m.content}`)
+  // The curator writes under THIS handle, so it may only read THIS user's lines (plus the
+  // assistant's). Unscoped, a shared/mis-bound thread would curate another participant's
+  // words — their nickname, their style — into this user's tiers. User lines carry their
+  // handle label as belt-and-braces; group pseudo-handles pass through unfiltered (the group
+  // identity is legitimately multi-party).
+  const chatLines = scopeHistoryToUser(history, handle)
+    .map(m => `[${(m.at && timestampLabel(m.at)) || '?'}] ${m.role === 'user' ? `user (${m.handle ?? handle})` : m.role}: ${m.content}`)
     .join('\n');
 
   const seedParts: string[] = [
@@ -135,6 +143,7 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     dataTag('long_term', longDoc ? `version: ${longDoc.version}\n---\n${longDoc.docMd}` : 'no long-term doc yet (version 0)'),
     dataTag('short_term_24h', formatShortEntries(shortEntries)),
     dataTag('recent_chat', chatLines || '(no recent messages)'),
+    `recent_chat holds only messages from ${handle} — the user this memory belongs to — plus the assistant. Never record a fact about anyone else, and only from their own "user (…)" lines.`,
     `wake budget: ${wakesUsed}/${REFLEXION_WAKE_CAP} used today.`,
   ];
   if (needsMigration) {

@@ -39,6 +39,23 @@ export interface MergedBurst {
   earliestReceivedAt: number;
 }
 
+/**
+ * Split a queued batch into maximal runs of CONSECUTIVE same-sender messages, order preserved.
+ * A turn has exactly ONE identity (`from` picks whose memory loads, whose Gmail Ops reads,
+ * whose profile the reply addresses), so a multi-sender group batch must become one turn per
+ * sender-run — mergeBurst's `from: last?.from` is then correct by construction. 1:1 chats and
+ * single-sender bursts yield one run: behavior identical to the unsplit path.
+ */
+export function splitBurstBySender<T extends { from: string }>(messages: T[]): T[][] {
+  const runs: T[][] = [];
+  for (const m of messages) {
+    const current = runs[runs.length - 1];
+    if (current && current[current.length - 1].from === m.from) current.push(m);
+    else runs.push([m]);
+  }
+  return runs;
+}
+
 export function mergeBurst(messages: BurstInputMessage[]): MergedBurst {
   const withText = messages.filter(m => m.text && m.text.trim());
   const last = messages[messages.length - 1];

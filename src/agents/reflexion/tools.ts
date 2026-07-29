@@ -15,6 +15,7 @@ import { saveSelfPrompt, SELF_PROMPT_MAX_CHARS } from '../../db/repositories/ref
 import { createAutomation, countWakesToday, deriveDedupeKey, listAutomations } from '../../db/repositories/automations.js';
 import { looksUnsafe } from '../../memory/preferences.js';
 import { FACT_KEYS } from '../../memory/mediumTerm.js';
+import { scopeHistoryToUser } from '../../memory/transcript.js';
 import { record } from '../../diagnostics/trace.js';
 
 export const REFLEXION_WAKE_CAP = Number(process.env.REFLEXION_WAKE_CAP) || 6;
@@ -219,8 +220,15 @@ export async function dispatchReflexionTool(
         if (!keyword) return 'search_chat: keyword required';
         const limit = Math.min(Number(input.limit) || 12, 25);
         const hits = await searchMessages(ctx.task.chatId, keyword, limit);
-        if (!hits.length) return `no messages matching "${keyword}" in the last 7 days`;
-        return hits.map(m => `[${m.at ? new Date(m.at).toISOString() : '?'}] ${m.role}: ${m.content.slice(0, 400)}`).join('\n');
+        // Same scoping as the seed transcript: this run writes under `handle`, so it may only
+        // read that user's lines (group pseudo-handles pass through, with lines labeled).
+        const scoped = scopeHistoryToUser(hits, handle);
+        if (!scoped.length) {
+          return hits.length
+            ? `no messages from this user matching "${keyword}" in the last 7 days (matches from other participants are not this user's memory)`
+            : `no messages matching "${keyword}" in the last 7 days`;
+        }
+        return scoped.map(m => `[${m.at ? new Date(m.at).toISOString() : '?'}] ${m.role === 'user' ? `user (${m.handle ?? handle})` : m.role}: ${m.content.slice(0, 400)}`).join('\n');
       }
 
       case 'read_short_term': {
@@ -278,6 +286,10 @@ export async function dispatchReflexionTool(
         const bad = looksUnsafe(value);
         if (bad) return `upsert_medium_fact: refused — the value reads like ${bad}; record what HAPPENED as a plain fact instead`;
         await upsertFact(handle, key, value, 'reflexion');
+        // Structured FACT_KEYS dual-write to legacy prefs, exactly like set_structured_pref and
+        // Convo's set_preference routing: during the soak window the addressing/fact renderers
+        // read prefs-first, so a medium-only write would silently never render.
+        if (FACT_KEYS.has(key)) await setPreference(handle, key, value);
         ctx.writes++;
         return `fact "${key}" set`;
       }

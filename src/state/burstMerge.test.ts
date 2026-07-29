@@ -3,7 +3,7 @@ process.env.TZ = 'UTC';
 // Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/state/burstMerge.test.ts
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeBurst, BurstInputMessage } from './burstMerge.js';
+import { mergeBurst, splitBurstBySender, BurstInputMessage } from './burstMerge.js';
 import { emptyMedia } from '../webhook/types.js';
 
 const msg = (over: Partial<BurstInputMessage>): BurstInputMessage => ({
@@ -83,4 +83,36 @@ test('a whitespace-only message is excluded from the manifest/ids (but kept in c
   assert.deepEqual(r.incomingMessageIds, ['m1']); // trimmed-empty → not taggable
   assert.equal(r.manifest.length, 1);
   assert.equal(r.combinedText, 'real ask\n\n   '); // byte-identical to the old filter(Boolean) join
+});
+
+// ── splitBurstBySender (one turn identity per consecutive same-sender run) ────
+
+test('splitBurstBySender: mixed senders split into ordered consecutive runs', () => {
+  const A = msg({ from: '+15550001111', text: 'a1', messageId: 'a1' });
+  const A2 = msg({ from: '+15550001111', text: 'a2', messageId: 'a2' });
+  const B = msg({ from: '+15550002222', text: 'b1', messageId: 'b1' });
+  const A3 = msg({ from: '+15550001111', text: 'a3', messageId: 'a3' });
+  const runs = splitBurstBySender([A, A2, B, A3]);
+  assert.equal(runs.length, 3, 'non-consecutive same sender never merges across a foreign run');
+  assert.deepEqual(runs.map(r => r.map(m => m.messageId)), [['a1', 'a2'], ['b1'], ['a3']]);
+  // mergeBurst on each run now has a single unambiguous identity
+  assert.equal(mergeBurst(runs[0]).from, '+15550001111');
+  assert.equal(mergeBurst(runs[1]).from, '+15550002222');
+});
+
+test('splitBurstBySender: a single-sender burst is ONE run (1:1 path byte-identical)', () => {
+  const msgs = [msg({ text: 'x', messageId: 'm1' }), msg({ text: 'y', messageId: 'm2' })];
+  const runs = splitBurstBySender(msgs);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(mergeBurst(runs[0]), mergeBurst(msgs));
+});
+
+test('splitBurstBySender: empty input yields no runs; media-only stays in its sender run', () => {
+  assert.deepEqual(splitBurstBySender([]), []);
+  const A = msg({ from: '+15550001111', text: 'look', messageId: 'a1' });
+  const Amedia = msg({ from: '+15550001111', text: '', messageId: 'a2', media: { images: [{ url: 'u', mimeType: 'image/jpeg' }], audio: [], video: [], docs: [] } });
+  const B = msg({ from: '+15550002222', text: 'hey', messageId: 'b1' });
+  const runs = splitBurstBySender([A, Amedia, B]);
+  assert.deepEqual(runs.map(r => r.length), [2, 1]);
+  assert.equal(mergeBurst(runs[0]).media.images.length, 1, "the media rides its sender's run");
 });

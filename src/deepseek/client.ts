@@ -800,31 +800,42 @@ export async function chat(chatId: string, userMessage: string, images: ImageInp
             renameChat = args.name;
             console.log(`[Maria] Wants to rename chat to: ${renameChat}`);
           } else if (name === 'remember_user') {
-            const targetHandle = args.handle || chatContext?.senderHandle;
-            if (targetHandle) {
-              let nameChanged = false;
-              let factChanged = false;
+            // Same guard as the Convo agent: the model may only target the sender, or (group
+            // chats) a listed participant — an arbitrary handle here is a cross-user profile
+            // write. Dropped, never redirected.
+            const requested = typeof args.handle === 'string' ? args.handle.trim() : '';
+            const allowedTarget = !requested
+              || requested === chatContext?.senderHandle
+              || (chatContext?.isGroupChat === true && (chatContext.participantNames ?? []).includes(requested));
+            if (!allowedTarget) {
+              console.warn(`[Maria] remember_user ignored: "${requested}" is not the sender or a participant of this chat (sender ${chatContext?.senderHandle ?? 'unknown'})`);
+            } else {
+              const targetHandle = requested || chatContext?.senderHandle;
+              if (targetHandle) {
+                let nameChanged = false;
+                let factChanged = false;
 
-              if (args.name) {
-                nameChanged = await setUserName(targetHandle, args.name);
-                if (nameChanged) {
-                  console.log(`[Maria] Remembered name for ${targetHandle}: ${args.name}`);
+                if (args.name) {
+                  nameChanged = await setUserName(targetHandle, args.name);
+                  if (nameChanged) {
+                    console.log(`[Maria] Remembered name for ${targetHandle}: ${args.name}`);
+                  }
                 }
-              }
-              if (args.fact) {
-                factChanged = await addUserFact(targetHandle, args.fact);
-                if (factChanged) {
-                  console.log(`[Maria] Remembered fact for ${targetHandle}: ${args.fact}`);
+                if (args.fact) {
+                  factChanged = await addUserFact(targetHandle, args.fact);
+                  if (factChanged) {
+                    console.log(`[Maria] Remembered fact for ${targetHandle}: ${args.fact}`);
+                  }
                 }
-              }
 
-              if (nameChanged || factChanged) {
-                const isForSender = !args.handle || args.handle === chatContext?.senderHandle;
-                rememberedUser = {
-                  name: nameChanged ? args.name : undefined,
-                  fact: factChanged ? args.fact : undefined,
-                  isForSender
-                };
+                if (nameChanged || factChanged) {
+                  const isForSender = !requested || requested === chatContext?.senderHandle;
+                  rememberedUser = {
+                    name: nameChanged ? args.name : undefined,
+                    fact: factChanged ? args.fact : undefined,
+                    isForSender
+                  };
+                }
               }
             }
           } else if (name === 'remove_member') {

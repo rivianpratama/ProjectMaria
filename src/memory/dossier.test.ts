@@ -7,7 +7,7 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DOSSIER_SYSTEM_PROMPT } from './dossier.js';
+import { DOSSIER_SYSTEM_PROMPT, buildDossierTranscript } from './dossier.js';
 
 test('dossier prompt harvests both fact families', () => {
   assert.ok(DOSSIER_SYSTEM_PROMPT.includes('OPERATIONAL:'));
@@ -36,4 +36,24 @@ test('dossier prompt keeps the scope ban and the sensitive-ground rule', () => {
   assert.ok(DOSSIER_SYSTEM_PROMPT.includes('never infer or record the reason behind a habit or rule'));
   // A project of THEIRS is profile material, not deal data.
   assert.ok(DOSSIER_SYSTEM_PROMPT.includes('is NOT deal data'));
+});
+
+// ── Attribution scoping (the cross-user nickname/style leak fix) ─────────────
+
+test('DOSSIER_SYSTEM_PROMPT pins the attribution contract', () => {
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('ATTRIBUTION:'));
+  assert.ok(DOSSIER_SYSTEM_PROMPT.includes('never something harvested from an assistant line alone'));
+});
+
+test('buildDossierTranscript labels the user lines with their handle', () => {
+  const out = buildDossierTranscript('+15550001111', [
+    { role: 'user', content: 'call me Ace', handle: '+15550001111' },
+    { role: 'assistant', content: 'you got it, Ace' },
+  ]);
+  assert.equal(out, 'user (+15550001111): call me Ace\nassistant: you got it, Ace');
+});
+
+test('buildDossierTranscript falls back to the target handle for legacy null-handle rows', () => {
+  const out = buildDossierTranscript('+15550001111', [{ role: 'user', content: 'old row' }]);
+  assert.equal(out, 'user (+15550001111): old row');
 });

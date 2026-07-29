@@ -10,6 +10,8 @@ import { dispatchReflexionTool, REFLEXION_WAKE_CAP, type ReflexionRunCtx } from 
 import { listMediumAll, listMediumActive, addDirective, upsertFact } from '../../db/repositories/memoryMedium.js';
 import { getLongDoc, saveLongDoc, listLongRevisions } from '../../db/repositories/memoryLong.js';
 import { getReflexionState } from '../../db/repositories/reflexionState.js';
+import { getPreference } from '../../db/repositories/memory.js';
+import { addMessage } from '../../db/repositories/conversations.js';
 import { mem } from '../../db/memory.js';
 import type { ReflexionTask } from '../types.js';
 
@@ -171,4 +173,41 @@ test('read tools answer even when empty; unknown tool is named', async () => {
   assert.match(await dispatchReflexionTool('read_legacy_memory', {}, ctx), /no legacy memory row/);
   assert.match(await dispatchReflexionTool('list_wakes', {}, ctx), new RegExp(`0/${REFLEXION_WAKE_CAP}`));
   assert.match(await dispatchReflexionTool('definitely_not_a_tool', {}, ctx), /unknown tool/);
+});
+
+// ── search_chat scoping (cross-user isolation) ───────────────────────────────
+
+test('search_chat returns only THIS user\'s lines; other participants are filtered', async () => {
+  const ctx = freshCtx();
+  const h = ctx.task.agentHandle;
+  const other = '+15559998888';
+  await addMessage(ctx.task.chatId, 'user', 'i want to be called Boss going forward', other);
+  await addMessage(ctx.task.chatId, 'user', 'the maplewood inspection is friday', h);
+  await addMessage(ctx.task.chatId, 'assistant', 'noted — friday it is');
+
+  const out = await dispatchReflexionTool('search_chat', { keyword: 'friday' }, ctx);
+  assert.ok(out.includes(`user (${h})`), 'own line labeled with the handle');
+  assert.ok(!out.includes('Boss going forward'), 'foreign line excluded');
+
+  const foreignOnly = await dispatchReflexionTool('search_chat', { keyword: 'Boss' }, ctx);
+  assert.match(foreignOnly, /no messages from this user matching/);
+});
+
+// ── upsert_medium_fact structured-key dual-write ─────────────────────────────
+
+test('upsert_medium_fact dual-writes FACT_KEYS to legacy prefs (soak-window render path)', async () => {
+  const ctx = freshCtx();
+  const h = ctx.task.agentHandle;
+  const out = await dispatchReflexionTool('upsert_medium_fact', { key: 'address_as', value: 'Cap' }, ctx);
+  assert.match(out, /set/);
+  assert.equal(await getPreference(h, 'address_as'), 'Cap', 'prefs copy landed');
+  const rows = await listMediumActive(h, ['fact']);
+  assert.equal(rows.find(r => r.key === 'address_as')?.body, 'Cap', 'medium row landed too');
+});
+
+test('upsert_medium_fact does NOT copy non-structured keys into prefs', async () => {
+  const ctx = freshCtx();
+  const h = ctx.task.agentHandle;
+  await dispatchReflexionTool('upsert_medium_fact', { key: 'go_to_lender', value: 'First Fidelity' }, ctx);
+  assert.equal(await getPreference(h, 'go_to_lender'), undefined);
 });

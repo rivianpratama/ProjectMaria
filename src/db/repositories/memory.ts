@@ -77,20 +77,31 @@ async function upsertMemoryRow(row: { handle: string; dossier_md?: string; prefs
 }
 
 export async function getMemory(handle: string): Promise<AgentMemory | null> {
+  try {
+    return await getMemoryStrict(handle);
+  } catch (error) {
+    logDbError('getMemory', error);
+    return mem.agentMemory.get(handle) ?? null;
+  }
+}
+
+/**
+ * Like getMemory, but a Supabase READ FAILURE throws instead of falling back to the in-process
+ * mirror (which is normally EMPTY in supabase mode). Read-modify-write callers use this: treating
+ * a transient read error as "no row" would rebuild the user's row from scratch on the next upsert
+ * and silently wipe their prefs. Returns null only for a genuinely-absent row.
+ */
+async function getMemoryStrict(handle: string): Promise<AgentMemory | null> {
   const supabase = getSupabase();
   if (supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('agent_memory')
-        .select('handle, dossier_md, prefs')
-        .eq('handle', handle)
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) return null;
-      return { handle: data.handle, dossierMd: data.dossier_md ?? '', prefs: data.prefs ?? {} };
-    } catch (error) {
-      logDbError('getMemory', error);
-    }
+    const { data, error } = await supabase
+      .from('agent_memory')
+      .select('handle, dossier_md, prefs')
+      .eq('handle', handle)
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return null;
+    return { handle: data.handle, dossierMd: data.dossier_md ?? '', prefs: data.prefs ?? {} };
   }
   return mem.agentMemory.get(handle) ?? null;
 }
@@ -132,7 +143,13 @@ export async function saveDossier(handle: string, dossierMd: string): Promise<vo
  *  Preserves operational prefs like chat_id so background jobs can still reach them. */
 export async function clearDossier(handle: string): Promise<void> {
   return withHandleLock(handle, async () => {
-    const existing = await getMemory(handle);
+    let existing: AgentMemory | null;
+    try {
+      existing = await getMemoryStrict(handle);
+    } catch (error) {
+      console.error(`[memory] read failed — skipping dossier clear for ${handle} to avoid dropping prefs (retry the clear)`, error);
+      return;
+    }
     const chatId = existing?.prefs?.chat_id;
     const prefs = chatId ? { chat_id: chatId } : {};
     if (await upsertMemoryRow({ handle, dossier_md: '', prefs })) return;
@@ -159,7 +176,16 @@ export async function setPreference(handle: string, key: string, value: unknown)
 /** Merge preference keys in ONE serialized read-modify-write (per-handle lock, retried upsert). */
 export async function setPreferences(handle: string, updates: Record<string, unknown>): Promise<void> {
   return withHandleLock(handle, async () => {
-    const existing = (await getMemory(handle)) ?? { handle, dossierMd: '', prefs: {} };
+    let read: AgentMemory | null;
+    try {
+      read = await getMemoryStrict(handle);
+    } catch (error) {
+      // A failed read must NOT be treated as an empty row: merging onto {} and upserting
+      // would wipe every other pref. One lost write beats a wiped row.
+      console.error(`[memory] read failed — skipping preference write for ${handle} to avoid wiping prefs`, error);
+      return;
+    }
+    const existing = read ?? { handle, dossierMd: '', prefs: {} };
     const prefs = { ...existing.prefs, ...updates };
     if (await upsertMemoryRow({ handle, dossier_md: existing.dossierMd, prefs })) return;
     mem.agentMemory.set(handle, { handle, dossierMd: existing.dossierMd, prefs });

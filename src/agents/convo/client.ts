@@ -10,6 +10,7 @@ import { reflexionEnabled } from '../reflexion/client.js';
 import { ensureReflexionDaily } from '../reflexion/seed.js';
 import { rememberMedia } from './mediaRecall.js';
 import { getPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
+import { memoryHandle, isGroupHandle } from '../../memory/identity.js';
 import { retractAllForHandle } from '../../db/repositories/memoryMedium.js';
 import { expireShortTermNow } from '../../db/repositories/memoryShort.js';
 import { getLongDoc, saveLongDoc } from '../../db/repositories/memoryLong.js';
@@ -67,11 +68,14 @@ export async function chat(
   if (cmd === '/clear') {
     await clearConversation(chatId);
     // Voiced AFTER the wipe, so no stale history leaks into it — a clean confirmation.
-    return { text: await voiceOutcome({ kind: 'confirmed', summary: 'their conversation with you is cleared — fresh start' }, chatId, chatContext?.senderHandle), ...emptyExtras() };
+    return { text: await voiceOutcome({ kind: 'confirmed', summary: 'their conversation with you is cleared — fresh start' }, chatId, memoryHandle(chatContext, chatId)), ...emptyExtras() };
   }
   if (cmd === '/forget me' || cmd === '/forgetme') {
-    if (chatContext?.senderHandle) {
-      const h = chatContext.senderHandle;
+    // Scoped to the MEMORY identity: in a 1:1 that's the sender's own memory (unchanged); in a
+    // group it resets the GROUP's shared identity — every memory verb in a group targets the
+    // group, and a member wipes their personal memory from their own 1:1 chat.
+    const h = memoryHandle(chatContext, chatId);
+    if (h) {
       await Promise.all([clearUserProfile(h), clearDossier(h)]);
       // Stage-1 tiers: retract every medium row, expire the short tier, and write an EMPTY long
       // doc as a new revision (history preserved — Stage 3's forgetUser becomes the one sanctioned
@@ -84,20 +88,32 @@ export async function chat(
           if (cur?.docMd) await saveLongDoc(h, '', cur.version, 'forget');
         })().catch(err => console.error('[convo] /forget long clear failed', err)),
       ]);
-      return { text: await voiceOutcome({ kind: 'confirmed', summary: 'you forgot everything you knew about them' }, chatId, chatContext.senderHandle), ...emptyExtras() };
+      const summary = isGroupHandle(h)
+        ? "this group's shared memory with you is reset — a fresh start for the whole chat (everyone's personal 1:1 memory is untouched)"
+        : 'you forgot everything you knew about them';
+      return { text: await voiceOutcome({ kind: 'confirmed', summary }, chatId, h), ...emptyExtras() };
     }
     return { text: await voiceOutcome({ kind: 'failed', summary: "couldn't figure out who they are to forget" }, chatId), ...emptyExtras() };
   }
 
   const history = await getConversation(chatId);
-  const handle = chatContext?.senderHandle;
-  if (handle) void ensureChatId(handle, chatId); // so the sweeper/poller can reach them
-  // Seed/retime the daily memory-reflection row (hourly-throttled no-op; this is the one place
-  // a real chatId is guaranteed). Fire-and-forget: a scheduling hiccup never touches the turn.
-  if (handle) void ensureReflexionDaily(handle, chatId);
+  // Two identities ride every turn: `sender` (the person texting — per-person facilities like
+  // Gmail, profiles, automations) and `handle` (WHOSE MEMORY this turn reads/writes). They are
+  // the same in a 1:1; in a GROUP chat the memory identity is the group's own fresh
+  // `group:<chatId>` pseudo-handle, so no member's personal memory ever loads into (or is
+  // written from) a group conversation.
+  const sender = chatContext?.senderHandle;
+  const handle = memoryHandle(chatContext, chatId);
+  if (handle && !isGroupHandle(handle)) {
+    // 1:1 only: prefs.chat_id is a proactive SEND target (email flags, sweeper) and the daily
+    // Reflexion row points its reads at this chat — a group turn must repoint neither, or the
+    // member's private email surfacing lands in the room and their nightly curation reads it.
+    void ensureChatId(handle, chatId); // so the sweeper/poller can reach them
+    void ensureReflexionDaily(handle, chatId);
+  }
   const [gmailConnected, gmailDeclined, contextBlock, agentTz] = handle
     ? await Promise.all([
-        getGmailToken(handle).then(Boolean),
+        sender ? getGmailToken(sender).then(Boolean) : Promise.resolve(false),
         getPreference<boolean>(handle, 'gmail_declined').then(v => v === true),
         buildContextBlock(handle),
         getPreference<string>(handle, 'agent_tz'),

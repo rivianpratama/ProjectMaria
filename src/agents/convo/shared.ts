@@ -16,6 +16,7 @@ import { latestShortTerm } from '../../db/repositories/memoryShort.js';
 import { validateDirective } from '../../memory/preferences.js';
 import { FACT_KEYS } from '../../memory/mediumTerm.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
+import { isGroupHandle } from '../../memory/identity.js';
 import { isDuplicateDelegation, getActiveOps, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
 import { needsGrounding, salvageHoldingText } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
@@ -609,17 +610,32 @@ export async function processConvoResult(args: {
     } else if (call.name === 'remove_member') {
       removeMember = String(input.handle);
     } else if (call.name === 'remember_user') {
-      const targetHandle = (input.handle as string) || chatContext?.senderHandle;
-      if (targetHandle) {
-        let nameChanged = false, factChanged = false;
-        if (input.name) nameChanged = await setUserName(targetHandle, String(input.name));
-        if (input.fact) factChanged = await addUserFact(targetHandle, String(input.fact));
-        if (nameChanged || factChanged) {
-          rememberedUser = {
-            name: nameChanged ? String(input.name) : undefined,
-            fact: factChanged ? String(input.fact) : undefined,
-            isForSender: !input.handle || input.handle === chatContext?.senderHandle,
-          };
+      // The MODEL picks the write target here — the one write key on a live turn that isn't
+      // bound to the sender. Unvalidated, that is a cross-user memory write: a hallucinated or
+      // context-scraped handle renames ANOTHER user in their own chats. Allow only the sender,
+      // or (group chats) a listed participant; anything else is dropped, never redirected —
+      // the model asserted whose info it is, and rerouting it to the sender would contaminate
+      // the sender's profile with someone else's fact instead.
+      const sender = chatContext?.senderHandle;
+      const requested = typeof input.handle === 'string' ? input.handle.trim() : '';
+      const allowed = !requested
+        || requested === sender
+        || (chatContext?.isGroupChat === true && (chatContext.participantNames ?? []).includes(requested));
+      if (!allowed) {
+        console.warn(`[convo] remember_user ignored: "${requested}" is not the sender or a participant of this chat (sender ${sender ?? 'unknown'})`);
+      } else {
+        const targetHandle = requested || sender;
+        if (targetHandle) {
+          let nameChanged = false, factChanged = false;
+          if (input.name) nameChanged = await setUserName(targetHandle, String(input.name));
+          if (input.fact) factChanged = await addUserFact(targetHandle, String(input.fact));
+          if (nameChanged || factChanged) {
+            rememberedUser = {
+              name: nameChanged ? String(input.name) : undefined,
+              fact: factChanged ? String(input.fact) : undefined,
+              isForSender: !requested || requested === sender,
+            };
+          }
         }
       }
     } else if (call.name === 'set_preference' && handle) {
@@ -796,15 +812,17 @@ export async function processConvoResult(args: {
         createdAt: Date.now(),
       };
       delegatedTask = mmTask;
-    } else if (call.name === 'update_memory' && chatContext?.senderHandle) {
+    } else if (call.name === 'update_memory' && handle) {
       // Silent memory-curation delegation. Deliberately NOT the delegatedTask slot: Reflexion
       // promises no follow-up message, so this can coexist with a research delegation in the
       // same turn. First update_memory wins; a duplicate in one reply is a no-op.
+      // Bound to the MEMORY handle: in a group chat Reflexion curates the group's shared
+      // identity (writes land under group:<chatId>), never a member's personal tiers.
       if (!reflexionTask) {
         reflexionTask = {
           id: randomUUID(),
           chatId,
-          agentHandle: chatContext.senderHandle,
+          agentHandle: handle,
           kind: 'memory_update',
           trigger: 'delegated',
           request: String(input.request ?? textToSend),
@@ -817,12 +835,13 @@ export async function processConvoResult(args: {
       gmailConsentUrl = await createConsentLink(chatContext.senderHandle, chatId, {
         kind: 'reply_in_chat', chatId, agentHandle: chatContext.senderHandle, request: textToSend,
       });
-    } else if (call.name === 'disconnect_gmail' && handle) {
+    } else if (call.name === 'disconnect_gmail' && chatContext?.senderHandle) {
       // Confirm-gated: only revoke when the model passes confirmed=true (set after the user
       // explicitly says yes). Either path sets a guaranteed confirmation line so the turn is
       // never silent if the model wrote no text of its own.
+      // Per-PERSON facility: always the sender's Gmail, never the group memory identity.
       if (input.confirmed === true) {
-        const { wasConnected } = await disconnectGmail(handle);
+        const { wasConnected } = await disconnectGmail(chatContext.senderHandle);
         disconnectConfirmation = wasConnected
           ? { kind: 'confirmed', summary: 'their gmail is now unlinked', nextStep: 'reassure them they can reconnect anytime' }
           : { kind: 'nothing_found', summary: "their gmail isn't connected right now" };
@@ -830,14 +849,17 @@ export async function processConvoResult(args: {
         // First ask: confirm before disconnecting (the model is told to ask, not act, here).
         disconnectConfirmation = { kind: 'confirmed', summary: 'you need them to confirm before you disconnect their gmail — ask if they’re sure, noting they’ll lose inbox flagging' };
       }
-    } else if (call.name === 'schedule_automation' && handle) {
-      const r = await handleScheduleAutomation(input, handle, chatId);
+    } else if (call.name === 'schedule_automation' && chatContext?.senderHandle) {
+      // Automations stay SENDER-owned even in groups: a group-owned needs_ops automation would
+      // run Ops under a pseudo-handle (no Gmail, consent link to nobody). The chatId on the row
+      // is still this chat, so a reminder scheduled from a group fires back into the group.
+      const r = await handleScheduleAutomation(input, chatContext.senderHandle, chatId);
       if (r.error) outcomeParts.push(r.error);
       else if (r.confirmation) scheduleConfirmation = r.confirmation;
-    } else if (call.name === 'list_automations' && handle) {
-      outcomeParts.push(await renderAutomationsList(handle));
-    } else if (call.name === 'cancel_automation' && handle) {
-      const note = await handleCancelAutomation(String(input.match ?? ''), handle);
+    } else if (call.name === 'list_automations' && chatContext?.senderHandle) {
+      outcomeParts.push(await renderAutomationsList(chatContext.senderHandle));
+    } else if (call.name === 'cancel_automation' && chatContext?.senderHandle) {
+      const note = await handleCancelAutomation(String(input.match ?? ''), chatContext.senderHandle);
       if (note) outcomeParts.push(note);
     } else if (call.name === 'cancel_research') {
       // Chat-scoped (works in groups, needs no handle) and synchronous — the in-flight map is the
@@ -999,7 +1021,11 @@ export async function processConvoResult(args: {
   // Refresh the durable memory dossier in the background (throttled; never blocks).
   // Reuse the already-loaded history plus this turn's messages instead of re-querying
   // the DB on the hot path (updateDossier only reads the last ~12 messages).
-  if (handle) {
+  // SKIPPED for group identities: the dossier prompt is single-person, and an automatic
+  // harvest of a multi-party thread is exactly the cross-user leak class this guards
+  // against — the group identity is tuned via explicit tools (set_preference, directives,
+  // update_memory) only, where every write is deliberate and attributable.
+  if (handle && !isGroupHandle(handle)) {
     const recent: StoredMessage[] = [...history];
     if (textToSend) recent.push({ role: 'user', content: textToSend, handle });
     if (cleanForRecord) recent.push({ role: 'assistant', content: cleanForRecord });

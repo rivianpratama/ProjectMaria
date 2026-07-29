@@ -8,6 +8,7 @@ process.env.TZ = 'UTC';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isQuietSinceLastDaily, lastUserMessageAt } from './client.js';
+import { scopeHistoryToUser } from '../../memory/transcript.js';
 import type { StoredMessage } from '../../db/types.js';
 
 const DAILY = 1_000_000; // the last-completed-daily anchor for these cases
@@ -60,4 +61,27 @@ test('RUN on an outbound-only day IF it also produced short-term (surfaced email
 test('first-ever pass (anchor 0): a real user message runs, pure silence skips', () => {
   assert.equal(isQuietSinceLastDaily({ history: [msg('user', 1)], lastDailyAt: 0, freshShortCount: 0 }), false);
   assert.equal(isQuietSinceLastDaily({ history: [], lastDailyAt: 0, freshShortCount: 0 }), true);
+});
+
+// ── Scoped quiet gate (cross-user isolation) ─────────────────────────────────
+// The runner scopes the window to the run's handle BEFORE the quiet check, so another
+// participant chatting in a shared/mis-bound thread is not "added material" for this user.
+
+test('another participant\'s fresh message does NOT wake the gate for this handle', () => {
+  const history = scopeHistoryToUser(
+    [{ role: 'user' as const, content: 'yo', at: after, handle: '+15550009999' }],
+    '+15550001111',
+  );
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 0 }), true);
+});
+
+test('the user\'s OWN fresh message still wakes the gate after scoping', () => {
+  const history = scopeHistoryToUser(
+    [
+      { role: 'user' as const, content: 'yo', at: after, handle: '+15550001111' },
+      { role: 'user' as const, content: 'hey', at: after + 1, handle: '+15550009999' },
+    ],
+    '+15550001111',
+  );
+  assert.equal(isQuietSinceLastDaily({ history, lastDailyAt: DAILY, freshShortCount: 0 }), false);
 });

@@ -12,6 +12,8 @@ import { getLongDoc, saveLongDoc } from '../db/repositories/memoryLong.js';
 import { loadMediumBundle } from './mediumTerm.js';
 import { PENDING_EMAIL_TTL_MS } from './shortTerm.js';
 import { renderUserMemory } from './wrappers.js';
+import { scopeHistoryToUser } from './transcript.js';
+import { isGroupHandle } from './identity.js';
 import type { StoredMessage, UserProfile } from '../db/types.js';
 
 // stripScopeSections now lives in userContext.ts (so the shared renderer can reuse it without a
@@ -161,7 +163,7 @@ export async function buildContextBlock(handle: string): Promise<string> {
   parts.push(renderUserMemory('convo', {
     profile, memory, medium, short: shortForWrapper,
     longDocMd: longDoc?.docMd ?? '',
-  }));
+  }, Date.now(), { audience: isGroupHandle(handle) ? 'group' : 'individual' }));
 
   return parts.join('\n\n');
 }
@@ -178,7 +180,22 @@ Keep the dossier under these headings, in this order, merging into them (create 
 
 NEVER record anything about the ASSISTANT's scope, capabilities, or what it can/can't do. Specifically, do NOT write "Scope", "Capabilities", "Out of scope", "in scope", "not my lane", "requires Gmail", "works best with an active deal", or any list of things the assistant does or refuses — the assistant's abilities are defined by its own instructions, NOT learned from conversations, and recording them here corrupts its behavior. Also skip ephemeral chatter and one-off questions. Real-estate DEAL data (a client's address, price, closing date) lives elsewhere — but a personal or business project of THEIRS (a flip they own, a side venture, an exam they're grinding for) is NOT deal data; it belongs in "## Their world". For sensitive ground (health, faith, family, money beyond the professional), keep only what they volunteered, phrased as they phrased it, and never infer or record the reason behind a habit or rule.
 
-Merge new facts into the existing dossier, dedupe, drop anything contradicted, and DELETE any pre-existing scope/capability/out-of-scope section you find. Keep it under ~400 words. Return ONLY the updated markdown, no preamble.`;
+Merge new facts into the existing dossier, dedupe, drop anything contradicted, and DELETE any pre-existing scope/capability/out-of-scope section you find. Keep it under ~400 words. Return ONLY the updated markdown, no preamble.
+
+ATTRIBUTION: the transcript contains ONLY this user's own messages (labeled "user (<their handle>):") plus the assistant's replies. The assistant may be addressing or quoting OTHER people — record ONLY facts, names, nicknames, and style signals the user stated in their own "user (…)" lines, never something harvested from an assistant line alone.`;
+
+/**
+ * Render the dossier updater's transcript from an ALREADY-SCOPED window: the user's own
+ * lines labeled with their handle, assistant lines labeled plainly. Exported for tests —
+ * this labeling (plus the ATTRIBUTION clause above) is what keeps another participant's
+ * "call me X" out of this user's dossier.
+ */
+export function buildDossierTranscript(handle: string, recent: StoredMessage[]): string {
+  return recent
+    .slice(-12)
+    .map(m => (m.role === 'user' ? `user (${m.handle ?? handle}): ${m.content}` : `assistant: ${m.content}`))
+    .join('\n');
+}
 
 /**
  * Refresh the durable dossier from recent conversation. Async + throttled; never
@@ -190,8 +207,13 @@ export async function updateDossier(handle: string, recent: StoredMessage[]): Pr
   lastUpdate.set(handle, now);
 
   try {
+    // Scope the window to THIS user before anything renders: in a thread that ever carried
+    // another participant, an unfiltered transcript would harvest their words (nickname,
+    // style) into this user's dossier. No user lines left → nothing to learn, skip the pass.
+    const scoped = scopeHistoryToUser(recent, handle);
+    if (!scoped.some(m => m.role === 'user')) return;
     const memory = await getMemory(handle);
-    const transcript = recent.slice(-12).map(m => `${m.role}: ${m.content}`).join('\n');
+    const transcript = buildDossierTranscript(handle, scoped);
     if (!transcript.trim()) return;
 
     const res = await callLLM({

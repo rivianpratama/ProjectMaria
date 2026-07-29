@@ -21,7 +21,7 @@ import { withChatLock } from './state/sendQueue.js';
 import { createMouth, type SpeakContent, type SpeakOpts, type SpeakResult } from './state/mouth.js';
 import { registerPendingInboundProvider } from './state/inboundGlance.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
-import { mergeBurst } from './state/burstMerge.js';
+import { mergeBurst, splitBurstBySender } from './state/burstMerge.js';
 import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
 import { stripTimestampMarker } from './pipeline/chatTime.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
@@ -215,30 +215,62 @@ async function processPendingChat(chatId: string) {
     // finally): from here to addMessage these texts exist nowhere else a voicer could see them.
     pending.inFlightBatch = messagesToProcess;
 
-    // Combine the queued burst into ONE agent turn. mergeBurst keeps the per-message ids + numbered
-    // manifest (older code discarded everything but the last id) so each outgoing bubble can thread
-    // back to the specific incoming message it answers.
-    const merged = mergeBurst(messagesToProcess);
+    // A turn has exactly ONE identity (`from` picks whose memory loads, whose Gmail Ops reads,
+    // whose profile the reply addresses), so a multi-sender group batch becomes one turn per
+    // CONSECUTIVE same-sender run, answered in arrival order. 1:1 chats and single-sender
+    // bursts are one run — identical to the old single-turn path.
+    const runs = splitBurstBySender(messagesToProcess);
+    if (runs.length > 1) console.log(`[main] Batch spans ${runs.length} sender runs — answering each in turn`);
 
-    console.log(`[main] Processing ${messagesToProcess.length} queued message${messagesToProcess.length === 1 ? '' : 's'} as one prompt`);
-    await processMessage(
-      pending.agentClient,
-      chatId,
-      merged.from,
-      merged.combinedText,
-      merged.lastMessageId,
-      merged.media,
-      merged.incomingEffect,
-      merged.incomingReplyTo,
-      merged.service,
-      merged.incomingMessageIds,
-      merged.manifest,
-      merged.earliestReceivedAt,
-      // Late-arrival fold: once the turn owns the chat mouth, it drains anything that queued while
-      // it waited and answers the full, latest burst. `batch` is inFlightBatch (same array) so the
-      // pending-inbound glance keeps seeing drained texts until this turn records them.
-      { batch: messagesToProcess, drain: () => pending.messages.splice(0) },
-    );
+    for (const run of runs) {
+      // Combine the run into ONE agent turn. mergeBurst keeps the per-message ids + numbered
+      // manifest (older code discarded everything but the last id) so each outgoing bubble can
+      // thread back to the specific incoming message it answers.
+      const merged = mergeBurst(run);
+      console.log(`[main] Processing ${run.length} queued message${run.length === 1 ? '' : 's'} as one prompt`);
+      try {
+        await processMessage(
+          pending.agentClient,
+          chatId,
+          merged.from,
+          merged.combinedText,
+          merged.lastMessageId,
+          merged.media,
+          merged.incomingEffect,
+          merged.incomingReplyTo,
+          merged.service,
+          merged.incomingMessageIds,
+          merged.manifest,
+          merged.earliestReceivedAt,
+          // Late-arrival fold: once the turn owns the chat mouth, it drains anything that queued
+          // while it waited and answers the full, latest burst. SAME-SENDER only: a late text from
+          // another sender stays queued and becomes its own next batch instead of riding along
+          // under this run's identity. Drained lates join `messagesToProcess` (= inFlightBatch) so
+          // the pending-inbound glance keeps seeing them until this turn records them.
+          {
+            batch: run,
+            drain: () => {
+              const late: PendingMessage[] = [];
+              for (let i = 0; i < pending.messages.length; ) {
+                if (pending.messages[i].from === merged.from) late.push(...pending.messages.splice(i, 1));
+                else i++;
+              }
+              if (late.length) messagesToProcess.push(...late);
+              return late;
+            },
+          },
+        );
+      } catch (error) {
+        console.error(`[main] Error processing run for ${merged.from} in chat ${chatId}:`, error);
+      } finally {
+        // This run's texts (including drained lates — same object identities) are recorded now:
+        // stop advertising them to the pending-inbound glance while later runs process.
+        for (const m of run) {
+          const i = messagesToProcess.indexOf(m);
+          if (i !== -1) messagesToProcess.splice(i, 1);
+        }
+      }
+    }
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
   } finally {
@@ -502,8 +534,9 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[main] Known user: ${senderProfile.name} (${senderProfile.facts.length} facts)`);
   }
 
-  // Determine if this is a group chat (more than 2 participants)
-  const isGroupChat = chatInfo.handles.length > 2;
+  // Group-chat detection: trust Linq's own flag when present; the participant-count heuristic
+  // is the fallback only (it misfires when one person appears twice, e.g. iMessage + SMS handles).
+  const isGroupChat = typeof chatInfo.is_group === 'boolean' ? chatInfo.is_group : chatInfo.handles.length > 2;
   const participantNames = chatInfo.handles.map(h => h.handle);
 
   // In group chats, check if agent should respond, react, or ignore
@@ -541,7 +574,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   // If the user tapped reply on an earlier message, resolve which of Maria's bubbles they meant
   // so the agent can answer in that context (null if it was their own message or older than TTL).
   // `let`: re-resolved if a late-drained message brings a different tapped-reply target.
-  let repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
+  let repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id, chatId)) ?? undefined : undefined;
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
@@ -574,7 +607,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       const remerged = mergeBurst(lateArrivals.batch);
       if ((remerged.incomingReplyTo?.message_id ?? null) !== (incomingReplyTo?.message_id ?? null)) {
         incomingReplyTo = remerged.incomingReplyTo;
-        repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id)) ?? undefined : undefined;
+        repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id, chatId)) ?? undefined : undefined;
       }
       text = remerged.combinedText;
       messageId = remerged.lastMessageId;
@@ -791,7 +824,19 @@ app.use(createOAuthRouter({
   sendFollowUp,
   runDeferredTask,
   onConnected: (handle, chatId) => {
-    void ensureChatId(handle, chatId);
+    // prefs.chat_id is a proactive SEND target (email flags, sweeper) — never bind it to a
+    // group chat, or this user's private email surfacing lands in the room. On a getChat
+    // failure we skip the bind (their next 1:1 turn sets it) rather than risk mis-binding.
+    void (async () => {
+      try {
+        const info = await getChat(chatId);
+        const group = typeof info.is_group === 'boolean' ? info.is_group : info.handles.length > 2;
+        if (!group) void ensureChatId(handle, chatId);
+        else console.log(`[oauth] not binding ${handle}'s proactive chat_id to group chat ${chatId}`);
+      } catch (err) {
+        console.warn(`[oauth] getChat failed — skipping chat_id bind for ${handle} (their next 1:1 turn binds it)`, err);
+      }
+    })();
     // Initialize the watermark (no backfill ping) and start the real-time push watch so new
     // mail instantly triggers the Judge. The watch's first historyId becomes the sync cursor.
     // Also index the recent inbox so deal facts/deadlines exist from the moment they connect

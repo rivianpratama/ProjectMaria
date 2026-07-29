@@ -335,3 +335,55 @@ test('discovery BANK/NOTICE examples carry personal color (projects, arcs, hard 
   assert.ok(out.includes('no showings sunday mornings'));
   assert.ok(out.includes('the project they keep mentioning'));
 });
+
+// ── Addressing fact view (medium facts merged under prefs-wins soak order) ────
+
+test('a medium-only address_as renders in the addressing header', () => {
+  const data = baseData({
+    memory: null,
+    medium: { directives: [], notes: [], facts: { address_as: 'Cap' } },
+  });
+  const out = renderUserMemory('convo', data, NOW);
+  assert.ok(out.includes('They asked to be addressed as: "Cap"'));
+  assert.ok(out.includes('call them "Cap"'));
+});
+
+test('prefs address_as wins over a medium fact during the soak window', () => {
+  const data = baseData({
+    memory: { handle: '+15550005555', dossierMd: '', prefs: { address_as: 'Chief' } },
+    medium: { directives: [], notes: [], facts: { address_as: 'Cap' } },
+  });
+  const out = renderUserMemory('convo', data, NOW);
+  assert.ok(out.includes('call them "Chief"'));
+  assert.ok(!out.includes('call them "Cap"'));
+});
+
+test('no address_as anywhere still falls back to the profile name rule', () => {
+  const out = renderUserMemory('convo', baseData(), NOW);
+  assert.ok(out.includes('use their name, "Rivian"'));
+});
+
+// ── Group audience (fresh shared identity, no personal fallbacks) ─────────────
+
+test('group audience: no "boss" fallback, by-name instruction, no discovery scaffold', () => {
+  const data = baseData({ profile: null });
+  const out = renderUserMemory('convo', data, NOW, { audience: 'group' });
+  assert.ok(!out.includes('"boss"'), 'no personal placeholder nickname for a room');
+  assert.ok(out.includes('GROUP chat with its own shared memory'));
+  assert.ok(out.includes('address each person by their name'));
+  assert.ok(!out.includes("What you don't know about them YET"), 'discovery tradecraft is 1:1-only');
+});
+
+test('group audience: a group-level address_as still wins for addressing the room', () => {
+  const data = baseData({
+    profile: null,
+    memory: { handle: 'group:chat-1', dossierMd: '', prefs: { address_as: 'the A-team' } },
+  });
+  const out = renderUserMemory('convo', data, NOW, { audience: 'group' });
+  assert.ok(out.includes('call them "the A-team"'));
+});
+
+test('individual audience output is unchanged by the audience option default', () => {
+  const data = baseData();
+  assert.equal(renderUserMemory('convo', data, NOW), renderUserMemory('convo', data, NOW, { audience: 'individual' }));
+});
