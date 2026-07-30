@@ -27,12 +27,16 @@ export function shouldFallback(err: unknown): boolean {
   // Statusless from here down: could be a network drop (retryable) or a client-side guard (not).
   if (isNonFallbackable(err)) return false;
 
-  // A cancelled request must not spawn a second billed call on the other provider. Both SDKs
-  // surface user aborts as named errors ('AbortError' / 'APIUserAbortError'), not statuses.
+  // A cancelled request must not spawn a second billed call on the other provider. Abort errors
+  // are shape-shifters: DOM aborts carry name 'AbortError', but Anthropic's APIUserAbortError never
+  // sets .name (runtime name is 'Error'), so match the constructor and the SDKs' fixed messages
+  // too. Belt only — callLLM's req.signal.aborted check is the authoritative guard.
   const name = (err as { name?: string })?.name ?? '';
-  if (name === 'AbortError' || name === 'APIUserAbortError') return false;
-
+  const ctor = (err as object)?.constructor?.name ?? '';
+  if (name === 'AbortError' || name === 'APIUserAbortError' || ctor === 'APIUserAbortError') return false;
   const message = String((err as Error)?.message ?? err);
+  if (/request was aborted|user aborted a request/i.test(message)) return false;
+
   if (CONFIG_GUARD_PATTERNS.some(p => p.test(message))) return false;
 
   // Network/connection errors (no status) are retryable.

@@ -48,6 +48,18 @@ export function toAnthropicContent(content: string | LlmContentBlock[]): Anthrop
 // continuations so a runaway can't loop. SDK 0.39 doesn't type these wire features — hence the casts.
 const MAX_PAUSE_CONTINUATIONS = 4;
 
+/** Restore inputs SDK 0.39's stream accumulator drops: it applies input_json_delta only to
+ *  'tool_use' blocks, so server-tool blocks (web_search's server_tool_use) end the stream with an
+ *  empty input. Patch them from our own raw-delta buffers, keyed by content-block index. Client
+ *  tool_use blocks are left to the SDK (its partial-JSON accumulation already handled them). */
+export function patchServerToolInputs(content: Array<{ type: string; input?: unknown }>, inputBufs: Map<number, string>): void {
+  for (const [index, buf] of inputBufs) {
+    const block = content[index];
+    if (!block || block.type === 'tool_use' || !buf) continue;
+    try { block.input = JSON.parse(buf); } catch { /* partial JSON — leave the SDK's snapshot */ }
+  }
+}
+
 async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const model = req.modelOverride || MODELS[req.role].anthropic;
   // toolsViaJson: tools travel inside the envelope schema + prompt docs, never as the native param
@@ -105,19 +117,35 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   // >10 min of generation (throws at >21,333 tokens) — with the 64k Ops ceiling that error fired on
   // EVERY call and, being statusless, silently rerouted the whole role to the OpenRouter fallback
   // lane (the July 24 incident). finalMessage() accumulates the stream back into a complete
-  // Message — content blocks, tool_use inputs, usage, stop_reason all arrive as before.
-  const create = (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => anthropic.messages.stream({
-    model,
-    max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
-    ...(sendTemp ? { temperature: temp } : {}),
-    ...(systemParam !== undefined ? { system: systemParam } : {}),
-    ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
-    ...(outputConfig ? { output_config: outputConfig } : {}),
-    ...(tools.length ? { tools } : {}),
-    messages,
-    // Document requests: one retry, not the SDK default two — each retry re-uploads the full
-    // base64 payload (megabytes) and re-bills the parse.
-  } as unknown as Anthropic.MessageStreamParams, { signal: req.signal, ...(hasDocument(req) ? { maxRetries: 1 } : {}) }).finalMessage();
+  // Message — content blocks, tool_use inputs, usage, stop_reason all arrive as before, EXCEPT
+  // server-tool inputs: SDK 0.39's accumulator predates server tools and only rebuilds
+  // input_json_delta for blocks of type 'tool_use', so a server_tool_use block (web_search) would
+  // come back with an empty input — and the pause_turn echo must be verbatim. We accumulate the
+  // raw deltas ourselves and patch the final message.
+  const create = async (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => {
+    const stream = anthropic.messages.stream({
+      model,
+      max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
+      ...(sendTemp ? { temperature: temp } : {}),
+      ...(systemParam !== undefined ? { system: systemParam } : {}),
+      ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
+      ...(outputConfig ? { output_config: outputConfig } : {}),
+      ...(tools.length ? { tools } : {}),
+      messages,
+      // Document requests: one retry, not the SDK default two — each retry re-uploads the full
+      // base64 payload (megabytes) and re-bills the parse.
+    } as unknown as Anthropic.MessageStreamParams, { signal: req.signal, ...(hasDocument(req) ? { maxRetries: 1 } : {}) });
+    const inputBufs = new Map<number, string>();
+    stream.on('streamEvent', (event: unknown) => {
+      const e = event as { type?: string; index?: number; delta?: { type?: string; partial_json?: string } };
+      if (e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta' && typeof e.index === 'number') {
+        inputBufs.set(e.index, (inputBufs.get(e.index) ?? '') + (e.delta.partial_json ?? ''));
+      }
+    });
+    const msg = await stream.finalMessage();
+    patchServerToolInputs(msg.content as Array<{ type: string; input?: unknown }>, inputBufs);
+    return msg;
+  };
 
   let resp: Awaited<ReturnType<typeof create>>;
   try {
@@ -288,6 +316,13 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   try {
     result = await runOn(primary, req);
   } catch (err) {
+    // The caller's own signal is the authoritative abort check — SDK abort errors are unreliable
+    // to sniff (Anthropic's APIUserAbortError never sets .name, so it reads as a generic Error).
+    // A cancelled call must never re-bill on the other lane.
+    if (req.signal?.aborted) {
+      recordLlmError(req, primary, err, start);
+      throw err;
+    }
     if (fallbackUsable && shouldFallback(err)) {
       console.warn(`[llm] ${primary} call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to ${fallback}`);
       // Make the lane switch visible: it shows in the orchestration graph and feeds
@@ -321,9 +356,9 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   if (req.toolsViaJson) {
     const envCalls = parseReply(result.text).toolCalls ?? [];
     if (envCalls.length) {
-      const seen = new Set(result.toolCalls.map(t => `${t.name} ${JSON.stringify(t.input)}`));
+      const seen = new Set(result.toolCalls.map(t => `${t.name} ${JSON.stringify(t.input)}`));
       for (const c of envCalls) {
-        const key = `${c.name} ${JSON.stringify(c.input)}`;
+        const key = `${c.name} ${JSON.stringify(c.input)}`;
         if (seen.has(key)) continue;
         seen.add(key);
         result.toolCalls.push({ name: c.name, input: c.input });

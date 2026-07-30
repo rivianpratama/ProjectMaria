@@ -47,6 +47,18 @@ test('aborted requests never fall back (a cancelled call must not bill twice)', 
   assert.equal(shouldFallback(sdkAbort), false);
 });
 
+test("Anthropic's APIUserAbortError is caught even though it never sets .name", () => {
+  // Mirrors @anthropic-ai/sdk 0.39: class APIUserAbortError extends APIError with message
+  // 'Request was aborted.' and NO this.name assignment — runtime name stays 'Error'.
+  class APIError extends Error {}
+  class APIUserAbortError extends APIError {
+    constructor() { super('Request was aborted.'); }
+  }
+  const err = new APIUserAbortError();
+  assert.equal(err.name, 'Error', 'precondition: the SDK error really does read as a generic Error');
+  assert.equal(shouldFallback(err), false);
+});
+
 test('nonFallbackable-marked errors fail loud (budget guards)', () => {
   const err = new Error('daily ops token budget exhausted') as Error & { nonFallbackable: boolean };
   err.nonFallbackable = true;
