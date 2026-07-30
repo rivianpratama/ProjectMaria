@@ -22,7 +22,8 @@ import { createMouth, type SpeakContent, type SpeakOpts, type SpeakResult } from
 import { registerPendingInboundProvider } from './state/inboundGlance.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
 import { mergeBurst, splitBurstBySender } from './state/burstMerge.js';
-import { resolveOutboundBubbles, stripReplyTag } from './state/replyThreading.js';
+import { resolveOutboundBubbles, resolveReactionTarget, stripReplyTag } from './state/replyThreading.js';
+import { noteSend, countSendsSince, lastSendAt } from './state/outboundLog.js';
 import { stripTimestampMarker } from './pipeline/chatTime.js';
 import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
@@ -95,8 +96,9 @@ interface PendingMessage {
   receivedAt: number;   // epoch ms this message was enqueued — used for reply-gap detection
 }
 
-// Reaction shape used by the Linq sendReaction call.
-type Reaction = { type: 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question' } | { type: 'custom'; emoji: string };
+// Reaction shape used by the Linq sendReaction call. `re` (optional) is the 1-based [msg N] index of a
+// burst message to tapback instead of the latest — resolved to an id via resolveReactionTarget.
+type Reaction = { type: 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question'; re?: number } | { type: 'custom'; emoji: string; re?: number };
 
 // Result returned by an agent's chat(). New orchestration fields (delegatedTask,
 // gmailConsentUrl) are optional so the legacy Deepseek agent still satisfies it.
@@ -145,10 +147,11 @@ registerPendingInboundProvider(chatId => {
   if (!p) return [];
   return [...(p.inFlightBatch ?? []), ...p.messages].map(m => m.text?.trim() ?? '').filter(Boolean);
 });
-// When Maria last sent a bubble to each chat (epoch ms). A reply is "gapped" — and so needs a native
-// quote to stay connected to the message it answers — when that message arrived BEFORE this time
-// (i.e. Maria has since sent other bubbles, e.g. a burst reply, that now sit between them in the UI).
-const lastAssistantSentAt = new Map<string, number>();
+// When Maria last sent a bubble to each chat, and how many she's sent since a given instant, both live
+// in state/outboundLog.ts now (noteSend / lastSendAt / countSendsSince). A reply is "gapped" — and so
+// needs a native quote to stay connected to the message it answers — when Maria has sent bubbles since
+// that message arrived (they now sit between them in the UI); the same log tells the prompt, per
+// message, how many sends landed after it was typed so a stale queued message isn't re-answered blind.
 // SINGLE source of truth for "is the user typing", with the time it was last set so a stale
 // 'started' (no matching 'stopped' — common on iMessage) self-expires. Lives outside PendingChat
 // so it also survives between batches (waitForUserQuiet reads it during sends).
@@ -416,9 +419,10 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
     // After the last bubble we intentionally don't, so the dots clear (= done).
     if (paced && !isLast) await startTyping(chatId);
   }
-  // Mark when Maria last spoke here, so a later message answered after these bubbles is treated as
-  // "gapped" and gets a quote to stay connected to it.
-  lastAssistantSentAt.set(chatId, Date.now());
+  // Log this send (ONE entry per delivery ≈ one assistant history row): so a later message answered
+  // after these bubbles is treated as "gapped" and gets a quote, and so a queued message that predates
+  // this send is flagged stale to the next turn's prompt (outboundLog.countSendsSince).
+  noteSend(chatId);
   if (opts.record !== false) await addMessage(chatId, 'assistant', prepared.map(p => p.text).join(' '));
 }
 
@@ -436,7 +440,7 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
 const speak = createMouth({
   sendBubbles,
   splitIntoBubbles,
-  lastSpokenAt: chatId => lastAssistantSentAt.get(chatId),
+  lastSpokenAt: chatId => lastSendAt(chatId),
   voiceTimeoutMs: Number(process.env.FOLLOWUP_VOICE_TIMEOUT_MS || 120_000),
   // The user sees "Maria is typing…" while a follow-up composes under the lock, not dead air.
   keepTypingAlive: withTypingKeptAlive,
@@ -504,7 +508,7 @@ async function runDeferredTask(task: DeferredTask): Promise<boolean> {
 // the turn fold in messages that arrive while it WAITS for the chat mouth (see the drain block
 // inside the critical section below); `batch` must be the same array the pending-inbound glance
 // reads (pending.inFlightBatch), so drained texts stay visible to out-of-band voicers.
-async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string }[] = [], earliestReceivedAt = 0, lateArrivals?: { batch: PendingMessage[]; drain: () => PendingMessage[] }) {
+async function processMessage(agentClient: AgentClient, chatId: string, from: string, text: string, messageId: string, media: IncomingMedia, incomingEffect?: MessageEffect, incomingReplyTo?: ReplyTo, service?: MessageService, incomingMessageIds: string[] = [], manifest: { text: string; handle: string; receivedAt: number }[] = [], earliestReceivedAt = 0, lateArrivals?: { batch: PendingMessage[]; drain: () => PendingMessage[] }) {
 
   const start = Date.now();
   console.log(`[main] Processing message from ${from}`);
@@ -619,6 +623,16 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       earliestReceivedAt = remerged.earliestReceivedAt;
     }
   }
+  // Per-message staleness, computed AFTER the drain so a folded-in late message is measured against the
+  // sends that actually preceded it: how many of Maria's bubbles landed after each text-bearing message
+  // arrived. arrivals[i].sendsAfterArrival > 0 ⇒ [msg i+1] was typed before bubbles it never saw, so the
+  // prompt tells the model to check whether those already answered it before re-answering (outboundLog).
+  const arrivals = manifest.map(m => ({
+    receivedAt: m.receivedAt,
+    sendsAfterArrival: m.receivedAt > 0 ? countSendsSince(chatId, m.receivedAt) : 0,
+  }));
+  const staleArrivals = arrivals.filter(a => a.sendsAfterArrival > 0).length;
+  if (staleArrivals) console.log(`[main] ${staleArrivals}/${arrivals.length} queued message(s) predate later sends`);
   const out = await agentClient.chat(chatId, text, media, {
     isGroupChat,
     participantNames,
@@ -632,14 +646,19 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     // On a burst (2+ text-bearing messages), hand the model the numbered manifest so it can tag
     // each bubble [[re:N]] with the message it answers. Omitted for a single message (no tagging).
     burstManifest: manifest.length > 1 ? manifest : undefined,
+    // Per-message arrival truth (aligned to burstManifest / [msg N]), so the prompt can flag a queued
+    // message Maria has already sent past as answering an older state of the thread.
+    arrivals,
   });
   turnOut = out;
   const { text: responseText, reaction, effect, renameChat, rememberedUser, generatedImage, groupChatIcon, removeMember, delegatedTask, gmailConsentUrl } = out;
   console.log(`[timing] agent: ${Date.now() - start}ms`);
   console.log(`[debug] responseText: ${responseText ? `"${responseText.substring(0, 50)}..."` : 'null'}, effect: ${effect ? JSON.stringify(effect) : 'null'}, renameChat: ${renameChat || 'null'}, generatedImage: ${generatedImage ? 'yes' : 'null'}, removeMember: ${removeMember || 'null'}`);
-  // Send reaction if agent wants to
+  // Send reaction if agent wants to. On a burst the model may target a specific [msg N] via `re` (e.g.
+  // tapback the one message a later send already answered); resolveReactionTarget maps it to that id,
+  // falling back to the latest message when there's no valid target.
   if (reaction) {
-    await sendReaction(messageId, reaction);
+    await sendReaction(resolveReactionTarget(reaction.re, incomingMessageIds, messageId), reaction);
     console.log(`[timing] reaction: ${Date.now() - start}ms`);
   }
 
@@ -684,7 +703,10 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   // the reply is "gapped" — Maria already sent bubbles after this message arrived (e.g. a burst reply
   // to earlier messages), so those now sit between it and this reply and a bare reply would look detached.
   const isBurst = incomingMessageIds.length > 1;
-  const gapped = earliestReceivedAt > 0 && (lastAssistantSentAt.get(chatId) ?? 0) > earliestReceivedAt;
+  // "Gapped" ⟺ Maria sent at least one bubble after the earliest message arrived. Equivalent to the old
+  // lastSend > earliestReceivedAt (sends are monotonic, so any-after ⟺ latest-after); the log hasn't
+  // moved since the pre-LLM read (Convo's own sends happen below, in sendBubbles).
+  const gapped = earliestReceivedAt > 0 && countSendsSince(chatId, earliestReceivedAt) > 0;
   const anchorFirstTo = (incomingReplyTo || gapped) ? { message_id: messageId } : undefined;
 
   if (finalText || generatedImage || groupChatIcon) {

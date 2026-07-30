@@ -38,6 +38,20 @@ export function parseReplyTag(segment: string): { index: number | null; text: st
   return { index: Number.isNaN(index) ? null : index, text: stripReplyTag(segment.slice(m[0].length)) };
 }
 
+/**
+ * Resolve a send_reaction `re` target (1-based [msg N] index within this turn's burst) to the Linq
+ * message id to tapback. Mirrors resolveOutboundBubbles' `idFor`: an absent, non-positive, or
+ * out-of-range index falls back to `fallbackId` (the latest message) — so a model slip degrades to
+ * exactly today's behavior (react to the latest message) rather than misfiring or throwing.
+ */
+export function resolveReactionTarget(re: number | undefined | null, incomingMessageIds: string[], fallbackId: string): string {
+  if (re != null && Number.isInteger(re) && re >= 1) {
+    const id = incomingMessageIds[re - 1];
+    if (id) return id;
+  }
+  return fallbackId;
+}
+
 export interface ResolveOpts {
   // True when the user sent 2+ text messages this turn (per-bubble [[re:N]] tags drive the quoting).
   isBurst: boolean;

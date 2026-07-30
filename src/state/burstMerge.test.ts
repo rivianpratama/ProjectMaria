@@ -18,9 +18,9 @@ test('preserves every text-bearing message id and numbers the manifest in order'
   ]);
   assert.deepEqual(r.incomingMessageIds, ['m1', 'm2', 'm3']); // the fix: no ids discarded
   assert.deepEqual(r.manifest, [
-    { text: 'pull comps on 412 maple', handle: '+15550001111' },
-    { text: 'and who owns it', handle: '+15550001111' },
-    { text: 'thanks', handle: '+15550001111' },
+    { text: 'pull comps on 412 maple', handle: '+15550001111', receivedAt: 0 },
+    { text: 'and who owns it', handle: '+15550001111', receivedAt: 0 },
+    { text: 'thanks', handle: '+15550001111', receivedAt: 0 },
   ]);
   assert.equal(r.combinedText, 'pull comps on 412 maple\n\nand who owns it\n\nthanks');
   assert.equal(r.lastMessageId, 'm3');
@@ -51,6 +51,25 @@ test('earliestReceivedAt is the min arrival time (or 0 when none are stamped)', 
   assert.equal(withTimes.earliestReceivedAt, 4000);
   const noTimes = mergeBurst([msg({ text: 'a', messageId: 'm1' })]);
   assert.equal(noTimes.earliestReceivedAt, 0);
+});
+
+test('manifest carries each message\'s own receivedAt (0 when unstamped), in order', () => {
+  const r = mergeBurst([
+    msg({ text: 'first', messageId: 'm1', receivedAt: 5000 }),
+    msg({ text: 'second', messageId: 'm2', receivedAt: 6000 }),
+    msg({ text: 'no stamp', messageId: 'm3' }),
+  ]);
+  assert.deepEqual(r.manifest.map(e => e.receivedAt), [5000, 6000, 0]);
+});
+
+test('drain re-merge (batch + late arrivals) keeps per-message receivedAt and updates earliest', () => {
+  const batch = [msg({ text: 'first', messageId: 'm1', receivedAt: 5000 })];
+  const late = [msg({ text: 'late one', messageId: 'm2', receivedAt: 8000 })];
+  // Mirrors index.ts drain: mergeBurst runs again over the combined array.
+  const r = mergeBurst([...batch, ...late]);
+  assert.deepEqual(r.incomingMessageIds, ['m1', 'm2']);
+  assert.deepEqual(r.manifest.map(e => e.receivedAt), [5000, 8000]);
+  assert.equal(r.earliestReceivedAt, 5000);
 });
 
 test('a text-less (media-only) message is excluded from the manifest/ids but its media survives', () => {

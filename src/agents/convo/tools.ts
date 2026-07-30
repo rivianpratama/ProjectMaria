@@ -2,12 +2,13 @@ import type { LlmToolDef } from '../../llm/types.js';
 
 export const REACTION_TOOL: LlmToolDef = {
   name: 'send_reaction',
-  description: "React to the user's latest message with a tapback or any emoji. Supplementary to a real answer — but when their message asks nothing and everything in it is already settled ground, a reaction ALONE (this tool + \"bubbles\":[]) is a complete, human reply. Never reaction-only when they actually asked something.",
+  description: "React to one of the user's messages with a tapback or any emoji. Defaults to their latest message; on a burst set `re` to tapback a specific numbered [msg N] instead. Supplementary to a real answer — but when a message asks nothing and everything in it is already settled ground, a reaction ALONE (this tool + \"bubbles\":[]) is a complete, human reply. Never reaction-only when they actually asked something still open.",
   inputSchema: {
     type: 'object',
     properties: {
       type: { type: 'string', enum: ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'custom'] },
       emoji: { type: 'string', description: 'Required when type is "custom".' },
+      re: { type: 'number', description: 'Only on a burst (their messages are numbered [msg N] this turn): the number of the specific message to react to. Omit to react to their latest message.' },
     },
     required: ['type'],
   },

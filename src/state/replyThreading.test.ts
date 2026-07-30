@@ -3,7 +3,7 @@ process.env.TZ = 'UTC';
 // Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/state/replyThreading.test.ts
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stripReplyTag, parseReplyTag, resolveOutboundBubbles } from './replyThreading.js';
+import { stripReplyTag, parseReplyTag, resolveOutboundBubbles, resolveReactionTarget } from './replyThreading.js';
 
 test('stripReplyTag: leaves clean text untouched and is idempotent', () => {
   assert.equal(stripReplyTag('comps land around $310k'), 'comps land around $310k');
@@ -86,4 +86,26 @@ test('resolveOutboundBubbles: own-line tag carries onto the next content bubble 
 test('resolveOutboundBubbles: duplicate tag index → both bubbles thread to that message', () => {
   const r = resolveOutboundBubbles(['[[re:2]] first part', '[[re:2]] second part'], ['m1', 'm2'], { isBurst: true });
   assert.deepEqual(r.targets, [{ message_id: 'm2' }, { message_id: 'm2' }]);
+});
+
+// ── resolveReactionTarget (react to a specific [msg N], else the latest) ───────
+
+test('resolveReactionTarget: a valid 1-based index maps to that message id', () => {
+  assert.equal(resolveReactionTarget(1, ['m1', 'm2', 'm3'], 'last'), 'm1');
+  assert.equal(resolveReactionTarget(2, ['m1', 'm2', 'm3'], 'last'), 'm2');
+  assert.equal(resolveReactionTarget(3, ['m1', 'm2', 'm3'], 'last'), 'm3');
+});
+
+test('resolveReactionTarget: absent / non-positive / out-of-range → fallback (today\'s behavior)', () => {
+  const ids = ['m1', 'm2'];
+  assert.equal(resolveReactionTarget(undefined, ids, 'last'), 'last');
+  assert.equal(resolveReactionTarget(null, ids, 'last'), 'last');
+  assert.equal(resolveReactionTarget(0, ids, 'last'), 'last');
+  assert.equal(resolveReactionTarget(-1, ids, 'last'), 'last');
+  assert.equal(resolveReactionTarget(3, ids, 'last'), 'last');   // past end
+  assert.equal(resolveReactionTarget(1.5, ids, 'last'), 'last'); // non-integer
+});
+
+test('resolveReactionTarget: empty id list always falls back', () => {
+  assert.equal(resolveReactionTarget(1, [], 'last'), 'last');
 });

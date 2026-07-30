@@ -153,11 +153,15 @@ export async function chat(
   if (chatContext?.isGroupChat) tools.push(RENAME_CHAT_TOOL, REMOVE_MEMBER_TOOL);
   if (gmailConnected) tools.push(DISCONNECT_GMAIL_TOOL);
 
+  // Label the current turn with when it actually ARRIVED, not lock-acquisition time — a message that
+  // queued behind the chat lock (while a follow-up delivered) would otherwise read as arriving after
+  // bubbles it actually preceded. arrivals[0] is the earliest text-bearing message (queue order). The
+  // DB record time is untouched (see addMessage above) so record order = lock order stays single-clock.
+  const arrivedAt = chatContext?.arrivals?.[0]?.receivedAt ?? 0;
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false),
-    // The current turn is timed too (it just arrived, so "now" is its wall-clock label). Text-only:
-    // Convo never ingests media natively — that's MM's job.
-    { role: 'user', timestamp: timestampLabel(Date.now()) || undefined, content: textToSend || '...' },
+    // Text-only: Convo never ingests media natively — that's MM's job.
+    { role: 'user', timestamp: timestampLabel(arrivedAt > 0 ? arrivedAt : Date.now()) || undefined, content: textToSend || '...' },
   ];
 
   // Synchronous read of what Ops is working on for this chat RIGHT NOW (in-memory, race-free).

@@ -5,7 +5,7 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderReplyOrder, handleCancelResearch, renderActiveOps } from './shared.js';
+import { renderReplyOrder, renderArrivalGap, buildSystemPrompt, handleCancelResearch, renderActiveOps, type ChatContext } from './shared.js';
 import { dateTimeInZone } from '../../pipeline/zonedTime.js';
 import { markOpsStart, markOpsDone, isOpsCancelled, getActiveOps, __resetOpsCoordination, type ActiveOps } from '../../state/opsCoordination.js';
 import type { StoredMessage } from '../../state/conversation.js';
@@ -57,6 +57,77 @@ test('a single trailing bubble reads as "one bubble" and survives a missing time
   const out = renderReplyOrder(history, 'ok', false);
   assert.match(out, /run of one bubble/);
   assert.ok(!out.includes('NaN'));
+});
+
+// ── renderArrivalGap (message OLDER than Maria's latest sends) ────────────────
+
+const gap = (sends: number, receivedAt = NOW - 5 * MIN) => [{ receivedAt, sendsAfterArrival: sends }];
+
+test('nothing stale (all sendsAfterArrival 0), empty, or undefined → no section', () => {
+  assert.equal(renderArrivalGap(gap(0), false), '');
+  assert.equal(renderArrivalGap([], false), '');
+  assert.equal(renderArrivalGap(undefined, false), '');
+});
+
+test('a tapped reply silences the gap section (explicit target wins)', () => {
+  assert.equal(renderArrivalGap(gap(2), true), '');
+});
+
+test('single stale message → BEFORE claim, send count, react license, closure + answer lines', () => {
+  const out = renderArrivalGap(gap(2), false, 'iMessage');
+  assert.match(out, /Timing note — their message is OLDER/);
+  assert.match(out, /typed BEFORE the last 2 messages you sent/);
+  assert.match(out, /already answers or moots it, do NOT answer it again/);
+  assert.match(out, /send_reaction/);
+  assert.match(out, /still stands unanswered, answer normally/);
+});
+
+test('singular count reads "1 message" (not "1 messages")', () => {
+  const out = renderArrivalGap(gap(1), false, 'iMessage');
+  assert.match(out, /the last 1 message you sent/);
+});
+
+test('SMS drops the reaction license for a brief-ack-or-silence one', () => {
+  const out = renderArrivalGap(gap(2), false, 'SMS');
+  assert.match(out, /Timing note/);
+  assert.ok(!out.includes('send_reaction'), 'no reaction tool on SMS');
+  assert.ok(!out.includes('tapback'), 'no tapback wording on SMS');
+  assert.match(out, /fold a brief ack into your reply only if it needs one, or let it pass silently/);
+});
+
+test('burst: names only the stale [msg N]s, and offers re-targeted reactions', () => {
+  // msg 1 & 2 predate later sends; msg 3 came after them (not stale).
+  const arrivals = [
+    { receivedAt: NOW - 6 * MIN, sendsAfterArrival: 2 },
+    { receivedAt: NOW - 6 * MIN, sendsAfterArrival: 1 },
+    { receivedAt: NOW - 1 * MIN, sendsAfterArrival: 0 },
+  ];
+  const out = renderArrivalGap(arrivals, false, 'iMessage');
+  assert.match(out, /\[msg 1\] and \[msg 2\] were typed BEFORE the last 2 messages/);
+  assert.ok(!out.includes('[msg 3]'), 'the non-stale message is not named');
+  assert.match(out, /set `re` to its number on send_reaction/);
+});
+
+// ── buildSystemPrompt: which order-read section shows ─────────────────────────
+
+const ctxWith = (over: Partial<ChatContext>): ChatContext => ({
+  isGroupChat: false, participantNames: [], chatName: null, service: 'iMessage', ...over,
+});
+
+test('gapped turn: the Timing-note section REPLACES the reply-order line', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({ arrivals: gap(2) }), false, false, '', [], undefined, undefined, mariaRun, 'ok', undefined,
+  );
+  assert.match(prompt, /## Timing note — their message is OLDER/);
+  assert.ok(!prompt.includes('## What their new message is landing on'), 'the (now-inverted) reply-order line is suppressed when gapped');
+});
+
+test('non-gapped turn: the ordinary reply-order line shows, no Timing note', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({ arrivals: gap(0) }), false, false, '', [], undefined, undefined, mariaRun, 'ok', undefined,
+  );
+  assert.match(prompt, /## What their new message is landing on/);
+  assert.ok(!prompt.includes('## Timing note'), 'no Timing note when nothing is stale');
 });
 
 // ── handleCancelResearch ─────────────────────────────────────────────────────

@@ -43,7 +43,9 @@ export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emph
 export type ReactionType = StandardReactionType | 'custom';
 export type MessageEffect = { type: 'screen' | 'bubble'; name: string };
 export type MessageService = 'iMessage' | 'SMS' | 'RCS';
-export type Reaction = { type: StandardReactionType } | { type: 'custom'; emoji: string };
+// `re` (optional) is the 1-based [msg N] index of the burst message to tapback instead of the latest —
+// index.ts resolves it to a Linq id via resolveReactionTarget, falling back to the latest message.
+export type Reaction = { type: StandardReactionType; re?: number } | { type: 'custom'; emoji: string; re?: number };
 
 export interface ChatContext {
   isGroupChat: boolean;
@@ -58,6 +60,11 @@ export interface ChatContext {
   // On a burst (2+ text messages this turn), the numbered messages so the model can tag each bubble
   // [[re:N]] with the one it answers. Undefined for a single message (no per-bubble tagging).
   burstManifest?: { text: string; handle: string }[];
+  // Arrival truth for this turn's text-bearing messages, aligned with burstManifest ([msg N] ↔
+  // arrivals[N-1]); length 1 for a single message. sendsAfterArrival > 0 means Maria sent message(s)
+  // AFTER that one was typed — it queued behind the chat lock and now answers an older state of the
+  // thread, so renderArrivalGap tells the model to check whether those sends already covered it.
+  arrivals?: { receivedAt: number; sendsAfterArrival: number }[];
 }
 
 export interface ImageInput { url: string; mimeType: string }
@@ -388,6 +395,67 @@ export function renderReplyOrder(history: StoredMessage[], incomingText: string,
   return lines.join('\n');
 }
 
+/** Coerce a send_reaction `re` arg (number or 1-2-digit string; 1..99) to a 1-based index, else
+ *  undefined. Mirrors coerceBubble's `re` rules (bubbleJson.ts) — the envelope schema flattens the arg
+ *  to a string, so a bare number often arrives as "2". resolveReactionTarget guards anything that slips. */
+export function coerceReactionIndex(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 99) return raw;
+  if (typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())) {
+    const n = parseInt(raw.trim(), 10);
+    if (n >= 1 && n <= 99) return n;
+  }
+  return undefined;
+}
+
+/**
+ * When one or more of this turn's messages was typed BEFORE bubbles Maria has since sent, the send
+ * order runs BACKWARD from the usual case: the message queued behind the chat lock (while an Ops ping
+ * or completion delivered) and now predates sends it never saw. Answering it fresh risks re-answering
+ * something already covered. This section states the true order and licenses standing down — react to
+ * the message, or say nothing — and it REPLACES renderReplyOrder for the turn, whose "arrived after
+ * your run of N bubbles" claim is the exact inverse here. Skipped on a tapped reply (explicit target
+ * wins). Returns '' when nothing this turn is stale. Exported for unit tests.
+ */
+export function renderArrivalGap(
+  arrivals: { receivedAt: number; sendsAfterArrival: number }[] | undefined,
+  hasTappedReply: boolean,
+  service?: MessageService,
+): string {
+  if (hasTappedReply || !arrivals?.length) return '';
+  const staleIdx = arrivals.map((a, i) => (a.sendsAfterArrival > 0 ? i : -1)).filter(i => i >= 0);
+  if (!staleIdx.length) return '';
+
+  const canReact = service !== 'SMS';
+  const isBurst = arrivals.length > 1;
+  // The oldest stale message sits behind the most sends; use that as the "last N" figure (an upper
+  // bound for the younger ones — the note is qualitative and tells the model to check per-message).
+  const maxSends = Math.max(...staleIdx.map(i => arrivals[i].sendsAfterArrival));
+  const nMsg = (n: number) => `${n} message${n === 1 ? '' : 's'}`;
+
+  const lines = ['## Timing note — their message is OLDER than your latest sends'];
+
+  if (isBurst) {
+    const nums = staleIdx.map(i => `[msg ${i + 1}]`);
+    const list = nums.length === 2 ? nums.join(' and ') : nums.join(', ');
+    const one = staleIdx.length === 1;
+    lines.push(`${list} ${one ? 'was' : 'were'} typed BEFORE the last ${nMsg(maxSends)} you sent — already waiting when those went out, so ${one ? 'it answers' : 'they answer'} the thread as it stood earlier, not those sends.`);
+  } else {
+    lines.push(`Their message was typed BEFORE the last ${nMsg(maxSends)} you sent — already waiting when those went out. It is not a reply to them; it answers the thread as it stood earlier.`);
+  }
+
+  lines.push('So before you answer it:');
+  if (canReact) {
+    lines.push('- If anything you\'ve sent since already answers or moots it, do NOT answer it again — react to that message instead (send_reaction), or add nothing for it.');
+    if (isBurst) lines.push('- To tapback a specific one, set `re` to its number on send_reaction.');
+  } else {
+    lines.push('- If anything you\'ve sent since already answers or moots it, do NOT answer it again — fold a brief ack into your reply only if it needs one, or let it pass silently.');
+  }
+  lines.push(`- A few-words ack closes the loop on what was on their screen THEN — one tiny beat${canReact ? ' or a tapback' : ''}, never new work.`);
+  lines.push('- Whatever still stands unanswered, answer normally — as of what they were asking then.');
+
+  return lines.join('\n');
+}
+
 /**
  * Build the front-line system prompt. Shared by Convo and Convo-MM so the group/burst/reply/platform/
  * time/Gmail sections never drift. `extraSection`, when given, is appended at the very end (Convo-MM
@@ -476,7 +544,7 @@ export function buildSystemPrompt(
     const lines = chatContext.burstManifest
       .map((m, i) => `[msg ${i + 1}] ${isGroup && m.handle ? `${m.handle}: ` : ''}${m.text}`)
       .join('\n');
-    dyn.push(`## They sent several texts this turn — quote the ones that need it\n${dataTag('incoming_messages', lines)}\n\nTo natively quote one of these, add a \`"re": N\` field to the bubble that picks it up, where N is that message's number. The app turns it into a quote of that message sitting above your bubble; N never appears in your text. Quote SPARINGLY, like a person does: set \`re\` on the bubble that picks up a specific message (especially when you switch between their questions, or when a bubble alone would be ambiguous about which one it answers), then leave the follow-up bubbles about it with no \`re\`. Don't tag every bubble — that's unnatural. If nothing's ambiguous, use no \`re\` at all. Never write the reference in words ("you asked about X") — the quote does that. Always lead the bubble with the thing itself.`);
+    dyn.push(`## They sent several texts this turn — quote the ones that need it\n${dataTag('incoming_messages', lines)}\n\nTo natively quote one of these, add a \`"re": N\` field to the bubble that picks it up, where N is that message's number. The app turns it into a quote of that message sitting above your bubble; N never appears in your text. Quote SPARINGLY, like a person does: set \`re\` on the bubble that picks up a specific message (especially when you switch between their questions, or when a bubble alone would be ambiguous about which one it answers), then leave the follow-up bubbles about it with no \`re\`. Don't tag every bubble — that's unnatural. If nothing's ambiguous, use no \`re\` at all. Never write the reference in words ("you asked about X") — the quote does that. Always lead the bubble with the thing itself.\nThe same numbers work for a reaction: set \`re\` on send_reaction to tapback one specific message of these (e.g. one that's already been answered) instead of their latest.`);
   }
 
   if (chatContext?.service) {
@@ -503,11 +571,17 @@ export function buildSystemPrompt(
   // Sits right after "Current time" so all the clock facts land together near the recency anchor.
   if (history) dyn.push(renderConversationTiming(history, now.getTime()));
 
-  // Message-order read: which of Maria's bubbles this turn's message is landing on. Tapped replies
-  // skip it (their explicit target wins, handled above).
+  // Message-order read: which of Maria's bubbles this turn's message is landing on. Two regimes: when a
+  // message was typed BEFORE Maria's latest sends (it queued behind the chat lock), the order runs
+  // BACKWARD, so renderArrivalGap REPLACES the reply-order line (whose "arrived after your run" claim is
+  // then inverted) and licenses standing down. Tapped replies skip both (their explicit target wins).
   if (history?.length && incomingText) {
-    const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText);
-    if (orderLine) dyn.push(orderLine);
+    const gapLine = renderArrivalGap(chatContext?.arrivals, !!chatContext?.repliedToText, chatContext?.service);
+    if (gapLine) dyn.push(gapLine);
+    else {
+      const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText);
+      if (orderLine) dyn.push(orderLine);
+    }
   }
 
   if (extraSection) dyn.push(extraSection);
@@ -647,8 +721,9 @@ export async function processConvoResult(args: {
   for (const call of res.toolCalls) {
     const input = call.input;
     if (call.name === 'send_reaction') {
-      if (input.type === 'custom' && input.emoji) reaction = { type: 'custom', emoji: String(input.emoji) };
-      else if (input.type !== 'custom') reaction = { type: input.type as StandardReactionType };
+      const re = coerceReactionIndex(input.re);
+      if (input.type === 'custom' && input.emoji) reaction = { type: 'custom', emoji: String(input.emoji), ...(re != null ? { re } : {}) };
+      else if (input.type !== 'custom') reaction = { type: input.type as StandardReactionType, ...(re != null ? { re } : {}) };
     } else if (call.name === 'send_effect') {
       effect = { type: input.effect_type as 'screen' | 'bubble', name: String(input.effect) };
     } else if (call.name === 'rename_group_chat') {

@@ -25,7 +25,10 @@ export interface MergedBurst {
   combinedText: string;
   // The text-bearing messages, in order, as the model is shown them ([msg 1], [msg 2] …). `handle` is
   // carried so a group chat can label who sent which; the prompt decides whether to render it.
-  manifest: { text: string; handle: string }[];
+  // `receivedAt` is that message's own arrival time (0 when unstamped) so the turn can tell, per
+  // message, how many of Maria's sends landed AFTER it was typed (a message queued behind the chat
+  // lock while a follow-up delivered predates bubbles it never saw). See state/outboundLog.ts.
+  manifest: { text: string; handle: string; receivedAt: number }[];
   // LINQ ids of the same text-bearing messages, in the same order — index i ↔ manifest[i] ↔ tag N=i+1.
   incomingMessageIds: string[];
   incomingReplyTo?: ReplyTo;
@@ -62,7 +65,7 @@ export function mergeBurst(messages: BurstInputMessage[]): MergedBurst {
   const receivedTimes = messages.map(m => m.receivedAt).filter((t): t is number => typeof t === 'number');
   return {
     combinedText: messages.map(m => m.text).filter(Boolean).join('\n\n'),
-    manifest: withText.map(m => ({ text: m.text.trim(), handle: m.from })),
+    manifest: withText.map(m => ({ text: m.text.trim(), handle: m.from, receivedAt: m.receivedAt ?? 0 })),
     incomingMessageIds: withText.map(m => m.messageId),
     // Only ONE reply-target / effect can survive a combined burst — take the EARLIEST non-null so a
     // thread-reply or effect on the FIRST burst message isn't silently lost (unchanged behavior).
