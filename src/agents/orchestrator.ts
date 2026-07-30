@@ -441,16 +441,20 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // BEFORE the escalation leg starts — otherwise two Ops loops on the same task.id would run tools
     // concurrently for minutes. Combined with the user-cancel signal so cancel_research still reaches it.
     const primaryAbort = new AbortController();
+    // Keep the promise: on timeout we must WAIT for the aborted leg to actually settle before the
+    // escalation starts, or the two legs bill tools + LLM steps concurrently (July 24: ops:step5
+    // landed after ops-esc:step0-2 had already run).
+    const primaryRun = runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, primaryAbort.signal), sink);
     try {
-      result = await withDeadline(
-        runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, primaryAbort.signal), sink),
-        OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`,
-      );
+      result = await withDeadline(primaryRun, OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
     } catch (err) {
       // Only a deadline becomes a triageable synthetic result; a genuine throw goes to the outer catch.
       if (!(err instanceof DeadlineError)) throw err;
       timedOut = true;
       primaryAbort.abort(); // stop the abandoned loop so it doesn't keep hitting tools alongside the escalation
+      // The signal reaches the SDKs, so the in-flight request aborts in milliseconds — the race is
+      // only a bound against a pathological hang (e.g. a tool that ignores aborts).
+      await Promise.race([primaryRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
       // Snapshot the sink NOW (deep-copy the arrays): the abandoned run may still mutate them in place.
       const snap: OpsDebrief | undefined = sink.debrief
         ? { ...sink.debrief, toolsRun: [...sink.debrief.toolsRun], corpus: [...sink.debrief.corpus], endedAt: Date.now(), failure: { cause: 'timeout' } }

@@ -272,7 +272,10 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
         return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' });
       }
       debrief.steps = step + 1;
-      const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
+      // signal reaches the SDK: an orchestrator timeout aborts the in-flight HTTP request itself,
+      // not just this loop at the next step check — an Ops call can run for minutes, and July 24
+      // showed an abandoned leg billing a full extra step alongside the escalation.
+      const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
 
       if (res.toolCalls.length === 0) {
         // One-time completeness nudge: a cross-deal question answered without enumerating first is
@@ -328,9 +331,15 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       });
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
-    const final = await callLLM({ role, system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:final` } });
+    const final = await callLLM({ role, system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:final` } });
     return await finalize(final.text);
   } catch (err) {
+    // An aborted in-flight call is the timeout/cancel path, not a provider failure — triage must
+    // not read it as llm_error (which would escalate the very run that was just cancelled).
+    if (signal?.aborted) {
+      debrief.failure = { cause: 'cancelled' };
+      return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' });
+    }
     console.error('[ops] runTask failed', err);
     debrief.failure = { cause: 'llm_error', detail: String((err as Error)?.message ?? err).slice(0, 300) };
     return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that' });
