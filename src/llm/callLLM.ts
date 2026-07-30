@@ -9,6 +9,7 @@ import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import { shouldFallback } from './fallbackPolicy.js';
+import { checkCallBudgets } from './budget.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
 
 const anthropic = new Anthropic();
@@ -260,6 +261,15 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   const start = Date.now();
   const primary: LlmProvider = req.providerOverride ?? PROVIDERS[req.role];
   const fallback: LlmProvider = primary === 'openrouter' ? 'anthropic' : 'openrouter';
+  // Budget gates run BEFORE any provider dispatch. BudgetExceededError is nonFallbackable (see
+  // fallbackPolicy) — a tripped breaker must fail loud, never re-bill on the other lane. Recorded
+  // like any failed call so the trip is visible in traces + the ledger.
+  try {
+    await checkCallBudgets(req);
+  } catch (err) {
+    recordLlmError(req, primary, err, start);
+    throw err;
+  }
   // Cross-provider fallback would re-parse any PDF with the OTHER provider's engine (Anthropic
   // native vision vs OpenRouter's file-parser/OCR). Contract extraction persists the parsed facts
   // (deadlines/parties), so a silent engine swap on a transient blip could write subtly-wrong deal

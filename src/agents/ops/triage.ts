@@ -46,6 +46,7 @@ export function detectCause(result: OpsResult, timedOut: boolean): OpsFailureCau
   const fail = result.debrief?.failure?.cause;
   if (fail === 'fidelity_suppressed') return 'fidelity_suppressed';
   if (fail === 'tool_errors') return 'tool_errors';
+  if (fail === 'budget') return 'budget'; // must NOT read as llm_error (llm_error escalates)
   if (result.status === 'rate_limited') return 'rate_limited';
   if (result.status === 'error') return 'llm_error';
   return 'empty_miss'; // status ok but classified as a miss, and not a fidelity suppression
@@ -64,6 +65,10 @@ export function decide(cause: OpsFailureCause, task: OpsTask): TriageDecision {
     case 'needs_auth':   // user must connect Gmail — the auth moment handles it, no model fixes it
     case 'cancelled':    // user asked for silence
       return d('none');
+    case 'budget':
+      // Token budget exhausted. Escalating would run a SECOND full loop on the max-effort model —
+      // the kill switch lighting a bigger fire. Soft "couldn't get that", no retry.
+      return d('give_up');
     case 'timeout':
     case 'llm_error':
     case 'rate_limited':

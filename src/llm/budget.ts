@@ -1,0 +1,125 @@
+import { getLlmRoleStats } from '../db/repositories/tokenUsage.js';
+import type { LlmRequest, LlmResult } from './types.js';
+
+// Token budget guards — the circuit breakers the July 24 incident lacked. Three layers:
+//   (a) per-call:  refuse to SEND a request whose text alone is implausibly large
+//   (b) per-task:  the Ops loop stops researching once a task has billed enough
+//   (c) per-day:   a role-level kill switch backed by the token_usage ledger
+// All layers are env-tuned and default to generous values (or off) so behavior only changes at
+// pathological sizes. A tripped guard throws BudgetExceededError with nonFallbackable set — the
+// fallback policy fails it LOUD instead of re-billing the other provider.
+
+export class BudgetExceededError extends Error {
+  readonly nonFallbackable = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'BudgetExceededError';
+  }
+}
+
+// ── (a) per-call estimated input ceiling ───────────────────────────────────
+
+/** Estimated input tokens above which a single request is refused (default 150k ≈ 600k chars). */
+export const LLM_MAX_INPUT_TOKENS_EST = Number(process.env.LLM_MAX_INPUT_TOKENS_EST || 150_000);
+
+/**
+ * chars/4 over the TEXT content only (system + string messages + text blocks). Media/document
+ * base64 is deliberately exempt: base64 length wildly overestimates billed tokens for a parsed
+ * PDF, and that lane is bounded by its own byte caps (attachments.ts / contracts.ts) instead.
+ */
+export function estimateInputTokens(req: LlmRequest): number {
+  let chars = req.system?.length ?? 0;
+  for (const m of req.messages) {
+    if (typeof m.content === 'string') chars += m.content.length;
+    else for (const b of m.content) chars += b.type === 'text' ? b.text.length : 0;
+  }
+  return Math.ceil(chars / 4);
+}
+
+// ── (b) per-task cumulative billed-token budget ─────────────────────────────
+
+/** Billed tokens (input+output, incl. cache) an Ops task may spend before it must wrap up. */
+export const OPS_TASK_TOKEN_BUDGET = Number(process.env.OPS_TASK_TOKEN_BUDGET || 750_000);
+
+/** Accumulates ACTUAL billed usage across a task's calls — the ground truth the per-call estimate
+ *  can't see (server-side web search bills fetched pages as prompt tokens; July 24's 4.23M). */
+export class TaskBudget {
+  private spent = 0;
+  constructor(private readonly maxTokens = OPS_TASK_TOKEN_BUDGET) {}
+  add(usage?: LlmResult['usage']): void {
+    if (!usage) return;
+    this.spent += usage.inputTokens + usage.outputTokens
+      + usage.cacheReadInputTokens + usage.cacheCreationInputTokens;
+  }
+  exceeded(): boolean { return this.spent >= this.maxTokens; }
+  spentTokens(): number { return this.spent; }
+}
+
+// ── (c) daily per-role kill switch ──────────────────────────────────────────
+
+/** Daily billed-token cap for the ops+ops_escalation roles combined. 0 = off. */
+export const OPS_DAILY_TOKEN_CAP = Number(process.env.OPS_DAILY_TOKEN_CAP || 0);
+/** Daily billed-token cap across ALL roles. 0 = off. */
+export const LLM_DAILY_TOKEN_CAP = Number(process.env.LLM_DAILY_TOKEN_CAP || 0);
+
+const STATS_CACHE_MS = 5 * 60_000;
+const OPS_ROLES = new Set(['ops', 'ops_escalation']);
+
+interface DailySpend { ops: number; total: number; fetchedAt: number; dayKey: string }
+let cache: DailySpend | null = null;
+let warnedDayKey: string | null = null;
+
+function utcDayKey(now: number): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+async function fetchDailySpend(now: number, fetchStats: typeof getLlmRoleStats): Promise<DailySpend> {
+  const midnight = Date.parse(`${utcDayKey(now)}T00:00:00Z`);
+  const stats = await fetchStats(midnight).catch(() => []);
+  let ops = 0;
+  let total = 0;
+  for (const s of stats) {
+    total += s.totalTokens;
+    if (OPS_ROLES.has(s.role)) ops += s.totalTokens;
+  }
+  return { ops, total, fetchedAt: now, dayKey: utcDayKey(now) };
+}
+
+/** Test seam: reset the 5-minute cache between cases. */
+export function resetDailySpendCache(): void { cache = null; warnedDayKey = null; }
+
+/**
+ * Throws BudgetExceededError when the role's day is spent. Ledger reads are cached 5 minutes, so
+ * the cap can overshoot by one cache window — it's a smoke alarm, not an invoice. Fails OPEN
+ * (no ledger → no data → no trip): availability over enforcement for a guard that defaults off.
+ */
+export async function checkDailyBudget(
+  role: string,
+  deps: { now?: () => number; fetchStats?: typeof getLlmRoleStats } = {},
+): Promise<void> {
+  if (!OPS_DAILY_TOKEN_CAP && !LLM_DAILY_TOKEN_CAP) return;
+  const now = deps.now?.() ?? Date.now();
+  if (!cache || now - cache.fetchedAt > STATS_CACHE_MS || cache.dayKey !== utcDayKey(now)) {
+    cache = await fetchDailySpend(now, deps.fetchStats ?? getLlmRoleStats);
+  }
+  const nearing = (spent: number, cap: number) => cap > 0 && spent >= cap * 0.8 && spent < cap;
+  if ((nearing(cache.ops, OPS_DAILY_TOKEN_CAP) || nearing(cache.total, LLM_DAILY_TOKEN_CAP)) && warnedDayKey !== cache.dayKey) {
+    warnedDayKey = cache.dayKey;
+    console.warn(`[budget] daily token spend at 80%+ of cap (ops=${cache.ops}/${OPS_DAILY_TOKEN_CAP || '∞'}, total=${cache.total}/${LLM_DAILY_TOKEN_CAP || '∞'})`);
+  }
+  if (LLM_DAILY_TOKEN_CAP > 0 && cache.total >= LLM_DAILY_TOKEN_CAP) {
+    throw new BudgetExceededError(`daily global token cap exhausted (${cache.total}/${LLM_DAILY_TOKEN_CAP})`);
+  }
+  if (OPS_DAILY_TOKEN_CAP > 0 && OPS_ROLES.has(role) && cache.ops >= OPS_DAILY_TOKEN_CAP) {
+    throw new BudgetExceededError(`daily ops token cap exhausted (${cache.ops}/${OPS_DAILY_TOKEN_CAP})`);
+  }
+}
+
+/** The per-call gate callLLM runs before dispatching any request. */
+export async function checkCallBudgets(req: LlmRequest): Promise<void> {
+  const est = estimateInputTokens(req);
+  if (est > LLM_MAX_INPUT_TOKENS_EST) {
+    throw new BudgetExceededError(`estimated input ${est} tokens exceeds per-call ceiling ${LLM_MAX_INPUT_TOKENS_EST} (role ${req.role})`);
+  }
+  await checkDailyBudget(req.role);
+}

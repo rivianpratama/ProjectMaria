@@ -109,7 +109,8 @@ export type OpsFailureCause =
   | 'empty_miss'           // finished clean but found nothing usable
   | 'tool_errors'          // most tool calls came back error-shaped
   | 'needs_auth'           // Gmail not connected — user action, never escalate
-  | 'cancelled';           // user killed the run
+  | 'cancelled'            // user killed the run
+  | 'budget';              // token budget exhausted — escalating would light a bigger fire
 
 /** One tool call the run made, for the escalation debrief's "what was already tried" ledger. */
 export interface OpsToolRun {

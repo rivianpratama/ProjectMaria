@@ -3,6 +3,7 @@ import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, flattenChatMedia, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
 import { capToolEntry, capMessagesChars } from './capTool.js';
+import { TaskBudget, BudgetExceededError } from '../../llm/budget.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { describeAge } from '../convo/mediaRecall.js';
@@ -209,6 +210,12 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // media_analysis rows are seeded on the same rationale — they ARE prior tool-derived results.
   const toolCorpus: string[] = [...(seedCorpus ?? []), ...mediaAnalysis.map(e => `PRIOR MEDIA ANALYSIS:\n${e.content}`)];
   const softGround = [task.request, task.addressHint, task.dealHint].filter(Boolean).join('\n');
+  // Cumulative billed-token budget for THIS task (actual provider usage, so it sees server-side
+  // web-search billing the per-call estimate can't). Exhaustion stops researching and wraps up
+  // with what's in hand; the flag keeps a resulting miss out of the escalation path (triage maps
+  // 'budget' to give_up — a second max-effort loop is the one thing a tripped breaker must not buy).
+  const budget = new TaskBudget();
+  let budgetExhausted = false;
   const finalize = async (text: string | null): Promise<OpsResult> => {
     const g = await groundOrDowngrade(text ?? 'no result', toolCorpus.join('\n\n'), softGround, {
       // Enforcement follows the KIND (corpus-grounded kinds) plus explicit forceGrounding — NOT the
@@ -240,7 +247,8 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       debrief.failure = { cause: 'fidelity_suppressed', ungrounded, withheldSummary: text ?? undefined };
     } else if (isMiss) {
       const failed = debrief.toolsRun.filter(t => !t.ok).length;
-      debrief.failure = failed > 0 && failed > debrief.toolsRun.length / 2 ? { cause: 'tool_errors' } : { cause: 'empty_miss' };
+      debrief.failure = budgetExhausted ? { cause: 'budget' }
+        : failed > 0 && failed > debrief.toolsRun.length / 2 ? { cause: 'tool_errors' } : { cause: 'empty_miss' };
     }
     return done({ taskId: task.id, kind: task.kind, status: 'ok', summary: g.summary });
   };
@@ -272,11 +280,21 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
         debrief.failure = { cause: 'cancelled' };
         return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' });
       }
+      // Budget check between steps: stop researching and drop to the best-effort summary below.
+      if (budget.exceeded()) {
+        budgetExhausted = true;
+        record({
+          type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          label: `${tracePrefix}:budget-exhausted`, detail: { spentTokens: budget.spentTokens(), step },
+        });
+        break;
+      }
       debrief.steps = step + 1;
       // signal reaches the SDK: an orchestrator timeout aborts the in-flight HTTP request itself,
       // not just this loop at the next step check — an Ops call can run for minutes, and July 24
       // showed an abandoned leg billing a full extra step alongside the escalation.
       const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
+      budget.add(res.usage);
 
       if (res.toolCalls.length === 0) {
         // One-time completeness nudge: a cross-deal question answered without enumerating first is
@@ -351,6 +369,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
     if (signal?.aborted) {
       debrief.failure = { cause: 'cancelled' };
       return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'cancelled' });
+    }
+    // Daily kill switch tripped mid-run (thrown by callLLM's budget gate): degrade, never escalate.
+    if (err instanceof BudgetExceededError) {
+      debrief.failure = { cause: 'budget' };
+      return done({ taskId: task.id, kind: task.kind, status: 'error', summary: 'research is unavailable right now' });
     }
     console.error('[ops] runTask failed', err);
     debrief.failure = { cause: 'llm_error', detail: String((err as Error)?.message ?? err).slice(0, 300) };
