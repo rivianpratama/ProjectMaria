@@ -80,6 +80,20 @@ export interface IndexOutcome {
 // miss it and both pay for extraction. First caller claims the key; the second skips as deduped.
 const inFlightExtractions = new Set<string>();
 
+// Live-path extraction ceiling. The push/backstop indexer is fire-and-forget with NO caller budget
+// (only the backfill passes one), so a storm of contract-looking PDFs could buy an unbounded number
+// of ops-model parses in a day. Rolling UTC-day counter; over the cap → anchor-only ('budget' skip).
+const EMAIL_EXTRACT_DAILY_CAP = Number(process.env.EMAIL_EXTRACT_DAILY_CAP || 40);
+let extractDay = '';
+let extractCount = 0;
+function takeDailyExtraction(): boolean {
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== extractDay) { extractDay = day; extractCount = 0; }
+  if (extractCount >= EMAIL_EXTRACT_DAILY_CAP) return false;
+  extractCount++;
+  return true;
+}
+
 /**
  * Index one email into the deal store. Fire-and-forget safe (never throws to the caller).
  * @param chatId the agent's chat, so a newly-created deal row can carry it (for reminders).
@@ -119,7 +133,10 @@ export async function indexEmailIntoIndex(
     let facts: ContractFacts | null = cached ?? null;
     let claimed = false;
     if (!facts) {
-      if (opts.budget && opts.budget.extractions <= 0) {
+      // Callers with an explicit budget (backfill) spend that; the budget-less live path spends
+      // the module's rolling daily cap instead.
+      const outOfBudget = opts.budget ? opts.budget.extractions <= 0 : !takeDailyExtraction();
+      if (outOfBudget) {
         // Out of extraction budget — anchor the deal from the subject/body address if we can.
         const addr = firstAddress(email.subject) || firstAddress(email.bodyText);
         if (addr) { const dealId = await resolveOrCreateDeal(handle, chatId, addr); await updateDeal(dealId, { lastGmailActivityAt: activityIso }); return { dealId, extracted: false, skipped: 'budget' }; }

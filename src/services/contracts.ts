@@ -11,7 +11,10 @@ import { createAutomation, rearmDeadlineReminder, retireDeadlineReminder } from 
 import { dateTimeInZone } from '../pipeline/zonedTime.js';
 import type { DeadlineKind } from '../db/types.js';
 
-const MAX_PDF_BYTES = 30 * 1024 * 1024; // headroom under Anthropic's 32MB request cap
+// 8MB covers real contracts (a 200-page scan). The old 30MB value was sized to Anthropic's request
+// cap with no thought to token cost: a 30MB PDF is ~40MB of base64 and a multi-million-token parse
+// on whatever model the ops role points at, per email, from a fire-and-forget indexer path.
+const MAX_PDF_BYTES = Number(process.env.CONTRACT_MAX_PDF_BYTES || 8 * 1024 * 1024);
 
 export interface ContractFacts {
   property_address: string | null;
@@ -139,6 +142,9 @@ export async function extractContractFacts(args: {
           { type: 'text', text: EXTRACTION_PROMPT },
         ],
       }],
+      // Untagged, these calls were unattributable in the token_usage ledger (the July 24 forensics
+      // found 7 mystery ops-role rows with no label/handle — this path).
+      trace: { handle: args.handle, label: 'contracts:extract' },
     });
     const facts = parseFacts(res.text);
     if (!facts) return { status: 'error', facts: null, warning: 'model returned unparseable output' };

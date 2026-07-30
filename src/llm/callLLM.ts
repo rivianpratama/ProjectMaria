@@ -115,7 +115,9 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     ...(outputConfig ? { output_config: outputConfig } : {}),
     ...(tools.length ? { tools } : {}),
     messages,
-  } as unknown as Anthropic.MessageStreamParams, { signal: req.signal }).finalMessage();
+    // Document requests: one retry, not the SDK default two — each retry re-uploads the full
+    // base64 payload (megabytes) and re-bills the parse.
+  } as unknown as Anthropic.MessageStreamParams, { signal: req.signal, ...(hasDocument(req) ? { maxRetries: 1 } : {}) }).finalMessage();
 
   let resp: Awaited<ReturnType<typeof create>>;
   try {
@@ -196,7 +198,8 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   const model = params.model;
 
   // signal: cancel the in-flight HTTP request, not just the loop around it (see LlmRequest.signal).
-  const resp = await openrouter.chat.completions.create(params, { signal: req.signal });
+  // Document requests get one retry, not the default two — a retry re-uploads the full base64 body.
+  const resp = await openrouter.chat.completions.create(params, { signal: req.signal, ...(hasDocument(req) ? { maxRetries: 1 } : {}) });
 
   const choice = resp.choices[0];
   // Reasoning starvation: the whole max_tokens budget went to chain-of-thought and the reply carries

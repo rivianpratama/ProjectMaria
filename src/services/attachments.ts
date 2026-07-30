@@ -17,7 +17,9 @@ import { fetchVerified, type LostReason } from './linqMedia.js';
 import type { LlmContentBlock, LlmRole } from '../llm/types.js';
 import type { ExtractedMedia } from '../webhook/types.js';
 
-const MAX_DOC_BYTES = 30 * 1024 * 1024;   // PDFs: headroom under Anthropic's 32MB request cap
+// PDFs: 8MB covers real documents. Sized for token cost, not the provider request cap — a 30MB PDF
+// base64s to ~40MB and parses to millions of billed tokens on the ops-role model (see contracts.ts).
+const MAX_DOC_BYTES = Number(process.env.CONTRACT_MAX_PDF_BYTES || 8 * 1024 * 1024);
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // images/audio/video as base64 data URLs
 const MAX_TEXT_CHARS = 120_000;           // decoded text files, truncated with a notice
 
