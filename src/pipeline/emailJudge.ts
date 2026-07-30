@@ -155,8 +155,12 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
   try {
     if (storedHistoryId) {
       try {
+        // Per-run ceiling (JUDGE_RUN_MAX, default 50): a mail storm otherwise means one Sonnet
+        // judge call per email in a single run. Truncated listings return a cursor at the chunk
+        // boundary, so the storm drains in bounded chunks across pushes/backstop runs.
         const res = await listNewMessageIds(handle, storedHistoryId);
         newHistoryId = res.newHistoryId;
+        if (res.truncated) console.warn(`[judge] ${handle}: history listing truncated at ${res.messageIds.length} ids — cursor committed at the chunk boundary; the rest drains on subsequent runs`);
         const fetched = await fetchMessagesByIds(handle, res.messageIds);
         emails = fetched.emails;
         fetchGap = fetched.hadFetchGap;

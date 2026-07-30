@@ -513,14 +513,20 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         const escTask: OpsTask = { ...task, escalationOf: task.id, metaPrompt };
         const priorCorpus = result.debrief?.corpus ?? [];
         const t0 = Date.now();
+        // Same abandoned-leg discipline as the primary: on deadline, abort the in-flight request
+        // and wait (bounded) for the leg to settle — otherwise a timed-out escalation keeps
+        // running tools + max-effort LLM steps in the background while the reply composes.
+        const escAbort = new AbortController();
+        const escRun = runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, escAbort.signal), undefined, priorCorpus);
         try {
-          result = await withDeadline(
-            runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, signal, undefined, priorCorpus),
-            OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`,
-          );
+          result = await withDeadline(escRun, OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`);
         } catch (err) {
           // Second look died too (deadline or throw) — keep the FIRST result and its classification.
           console.warn('[orchestrator] escalation run failed; keeping first result', err);
+          if (err instanceof DeadlineError) {
+            escAbort.abort();
+            await Promise.race([escRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
+          }
         }
         esc.gate.stop(); clearTimeout(escHeartbeat);
         moment = classifyResult(result);

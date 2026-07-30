@@ -624,18 +624,29 @@ export async function stopWatch(handle: string): Promise<void> {
 export interface HistoryResult {
   messageIds: string[];   // INBOX messages added since startHistoryId, de-duplicated
   newHistoryId: string | null;
+  // True when maxIds stopped the listing early. newHistoryId then points at the LAST CONSUMED
+  // history record (not the mailbox head), so committing it resumes exactly after this chunk —
+  // a mail storm drains in bounded, non-repeating chunks across runs.
+  truncated: boolean;
 }
 
 /**
  * List INBOX messages added since `startHistoryId` (the incremental push sync). Throws if the
  * history id is too old (Gmail 404s) so the caller can fall back to a watermark sync.
  */
-export async function listNewMessageIds(handle: string, startHistoryId: string): Promise<HistoryResult> {
+export async function listNewMessageIds(handle: string, startHistoryId: string, maxIds = Number(process.env.JUDGE_RUN_MAX || 50)): Promise<HistoryResult> {
   const gmail = await getGmailClientForHandle(handle);
   const ids = new Set<string>();
   let pageToken: string | undefined;
   let newHistoryId: string | null = null;
+  // The historyId of the last FULLY consumed history record — the safe resume point if maxIds
+  // stops the listing early. Without the cap, one run would judge an entire mail storm (one
+  // Sonnet call per email, thousands in a burst); with it, each run drains a bounded chunk and
+  // commits a cursor that resumes after that chunk.
+  let lastConsumedRecordId: string | null = null;
+  let truncated = false;
 
+  outer:
   do {
     const res = await withGmailRetry('history.list', () => gmail.users.history.list({
       userId: 'me',
@@ -647,6 +658,9 @@ export async function listNewMessageIds(handle: string, startHistoryId: string):
     }));
     if (res.data.historyId) newHistoryId = String(res.data.historyId);
     for (const h of res.data.history ?? []) {
+      // Cap check BETWEEN records: never consume half a record, so the resume cursor is exact.
+      if (maxIds > 0 && ids.size >= maxIds) { truncated = true; break outer; }
+      if (h.id) lastConsumedRecordId = String(h.id);
       for (const added of h.messagesAdded ?? []) {
         const m = added.message;
         const labels = m?.labelIds ?? [];
@@ -662,7 +676,11 @@ export async function listNewMessageIds(handle: string, startHistoryId: string):
     pageToken = res.data.nextPageToken ?? undefined;
   } while (pageToken);
 
-  return { messageIds: [...ids], newHistoryId };
+  return {
+    messageIds: [...ids],
+    newHistoryId: truncated ? (lastConsumedRecordId ?? startHistoryId) : newHistoryId,
+    truncated,
+  };
 }
 
 /** Fetch one message by id with the full body (the read-email path for the Ops agent). */
