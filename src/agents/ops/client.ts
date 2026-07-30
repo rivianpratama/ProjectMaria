@@ -2,6 +2,7 @@ import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, flattenChatMedia, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
+import { capToolEntry, capMessagesChars } from './capTool.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { describeAge } from '../convo/mediaRecall.js';
@@ -315,7 +316,9 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
           return done({ taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' });
         }
         const entry = `TOOL ${call.name} RESULT:\n${outcome.result}`;
-        lines.push(entry);
+        // Model-visible copy is capped; the grounding corpus + escalation debrief keep the full
+        // text (each applies its own cap where it's consumed).
+        lines.push(capToolEntry(entry));
         toolCorpus.push(entry);
         debrief.corpus.push(entry);
         debrief.toolsRun.push({
@@ -329,6 +332,15 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
         role: 'user',
         content: `${lines.join('\n\n')}\n\nUsing these results, either call another tool or write the final ANSWER/SOURCE/FLAGS summary now.`,
       });
+      // Total-context ceiling: past it, the oldest tool results are replaced with eviction markers
+      // (the task prompt and the just-returned results are never touched).
+      const evicted = capMessagesChars(messages);
+      if (evicted) {
+        record({
+          type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          label: `${tracePrefix}:context-evict`, detail: { evicted, step },
+        });
+      }
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
     const final = await callLLM({ role, system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:final` } });
