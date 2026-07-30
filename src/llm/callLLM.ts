@@ -107,7 +107,12 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
 
   // SDK 0.39 doesn't type adaptive thinking or output_config; cast the whole params bag (same
   // precedent as the web_search tool + pause_turn casts elsewhere in this file).
-  const create = (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => anthropic.messages.create({
+  // STREAMING, not create(): the SDK hard-rejects non-streaming requests whose max_tokens implies
+  // >10 min of generation (throws at >21,333 tokens) — with the 64k Ops ceiling that error fired on
+  // EVERY call and, being statusless, silently rerouted the whole role to the OpenRouter fallback
+  // lane (the July 24 incident). finalMessage() accumulates the stream back into a complete
+  // Message — content blocks, tool_use inputs, usage, stop_reason all arrive as before.
+  const create = (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => anthropic.messages.stream({
     model,
     max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
     ...(sendTemp ? { temperature: temp } : {}),
@@ -116,7 +121,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     ...(outputConfig ? { output_config: outputConfig } : {}),
     ...(tools.length ? { tools } : {}),
     messages,
-  } as unknown as Anthropic.MessageCreateParamsNonStreaming);
+  } as unknown as Anthropic.MessageStreamParams, { signal: req.signal }).finalMessage();
 
   let resp: Awaited<ReturnType<typeof create>>;
   try {
@@ -196,7 +201,8 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   const params = buildOpenRouterParams(await inlineMediaBlocks(await inlineImageBlocks(req)));
   const model = params.model;
 
-  const resp = await openrouter.chat.completions.create(params);
+  // signal: cancel the in-flight HTTP request, not just the loop around it (see LlmRequest.signal).
+  const resp = await openrouter.chat.completions.create(params, { signal: req.signal });
 
   const choice = resp.choices[0];
   // Reasoning starvation: the whole max_tokens budget went to chain-of-thought and the reply carries

@@ -80,6 +80,10 @@ export interface LlmRequest {
   // search" turns with no tool call and no confidence slipped out. One output channel fixes it.
   // Requires jsonBubbles. NEVER set alongside a role that needs a real multi-turn tool loop (Ops).
   toolsViaJson?: boolean;
+  // Cancels the in-flight HTTP request at both SDKs. Long Ops calls can run for minutes; without
+  // this, a task timeout only stops the loop BETWEEN steps while the abandoned request keeps
+  // billing to completion (the July 24 escalation-interleave failure).
+  signal?: AbortSignal;
   trace?: TraceTag;          // optional diagnostics tagging (see src/diagnostics)
 }
 
