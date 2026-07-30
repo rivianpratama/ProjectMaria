@@ -72,7 +72,14 @@ export function hasNativeMedia(req: LlmRequest): boolean {
 /** OpenRouter create-params plus the non-SDK body fields `plugins` (file-parser), `reasoning`, and
  *  `provider` (routing prefs, e.g. require_parameters for structured outputs). */
 export type OpenRouterParams =
-  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[]; reasoning?: unknown; provider?: Record<string, unknown> };
+  OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming & { plugins?: unknown[]; reasoning?: unknown; provider?: Record<string, unknown>; max_tool_calls?: number };
+
+// Per-request unit-price ceiling ($/Mtok) on OpenRouter provider routing. A FILTER on provider
+// unit pricing, NOT a total-spend cap — it protects against expensive-provider/model drift, but
+// would not have stopped July 24 (sol-pro's unit price was ordinary; the token VOLUME was the
+// bomb — the volume caps are the web-search limits below + the ops budget guards). Unset = off.
+const MAX_PRICE_PROMPT = Number(process.env.OPENROUTER_MAX_PRICE_PROMPT || 0);
+const MAX_PRICE_COMPLETION = Number(process.env.OPENROUTER_MAX_PRICE_COMPLETION || 0);
 
 // OpenRouter's unified `reasoning` param caps at effort 'high' (no xhigh/max/adaptive) — map down.
 function toOpenRouterEffort(effort: EffortLevel | null): 'low' | 'medium' | 'high' | null {
@@ -102,8 +109,14 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
   // round-trip) — the cross-provider analogue of Anthropic's native web_search. The SDK doesn't
   // type this server-tool entry, hence the cast.
   // https://openrouter.ai/docs/guides/features/server-tools/web-search
+  // max_uses MUST be set: uncapped, a deep-research model browses freely and every fetched page is
+  // billed as prompt tokens — a 5k-token request billed 4.23M on July 24. Mirrors the Anthropic
+  // lane's web_search max_uses so both lanes obey the same OPS_WEB_SEARCH_MAX_USES ceiling.
   if (req.enableWebSearch) {
-    tools.push({ type: 'openrouter:web_search' } as unknown as OpenAI.Chat.Completions.ChatCompletionTool);
+    tools.push({
+      type: 'openrouter:web_search',
+      parameters: { max_uses: req.webSearchMaxUses ?? 3 },
+    } as unknown as OpenAI.Chat.Completions.ChatCompletionTool);
   }
 
   const params: OpenRouterParams = {
@@ -120,6 +133,9 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     params.reasoning = { enabled: true, ...(orEffort ? { effort: orEffort } : {}) };
   }
   if (tools.length) params.tools = tools;
+  // Belt to the max_uses suspenders: the request-level ceiling on server-tool invocations
+  // (OpenRouter's default is 30 per request — far too loose for a cost-bounded agent step).
+  if (req.enableWebSearch) params.max_tool_calls = req.webSearchMaxUses ?? 3;
   // Force schema-valid bubble JSON at the API (OpenRouter structured outputs). NOTE: native tools +
   // response_format coexistence proved provider-DEPENDENT in practice — several deepseek-v4-flash
   // providers (incl. DeepSeek first-party) accept response_format but lack structured_outputs, so
@@ -134,6 +150,17 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
       json_schema: { name: 'maria_reply', strict: true, schema },
     } as OpenAI.Chat.Completions.ChatCompletionCreateParams['response_format'];
     params.provider = { ...(params.provider ?? {}), require_parameters: true };
+  }
+  // Unit-price ceiling (see MAX_PRICE_* note above) — merged so jsonBubbles' require_parameters
+  // and this filter coexist on params.provider.
+  if (MAX_PRICE_PROMPT > 0 || MAX_PRICE_COMPLETION > 0) {
+    params.provider = {
+      ...(params.provider ?? {}),
+      max_price: {
+        ...(MAX_PRICE_PROMPT > 0 ? { prompt: MAX_PRICE_PROMPT } : {}),
+        ...(MAX_PRICE_COMPLETION > 0 ? { completion: MAX_PRICE_COMPLETION } : {}),
+      },
+    };
   }
   // Plugins are MERGED (an mm turn can carry a PDF and need both):
   //   - response-healing: free server-side repair of near-JSON replies (non-streaming only, which is

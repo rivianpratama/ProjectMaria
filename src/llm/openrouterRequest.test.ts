@@ -74,6 +74,33 @@ test('web_search tool is omitted when enableWebSearch is not set', () => {
   assert.ok(!tools.some((t: Any) => t.type === 'openrouter:web_search'));
 });
 
+test('web_search is CAPPED on the wire: parameters.max_uses + request-level max_tool_calls', () => {
+  // Uncapped server-side search is billed as prompt tokens — the July 24 regression this guards.
+  const req: LlmRequest = {
+    role: 'ops',
+    messages: [{ role: 'user', content: 'research this' }],
+    enableWebSearch: true,
+    webSearchMaxUses: 2,
+  };
+  const params = buildOpenRouterParams(req);
+  const ws = (params.tools ?? []).find((t: Any) => t.type === 'openrouter:web_search') as Any;
+  assert.equal(ws.parameters.max_uses, 2);
+  assert.equal(params.max_tool_calls, 2);
+});
+
+test('web_search cap defaults to 3 when webSearchMaxUses is unset', () => {
+  const req: LlmRequest = { role: 'ops', messages: [{ role: 'user', content: 'x' }], enableWebSearch: true };
+  const params = buildOpenRouterParams(req);
+  const ws = (params.tools ?? []).find((t: Any) => t.type === 'openrouter:web_search') as Any;
+  assert.equal(ws.parameters.max_uses, 3);
+  assert.equal(params.max_tool_calls, 3);
+});
+
+test('max_tool_calls is absent when web search is off (no stray request fields)', () => {
+  const req: LlmRequest = { role: 'ops', messages: [{ role: 'user', content: 'x' }] };
+  assert.equal(buildOpenRouterParams(req).max_tool_calls, undefined);
+});
+
 test('file-parser plugin attaches only when a PDF is present', () => {
   const withDoc: LlmRequest = { role: 'ops', messages: [{ role: 'user', content: [{ type: 'document', mediaType: 'application/pdf', data: 'QQ' }] }] };
   const noDoc: LlmRequest = { role: 'ops', messages: [{ role: 'user', content: 'plain text' }] };

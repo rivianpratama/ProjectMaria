@@ -56,7 +56,7 @@ export interface LlmRequest {
   maxTokens?: number;
   temperature?: number;
   enableWebSearch?: boolean; // Anthropic native web_search OR OpenRouter's openrouter:web_search server tool
-  webSearchMaxUses?: number; // cap searches per request when enableWebSearch (Anthropic web_search max_uses)
+  webSearchMaxUses?: number; // cap searches per request on BOTH lanes (Anthropic max_uses; OpenRouter parameters.max_uses + max_tool_calls). Default 3 — uncapped server-side search is billed as prompt tokens (July 24).
   modelOverride?: string;
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
   // Force schema-valid bubble-envelope JSON at the API on BOTH providers: OpenRouter structured
