@@ -18,9 +18,11 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   },
   // Ops-Escalation: the "second opinion" engine. When a first Ops run FAILS (times out, hits a
   // provider snag, or comes back ungrounded/empty for a researchable reason), the orchestrator runs
-  // ONE more look on THIS role — deliberately a DIFFERENT lane from Ops by default (Ops primary is
-  // OpenRouter/gpt-5.4; this is Anthropic/Opus-4.8) so the second look isn't the same model that just
-  // failed. Fully env-tunable at deploy (OPS_ESCALATION_*). Provider defaults to anthropic (below).
+  // ONE more look on THIS role. Both legs are Anthropic/Opus by default now — the second opinion's
+  // value comes from the enriched triage brief + EFFORT=max, not lane diversity. Fully env-tunable
+  // at deploy (OPS_ESCALATION_*), but keep any OpenRouter slug in the SAME family/cost class as the
+  // primary: a fallback lane flip must never be a billing surprise (the July 24 incident was this
+  // slot pointing at a deep-research-billing model).
   ops_escalation: {
     anthropic: process.env.OPS_ESCALATION_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_ESCALATION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
@@ -91,11 +93,13 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   // it's an output constraint (one word), not a budget.
   // Convo now arms reasoning (CONVO_EFFORT), which spends CoT against this ceiling — so it's raised to
   // a non-binding 64000 (env CONVO_MAX_TOKENS) so xhigh reasoning + the reply can NEVER starve. 64000
-  // is the max safe non-streaming on Convo's Sonnet 5 fallback (same limit + rationale as OPS_MAX_TOKENS;
-  // the deepseek OpenRouter primary caps far higher). A chat reply uses a sliver of it — it just costs
-  // what's generated — so this imposes no real budget, only a runaway backstop.
+  // is safe ONLY because the Anthropic lane STREAMS (callLLM's messages.stream().finalMessage()):
+  // the SDK rejects non-streaming requests above ~21,333 max_tokens (10-min guard) — believing
+  // "64k is safe non-streaming" is exactly what silently killed the Anthropic lane pre-July-24.
+  // The deepseek OpenRouter primary caps far higher. A chat reply uses a sliver of it — it just
+  // costs what's generated — so this imposes no real budget, only a runaway backstop.
   convo: Number(process.env.CONVO_MAX_TOKENS) || 64000,
-  ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). 64k is the max safe on both lanes non-streaming — 128K (Opus 4.8's cap) needs streaming, and gpt-5.4 may cap lower.
+  ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). Safe over the STREAMING Anthropic path only — non-streaming create() rejects >~21.3k (see the convo note above); if the path ever reverts, drop to ≤20000.
   ops_escalation: Number(process.env.OPS_ESCALATION_MAX_TOKENS) || Number(process.env.OPS_MAX_TOKENS) || 64000, // mirrors ops (env: OPS_ESCALATION_MAX_TOKENS, falls back to OPS_MAX_TOKENS)
   ops_mm: 8192, // describes/transcribes one attachment — voicer-tier budget is plenty
   classify: 20,
@@ -208,8 +212,9 @@ function parseProvider(envName: string, fallback: LlmProvider = 'anthropic'): Ll
 export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   convo: parseProvider('CONVO_PROVIDER'),
   ops: parseProvider('OPS_PROVIDER'),
-  // Escalation defaults to Anthropic even if OPS_ESCALATION_PROVIDER is unset — the whole point is a
-  // different lane from the OpenRouter-primary Ops run that just failed.
+  // Escalation defaults to Anthropic even if OPS_ESCALATION_PROVIDER is unset. Ops is
+  // Anthropic-primary too now — the second look's value is the enriched brief + max effort,
+  // not lane diversity (see the ops_escalation MODELS note).
   ops_escalation: parseProvider('OPS_ESCALATION_PROVIDER', 'anthropic'),
   classify: parseProvider('CLASSIFY_PROVIDER'),
   autonome: parseProvider('AUTONOME_PROVIDER'),
