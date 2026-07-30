@@ -21,7 +21,7 @@ import { timestampLabel, describeGap } from '../pipeline/chatTime.js';
 import { voiceOutcome } from './fallfirm/client.js';
 import { type Outcome } from './fallfirm/floor.js';
 import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js';
-import { ProgressGate, runPingCycle } from './progressGate.js';
+import { type PingBudget, ProgressGate, runPingCycle } from './progressGate.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
 import { peekPendingInbound, selectUnseenPending } from '../state/inboundGlance.js';
@@ -391,24 +391,31 @@ async function composeFollowUp(
  */
 export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowUp, signal?: AbortSignal): Promise<void> {
   // "Waiting on Ops" reassurances are for a GENUINELY long wait ONLY — the holding text ("one sec,
-  // pulling that fresh") already covers short and normal runs. User directive: fire AT MOST once every
-  // 2 minutes, and only once the wait itself has crossed 2 minutes. Without this restraint runTask
-  // fires an onProgress for EVERY tool call, so a multi-tool run spilled its whole play-by-play into
-  // the chat, duplicates and all. The ProgressGate is the one throttle both the tool milestones and
-  // the fallback heartbeat pass through, and the gate freezes the instant Ops settles. Sends ride the
-  // per-chat mouth (unpaced, but NEVER the lock-bypassing 'critical' lane — that could split a live
-  // reply's bubbles); a ping that queues behind the eventual answer or a live reply is DROPPED by the
-  // mouth's staleness guards instead of landing late.
-  const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 120_000); // silence for the first 2 min
-  const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 120_000);     // then once every 2 min
-  const MAX_PROGRESS_PINGS = 2;
+  // pulling that fresh") already covers short and normal runs. User directive: at most 3 messages per
+  // task (holding + 1 mid-run update + final). The mid-run update fires only after 5 minutes of
+  // silence, with at least 5 minutes between pings, and a hard cap of 1 per run. Exception: the
+  // escalation "deeper look" beat fires immediately (~4 min in) as real news, but consumes the single
+  // update slot. Without this restraint runTask fires an onProgress for EVERY tool call, so a
+  // multi-tool run spilled its whole play-by-play into the chat. The ProgressGate is the one throttle
+  // both the tool milestones and the fallback heartbeat pass through, and the gate freezes the instant
+  // Ops settles. A shared PingBudget across legs enforces the run-wide cap. Sends ride the per-chat
+  // mouth (unpaced, but NEVER the lock-bypassing 'critical' lane — that could split a live reply's
+  // bubbles); a ping that queues behind the eventual answer or a live reply is DROPPED by the mouth's
+  // staleness guards instead of landing late.
+  const PROGRESS_QUIET_MS = Number(process.env.OPS_PROGRESS_QUIET_MS || 300_000); // silence for the first 5 min
+  const PROGRESS_GAP_MS = Number(process.env.OPS_PROGRESS_GAP_MS || 300_000);     // then once every 5 min
+  const MAX_PROGRESS_PINGS = Number(process.env.OPS_MAX_PROGRESS_PINGS || 1);
+
+  // One budget for the entire run — primary + escalation legs draw from the same pool, so the total
+  // mid-run update count can never exceed MAX_PROGRESS_PINGS regardless of how many legs fire.
+  const pingBudget: PingBudget = { remaining: MAX_PROGRESS_PINGS };
 
   // Per-leg ping machinery. Each leg (primary, then the escalation second look) gets its OWN gate, so
   // when the primary run is abandoned by a timeout its still-running loop's late onProgress calls hit
   // a stopped gate and are suppressed — they can never leak a ping for a discarded result. The gate
   // throttles FIRST, then runPingCycle voices + re-checks isStopped before sending (see progressGate).
   const makePings = (quietMs: number) => {
-    const gate = new ProgressGate({ quietMs, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS });
+    const gate = new ProgressGate({ quietMs, gapMs: PROGRESS_GAP_MS, maxPings: MAX_PROGRESS_PINGS, budget: pingBudget });
     const voiceAndPing = (kind: VoiceInstantOpts['kind'], key: string): Promise<void> =>
       runPingCycle(
         gate, key,

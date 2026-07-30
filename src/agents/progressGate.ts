@@ -1,23 +1,30 @@
 // The throttle behind every "still waiting on Ops" reassurance (the mid-run heartbeat and Ops's tool
 // milestones). Pulled out of the orchestrator so the timing law is one small, unit-tested unit.
 //
-// The law (user directive): a "waiting on Ops" ping fires AT MOST once every 2 minutes, and only once
-// the wait has actually crossed 2 minutes — the instant holding line already covers short and normal
-// runs, so anything sooner is just noise. `maxPings` is the hard backstop so a very long run can't turn
-// into a running commentary. Both windows are env-overridable; the defaults encode the 2-minute rule.
+// The law (user directive): at most 3 messages per task (holding line + at most 1 mid-run update +
+// final answer). The mid-run update fires only after 5 minutes of silence, with at least 5 minutes
+// between pings, and the hard cap of 1 per run. Exception: the escalation "deeper look" beat fires
+// immediately when escalation starts (~4 min in) because it's real news — but it consumes the single
+// update slot, so nothing else can follow. Both windows are env-overridable; the defaults encode the
+// 5-minute / max-1 rule.
 //
 // `allow(key)` is the gate: it is SYNCHRONOUS and RESERVES the slot the moment it returns true, so a
 // caller can check-then-voice (a slow LLM voice call) without a second concurrent milestone slipping
 // through in the gap. `key` dedupes a repeat of the SAME milestone within one run (the tool name, or
 // 'heartbeat') even when the voiced phrasing varies. `stop()` freezes the gate the instant Ops settles.
 
+/** Shared across all legs of a single Ops run so the total mid-run update count is run-wide. */
+export interface PingBudget { remaining: number }
+
 export interface ProgressGateOpts {
-  /** Stay silent until the wait crosses this. Default 120s — the holding line covers everything shorter. */
+  /** Stay silent until the wait crosses this. Default 300s — the holding line covers everything shorter. */
   quietMs?: number;
-  /** Minimum spacing between two pings. Default 120s — "once every 2 minutes". */
+  /** Minimum spacing between two pings. Default 300s — "once every 5 minutes". */
   gapMs?: number;
-  /** Hard cap over the whole run, so a very long pull never becomes a play-by-play. Default 2. */
+  /** Hard cap over the whole run, so a very long pull never becomes a play-by-play. Default 1. */
   maxPings?: number;
+  /** Shared run-wide budget — when present, `allow()` also decrements this and refuses when depleted. */
+  budget?: PingBudget;
   /** Injectable clock (tests). Defaults to Date.now. */
   now?: () => number;
 }
@@ -26,6 +33,7 @@ export class ProgressGate {
   private readonly quietMs: number;
   private readonly gapMs: number;
   private readonly maxPings: number;
+  private readonly budget: PingBudget | undefined;
   private readonly now: () => number;
   private readonly startAt: number;
   private readonly sent = new Set<string>();
@@ -34,27 +42,31 @@ export class ProgressGate {
   private stopped = false;
 
   constructor(opts: ProgressGateOpts = {}) {
-    this.quietMs = opts.quietMs ?? 120_000;
-    this.gapMs = opts.gapMs ?? 120_000;
-    this.maxPings = opts.maxPings ?? 2;
+    this.quietMs = opts.quietMs ?? 300_000;
+    this.gapMs = opts.gapMs ?? 300_000;
+    this.maxPings = opts.maxPings ?? 1;
+    this.budget = opts.budget;
     this.now = opts.now ?? Date.now;
     this.startAt = this.now();
   }
 
   /** True if a ping keyed `key` may fire right now — and, when true, RESERVES the slot (records the
-   *  key, stamps the clock, bumps the count) so a concurrent caller in the voice window can't double-fire. */
+   *  key, stamps the clock, bumps the count, debits the run-wide budget) so a concurrent caller in the
+   *  voice window can't double-fire. */
   allow(key: string): boolean {
     if (this.stopped) return false;
     const now = this.now();
     if (now - this.startAt < this.quietMs) return false;   // not long enough yet — the holding text stands
     if (this.pingCount >= this.maxPings) return false;      // cap the total, never narrate the whole run
+    if (this.budget && this.budget.remaining <= 0) return false; // run-wide budget exhausted by another leg
     // Gap only applies AFTER the first ping — the first eligible one always clears it (guarding on the
     // count, not on lastPingAt=0, so a config where quietMs < gapMs still fires its first ping on time).
-    if (this.pingCount > 0 && now - this.lastPingAt < this.gapMs) return false; // once every 2 minutes, no closer
+    if (this.pingCount > 0 && now - this.lastPingAt < this.gapMs) return false; // once every 5 minutes, no closer
     if (this.sent.has(key)) return false;                   // never repeat the SAME milestone
     this.sent.add(key);
     this.lastPingAt = now;
     this.pingCount++;
+    if (this.budget) this.budget.remaining--;
     return true;
   }
 
