@@ -8,20 +8,13 @@ import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
+import { shouldFallback } from './fallbackPolicy.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
 
 const anthropic = new Anthropic();
 const openrouter = process.env.OPENROUTER_API_KEY
   ? new OpenAI({ apiKey: process.env.OPENROUTER_API_KEY, baseURL: 'https://openrouter.ai/api/v1' })
   : null;
-
-/** Retryable = transient. 4xx auth/validation must fail loud (no silent double-billing). */
-function shouldFallback(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  if (typeof status === 'number') return status >= 500 || status === 429;
-  // Network/connection errors (no status) are retryable.
-  return true;
-}
 
 // --- Anthropic ------------------------------------------------------------
 export function toAnthropicContent(content: string | LlmContentBlock[]): Anthropic.ContentBlockParam[] | string {
