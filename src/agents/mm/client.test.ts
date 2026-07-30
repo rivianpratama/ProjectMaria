@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildMediaContent, buildMmPrompt, cannotOpenSummary, describeLost, isMediaRejection, toMmResult,
-  withLostNote, CANNOT_OPEN, MM_FORMAT_ANCHOR,
+  buildMediaContent, buildMmPrompt, cannotOpenSummary, cannotProcessSummary, describeLost,
+  isMediaRejection, toMmResult, withLostNote, CANNOT_OPEN, CANNOT_PROCESS, MM_FORMAT_ANCHOR,
 } from './client.js';
 import type { VerifiedFetch, LostFile } from './fetchMedia.js';
 import type { FetchedMedia } from '../../llm/inlineMedia.js';
@@ -182,4 +182,31 @@ test('buildMmPrompt: the thread law renders only when a voice window precedes th
   assert.ok(withThread.includes('[timestamps]'));
   assert.ok(!buildMmPrompt(task({}), [], '', 0).includes('REGISTER and CONTINUITY only'));
   assert.ok(!buildMmPrompt(task({}), []).includes('REGISTER and CONTINUITY only'));
+});
+
+// ── cannotProcessSummary (incapability sentinel) ─────────────────────────────
+
+test('cannotProcessSummary keeps the CANNOT_PROCESS prefix and names audio', () => {
+  const s = cannotProcessSummary(task({ audio: [{ url: 'u', mimeType: 'audio/mp4' }] }));
+  assert.ok(s.startsWith(CANNOT_PROCESS));
+  assert.ok(s.includes('the voice memo'));
+});
+
+test('cannotProcessSummary names video', () => {
+  const s = cannotProcessSummary(task({ video: [{ url: 'u', mimeType: 'video/mp4' }] }));
+  assert.ok(s.includes('the video'));
+});
+
+test('cannotProcessSummary pluralizes and joins mixed kinds', () => {
+  const s = cannotProcessSummary(task({
+    audio: [{ url: 'u', mimeType: 'audio/mp4' }, { url: 'u2', mimeType: 'audio/mp4' }],
+    images: [{ url: 'u', mimeType: 'image/jpeg' }],
+  }));
+  assert.ok(s.includes('2 voice memos'));
+  assert.ok(s.includes('the photo'));
+  assert.ok(s.includes(' and '));
+});
+
+test('cannotProcessSummary with no media falls back to bare sentinel', () => {
+  assert.equal(cannotProcessSummary(task({})), CANNOT_PROCESS);
 });

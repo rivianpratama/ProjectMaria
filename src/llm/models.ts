@@ -58,11 +58,12 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   // MM: the media agent, USER-FACING. Convo (text-only) delegates any non-text file the user texts —
   // photo/video/voice memo/PDF/document — here; MM ingests media NATIVELY (default Gemini flash) and
   // voices Maria's reply ITSELF as a {could_not_open, analysis, bubbles} JSON envelope (no composer
-  // hop) — one pass, no tools. The `anthropic` slug is the fallback lane for image/doc-free turns
-  // only; audio/video turns never fall back (Anthropic has no native audio/video; see hasNativeMedia
-  // in callLLM). Role id and persona folder are both `mm` (src/agents/mm/Context.md).
+  // hop) — one pass, no tools. The `anthropic` slug is the cross-provider fallback for image and
+  // document turns (allowDocumentFallback opts in); audio/video turns never fall back (Anthropic has
+  // no native audio/video; see hasNativeMedia in callLLM). Must be structured-outputs-capable
+  // (jsonBubbles envelope) — same rule as Convo's fallback slug (see convo entry above).
   mm: {
-    anthropic: process.env.MM_MODEL || 'claude-haiku-4-5',
+    anthropic: process.env.MM_MODEL || 'claude-sonnet-5',
     openrouter: process.env.MM_MODEL_OPENROUTER || 'google/gemini-3.5-flash',
   },
   // Fallfirm: the fallback+confirm voicer. When a primary agent couldn't voice a failure or a
@@ -122,8 +123,8 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
 //     down), so on the OpenRouter primary lane 'high'/'xhigh'/'max' are indistinguishable.
 //   • Effort ARMS reasoning on OpenRouter (the THINKING||effort gate), so it spends chain-of-thought
 //     tokens against max_tokens — watch for length-starvation on the tight voicer budgets.
-//   • MM's Anthropic FALLBACK is Haiku 4.5, which rejects output_config.effort; callLLM's jsonBubbles
-//     retry strips effort so that fallback degrades gracefully instead of 400ing the turn.
+//   • MM's Anthropic FALLBACK is Sonnet 5 (structured-outputs-capable); effort is supported, so the
+//     fallback lane runs at the same effort level as the primary. No strip needed.
 // All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 

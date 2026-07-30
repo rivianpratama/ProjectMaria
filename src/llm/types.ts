@@ -59,6 +59,12 @@ export interface LlmRequest {
   webSearchMaxUses?: number; // cap searches per request on BOTH lanes (Anthropic max_uses; OpenRouter parameters.max_uses + max_tool_calls). Default 3 — uncapped server-side search is billed as prompt tokens (July 24).
   modelOverride?: string;
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
+  // Opt in to cross-provider fallback even when the request carries document blocks. Default is
+  // false: the engine-swap concern (Anthropic vision vs OpenRouter file-parser producing subtly
+  // different parses) makes fallback unsafe for Ops contract extraction where parsed facts persist.
+  // Callers whose output is conversational (MM) may set this — a slightly different PDF parse beats
+  // no answer. Does NOT override hasNativeMedia: audio/video still blocks fallback unconditionally.
+  allowDocumentFallback?: boolean;
   // Force schema-valid bubble-envelope JSON at the API on BOTH providers: OpenRouter structured
   // outputs (response_format: json_schema) and Anthropic structured outputs (output_config.format).
   // Set on the user-facing bubble producers. Enforcing on the Anthropic path too is load-bearing:

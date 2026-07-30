@@ -304,12 +304,14 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   // Cross-provider fallback would re-parse any PDF with the OTHER provider's engine (Anthropic
   // native vision vs OpenRouter's file-parser/OCR). Contract extraction persists the parsed facts
   // (deadlines/parties), so a silent engine swap on a transient blip could write subtly-wrong deal
-  // data as status:'ok'. For document requests we therefore do NOT fall back — a clean failure
-  // (the caller degrades gracefully) beats durably-wrong data. Non-document requests are unaffected.
+  // data as status:'ok'. For document requests we therefore do NOT fall back by default — a clean
+  // failure (the caller degrades gracefully) beats durably-wrong data. Callers whose output is
+  // conversational (MM) may opt in via allowDocumentFallback — a slightly different PDF parse beats
+  // no answer when the result isn't persisted as contract facts. Non-document requests unaffected.
   // Also never fall back when the request carries native audio/video: the MM route runs
   // primary=openrouter, and Anthropic can't take audio/video — a fallback would silently drop the
   // media (wrong answer) or 400. A clean failure (the caller degrades) is better.
-  const fallbackUsable = !hasDocument(req) && !hasNativeMedia(req) && (fallback === 'anthropic' || !!openrouter);
+  const fallbackUsable = (!hasDocument(req) || !!req.allowDocumentFallback) && !hasNativeMedia(req) && (fallback === 'anthropic' || !!openrouter);
 
   let result: LlmResult;
   let fellBack = false;

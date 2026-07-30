@@ -29,6 +29,22 @@ import type { ExtractedMedia } from '../../webhook/types.js';
 // "which one did you mean?" miss). Kept in OPS_NON_ANSWERS so it also classifies as a miss, not a snag.
 export const CANNOT_OPEN = 'could not open the attachment';
 
+// Incapability sentinel: the model(s) failed transiently but the file itself was fine. Unlike
+// CANNOT_OPEN (genuinely bad bytes → resend), this voices as "can't process right now" with NO
+// resend ask. MUST stay as a prefix — the orchestrator matches includes(CANNOT_PROCESS).
+export const CANNOT_PROCESS = 'cannot process the attachment right now';
+
+/** Incapability summary naming the media kinds present so the user knows WHAT couldn't be processed. */
+export function cannotProcessSummary(task: MmTask): string {
+  const { media } = task;
+  const parts: string[] = [];
+  if (media.audio.length) parts.push(media.audio.length === 1 ? 'the voice memo' : `${media.audio.length} voice memos`);
+  if (media.video.length) parts.push(media.video.length === 1 ? 'the video' : `${media.video.length} videos`);
+  if (media.images.length) parts.push(media.images.length === 1 ? 'the photo' : `${media.images.length} photos`);
+  if (media.docs.length) parts.push(media.docs.length === 1 ? 'the document' : `${media.docs.length} documents`);
+  return parts.length ? `${CANNOT_PROCESS} (${parts.join(' and ')})` : CANNOT_PROCESS;
+}
+
 // User-facing phrase for WHY a file was lost — folded into the sentinel (all-fail) and the resend
 // beat (partial). Kept short; Fallfirm re-voices it in Maria's tone on the all-fail path.
 const REASON_PHRASE: Record<LostReason, string> = {
@@ -263,6 +279,7 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
       system: loadContext('mm'),
       jsonBubbles: true,
       envelopeSchema: MM_ENVELOPE_SCHEMA,
+      allowDocumentFallback: true,
       messages,
       trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:read' },
     });
@@ -288,6 +305,7 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
           system: loadContext('mm'),
           jsonBubbles: true,
           envelopeSchema: MM_ENVELOPE_SCHEMA,
+          allowDocumentFallback: true,
           messages: corrective,
           trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:json_retry' },
         });
@@ -308,6 +326,6 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
     if (isMediaRejection(err)) {
       return done({ taskId: task.id, status: 'error', summary: `${CANNOT_OPEN} (the file could not be processed)` });
     }
-    return done({ taskId: task.id, status: 'error', summary: 'ran into a problem completing that' });
+    return done({ taskId: task.id, status: 'error', summary: cannotProcessSummary(task) });
   }
 }

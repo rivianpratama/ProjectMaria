@@ -1,7 +1,7 @@
 import { callLLM } from '../llm/callLLM.js';
 import { loadContext } from './loadContext.js';
 import { runTask } from './ops/client.js';
-import { runMmTask, CANNOT_OPEN } from './mm/client.js';
+import { runMmTask, CANNOT_OPEN, CANNOT_PROCESS, cannotProcessSummary } from './mm/client.js';
 import { withDeadline, DeadlineError } from './deadline.js';
 import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
@@ -152,6 +152,27 @@ export function cannotOpenOutcome(summary: string, originalRequest: string): Out
     nextStep: oversize
       ? 'ask them warmly to send a smaller version'
       : 'ask them warmly to resend it',
+    originalRequest,
+  };
+}
+
+/** Build the honest incapability Outcome from MM's CANNOT_PROCESS summary. Kind is `failed` —
+ *  the model couldn't handle the media type, not a miss. Never asks to resend: the file was fine. */
+export function cannotProcessOutcome(summary: string, originalRequest: string): Outcome {
+  return {
+    kind: 'failed',
+    summary: `you can't process that kind of file right now — a temporary problem on your end, not theirs`,
+    nextStep: "let them know you can't open that kind of file at the moment — they don't need to resend anything",
+    originalRequest,
+  };
+}
+
+/** Shared snag Outcome for MM infra failures (all lanes exhausted / timeout). Never asks to resend. */
+export function mmSnagOutcome(originalRequest: string): Outcome {
+  return {
+    kind: 'failed',
+    summary: 'you hit a snag opening that on your end (not their fault)',
+    nextStep: "tell them to give you a few minutes and you'll take another look — they don't need to resend anything",
     originalRequest,
   };
 }
@@ -699,8 +720,9 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     } catch (err) {
       if (!(err instanceof DeadlineError)) throw err;
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:timeout', detail: { ms: MM_TASK_TIMEOUT_MS } });
-      // A timeout is an infra snag, not a miss — the crash sentinel classifies as 'transient'.
-      result = { taskId: task.id, kind: 'media_read', status: 'error', summary: 'ran into a problem completing that' };
+      // A timeout is an infra snag, not a miss — cannotProcessSummary names the media kinds so the
+      // user knows WHAT timed out, and the no-resend beat is voiced (the file was fine).
+      result = { taskId: task.id, kind: 'media_read', status: 'error', summary: cannotProcessSummary(task) };
     }
 
     // User cancelled (cancel_research). Deliver NOTHING — Convo already confirmed the drop live, so a
@@ -725,6 +747,22 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
         },
       );
       finalSent = cannotOpenDelivery === 'sent';
+      if (!finalSent) record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
+      return;
+    }
+
+    // Model incapability (all lanes failed transiently, or audio/video that Anthropic can't take).
+    // NOT a file problem — never ask to resend. Voice an honest "can't process right now".
+    if ((result.summary ?? '').toLowerCase().includes(CANNOT_PROCESS)) {
+      const cannotProcessDelivery = await sendFollowUp(
+        task.chatId,
+        () => voiceOutcome(cannotProcessOutcome(result.summary ?? '', task.request), task.chatId, task.agentHandle),
+        {
+          replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
+          dropIf: () => isOpsCancelled(task.chatId, task.id),
+        },
+      );
+      finalSent = cannotProcessDelivery === 'sent';
       if (!finalSent) record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
       return;
     }
@@ -764,16 +802,8 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
 
       // 'miss' | 'transient' ('auth' is impossible — MM has no research leg): the run failed or
       // produced nothing voiceable. Same honest-snag Outcome as the catch below — Fallfirm words
-      // it; a failure path never ships raw MM output.
-      return voiceOutcome(
-        {
-          kind: 'failed',
-          summary: 'you hit a snag opening that on your end (not their fault)',
-          nextStep: "tell them to resend it in a bit and you'll take a look",
-          originalRequest: task.request,
-        },
-        task.chatId, task.agentHandle,
-      );
+      // it; a failure path never ships raw MM output. Never asks to resend (the file was fine).
+      return voiceOutcome(mmSnagOutcome(task.request), task.chatId, task.agentHandle);
     }, {
       replyTo: task.replyToMessageId ? { message_id: task.replyToMessageId } : undefined,
       dropIf: () => isOpsCancelled(task.chatId, task.id),
@@ -796,10 +826,7 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     try {
       await sendFollowUp(
         task.chatId,
-        () => voiceOutcome(
-          { kind: 'failed', summary: 'you hit a snag opening that on your end (not their fault)', nextStep: "tell them to resend it in a bit and you'll take a look", originalRequest: task.request },
-          task.chatId, task.agentHandle,
-        ),
+        () => voiceOutcome(mmSnagOutcome(task.request), task.chatId, task.agentHandle),
         { dropIf: () => isOpsCancelled(task.chatId, task.id) },
       );
     } catch { /* give up silently */ }
