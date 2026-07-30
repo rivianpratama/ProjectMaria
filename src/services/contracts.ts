@@ -127,6 +127,10 @@ export async function extractContractFacts(args: {
   mimeType?: string;
   sizeBytes?: number;
   dealId?: string;
+  // Ops-tool callers pass these so the extraction bills against the task's budget (callLLM's
+  // reportTaskUsage keys on taskId) and the ledger row is attributable. Indexer paths omit them.
+  chatId?: string;
+  taskId?: string;
 }): Promise<ExtractResult> {
   const fetched = await fetchPdfAttachment(args);
   if (fetched.status !== 'ok') return { status: fetched.status, facts: null, warning: fetched.warning };
@@ -144,7 +148,7 @@ export async function extractContractFacts(args: {
       }],
       // Untagged, these calls were unattributable in the token_usage ledger (the July 24 forensics
       // found 7 mystery ops-role rows with no label/handle — this path).
-      trace: { handle: args.handle, label: 'contracts:extract' },
+      trace: { handle: args.handle, chatId: args.chatId, taskId: args.taskId, label: 'contracts:extract' },
     });
     const facts = parseFacts(res.text);
     if (!facts) return { status: 'error', facts: null, warning: 'model returned unparseable output' };

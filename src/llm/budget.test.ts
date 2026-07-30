@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   estimateInputTokens, checkCallBudgets, checkDailyBudget, resetDailySpendCache,
   TaskBudget, BudgetExceededError, LLM_MAX_INPUT_TOKENS_EST,
+  registerTaskBudget, unregisterTaskBudget, reportTaskUsage,
 } from './budget.js';
 import type { LlmRequest } from './types.js';
 
@@ -58,6 +59,30 @@ test('TaskBudget accumulates billed usage incl. cache tokens and trips at the ca
   budget.add({ inputTokens: 100, outputTokens: 0, cacheReadInputTokens: 450, cacheCreationInputTokens: 50 });
   assert.equal(budget.spentTokens(), 1_000);
   assert.equal(budget.exceeded(), true);
+});
+
+test('task-budget registry: tool-internal usage reported under the taskId hits the same budget', () => {
+  const budget = new TaskBudget(1_000);
+  registerTaskBudget('task-1', budget);
+  // A loop step and a tool-internal call (e.g. a PDF parse) both report under the task id.
+  reportTaskUsage('task-1', { inputTokens: 400, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  reportTaskUsage('task-1', { inputTokens: 600, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  assert.equal(budget.exceeded(), true);
+  reportTaskUsage('other-task', { inputTokens: 5, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }); // unknown ids are a no-op
+  unregisterTaskBudget('task-1', budget);
+  reportTaskUsage('task-1', { inputTokens: 100, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  assert.equal(budget.spentTokens(), 1_000, 'nothing lands after unregister');
+});
+
+test('unregister is compare-and-delete: an abandoned leg cannot evict the escalation leg budget', () => {
+  const abandoned = new TaskBudget(1_000);
+  registerTaskBudget('task-2', abandoned);
+  const escalation = new TaskBudget(1_000);
+  registerTaskBudget('task-2', escalation); // same task id, fresh leg
+  unregisterTaskBudget('task-2', abandoned); // late cleanup from the abandoned leg
+  reportTaskUsage('task-2', { inputTokens: 42, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
+  assert.equal(escalation.spentTokens(), 42, 'escalation budget still registered');
+  unregisterTaskBudget('task-2', escalation);
 });
 
 test('checkDailyBudget is a no-op when both daily caps are off', async () => {

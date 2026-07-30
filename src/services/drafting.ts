@@ -32,6 +32,10 @@ export async function draftEmail(handle: string, args: {
   address?: string;
   instructions: string;
   tone?: 'standard' | 'firm' | 'warm';
+  // Bills the draft against the delegating task's budget and makes the ledger row attributable
+  // (untraced ops-role rows were the July 24 forensics blind spot).
+  chatId?: string;
+  taskId?: string;
 }): Promise<DraftResult> {
   const contextUsed: string[] = [];
   let contextBlock = '';
@@ -59,6 +63,7 @@ Return the draft as: first line "Subject: <subject>", then a blank line, then th
       role: 'ops',
       system,
       messages: [{ role: 'user', content: `Instructions from the user: ${args.instructions}${contextBlock ? `\n\nDeal context:${contextBlock}` : ''}` }],
+      trace: { handle, chatId: args.chatId, taskId: args.taskId, label: 'ops:draft_email' },
     });
     const text = res.text ?? '';
     const subjMatch = text.match(/^Subject:\s*(.+)$/im);

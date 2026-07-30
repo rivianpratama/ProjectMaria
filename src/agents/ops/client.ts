@@ -3,7 +3,7 @@ import { loadContext } from '../loadContext.js';
 import { toolsForKind, primaryToolNamesForKind, flattenChatMedia, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
 import { groundOrDowngrade } from './fidelity.js';
 import { capToolEntry, capMessagesChars } from './capTool.js';
-import { TaskBudget, BudgetExceededError } from '../../llm/budget.js';
+import { TaskBudget, BudgetExceededError, registerTaskBudget, unregisterTaskBudget } from '../../llm/budget.js';
 import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { describeAge } from '../convo/mediaRecall.js';
@@ -17,6 +17,9 @@ import type { LlmMessage, LlmRole } from '../../llm/types.js';
 // broadening ladder), so the extra steps buy persistence, not runaway cost.
 const BASE_MAX_STEPS = Number(process.env.OPS_MAX_STEPS) || 8;
 const EMAIL_MAX_STEPS = Number(process.env.OPS_MAX_STEPS_EMAIL) || 12;
+// Parallel tool calls executed per step; the rest are dropped with a named note so the model can
+// re-request them. Tool calls can each cost a full LLM call of their own (PDF parse, media read).
+const OPS_MAX_TOOL_CALLS_PER_STEP = Number(process.env.OPS_MAX_TOOL_CALLS_PER_STEP) || 6;
 const EMAIL_STEP_KINDS = new Set<TaskKind>(['contract_intel', 'party_map', 'contact_enrich', 'client_history', 'email_draft', 'general']);
 export function stepsForKind(kind: TaskKind): number {
   return EMAIL_STEP_KINDS.has(kind) ? EMAIL_MAX_STEPS : BASE_MAX_STEPS;
@@ -179,7 +182,17 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // this promise still leaves the partial trail readable. `done()` stamps endedAt on every exit.
   const debrief: OpsDebrief = { steps: 0, toolsRun: [], corpus: [], startedAt: Date.now(), endedAt: 0 };
   if (sink) sink.debrief = debrief;
-  const done = (r: OpsResult): OpsResult => { debrief.endedAt = Date.now(); return { ...r, debrief }; };
+  // Cumulative billed-token budget for THIS task. Registered so callLLM feeds it for EVERY call
+  // tagged with this taskId — loop steps and tool-internal calls (PDF extraction, attachment
+  // reads, drafting) alike; done() unregisters on every exit path (compare-and-delete, so an
+  // abandoned timed-out leg can't evict the escalation leg's budget under the same id).
+  const budget = new TaskBudget();
+  registerTaskBudget(task.id, budget);
+  const done = (r: OpsResult): OpsResult => {
+    unregisterTaskBudget(task.id, budget);
+    debrief.endedAt = Date.now();
+    return { ...r, debrief };
+  };
 
   // read_chat_attachment registers only when the task actually carries chat media (every kind).
   const tools = toolsForKind(task.kind, { chatMediaCount: flattenChatMedia(task.media).length });
@@ -210,11 +223,9 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // media_analysis rows are seeded on the same rationale — they ARE prior tool-derived results.
   const toolCorpus: string[] = [...(seedCorpus ?? []), ...mediaAnalysis.map(e => `PRIOR MEDIA ANALYSIS:\n${e.content}`)];
   const softGround = [task.request, task.addressHint, task.dealHint].filter(Boolean).join('\n');
-  // Cumulative billed-token budget for THIS task (actual provider usage, so it sees server-side
-  // web-search billing the per-call estimate can't). Exhaustion stops researching and wraps up
-  // with what's in hand; the flag keeps a resulting miss out of the escalation path (triage maps
-  // 'budget' to give_up — a second max-effort loop is the one thing a tripped breaker must not buy).
-  const budget = new TaskBudget();
+  // Budget exhaustion stops researching and wraps up with what's in hand; the flag keeps a
+  // resulting miss out of the escalation path (triage maps 'budget' to give_up — a second
+  // max-effort loop is the one thing a tripped breaker must not buy).
   let budgetExhausted = false;
   const finalize = async (text: string | null): Promise<OpsResult> => {
     const g = await groundOrDowngrade(text ?? 'no result', toolCorpus.join('\n\n'), softGround, {
@@ -293,8 +304,9 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       // signal reaches the SDK: an orchestrator timeout aborts the in-flight HTTP request itself,
       // not just this loop at the next step check — an Ops call can run for minutes, and July 24
       // showed an abandoned leg billing a full extra step alongside the escalation.
+      // Usage lands on `budget` via callLLM's reportTaskUsage (keyed by trace.taskId) — no
+      // explicit add here, or loop steps would double-count.
       const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
-      budget.add(res.usage);
 
       if (res.toolCalls.length === 0) {
         // One-time completeness nudge: a cross-deal question answered without enumerating first is
@@ -323,8 +335,22 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
 
       messages.push({ role: 'assistant', content: res.text ?? '(running tools)' });
 
+      // Per-step tool-call ceiling: a tool-happy model requesting dozens of parallel reads/parses
+      // in one step is a cost bug, not diligence — each dropped call is named so the model can
+      // re-request what still matters next step.
+      const toolCalls = res.toolCalls.slice(0, OPS_MAX_TOOL_CALLS_PER_STEP);
+      const dropped = res.toolCalls.slice(OPS_MAX_TOOL_CALLS_PER_STEP);
       const lines: string[] = [];
-      for (const call of res.toolCalls) {
+      if (dropped.length) {
+        lines.push(`NOTE: only the first ${OPS_MAX_TOOL_CALLS_PER_STEP} tool calls of this step ran; dropped: ${dropped.map(c => c.name).join(', ')}. Re-request any that still matter.`);
+      }
+      for (const call of toolCalls) {
+        // Tool-internal LLM calls (PDF parses, attachment reads) bill against this same budget —
+        // stop mid-step once it trips instead of paying for the rest of the batch.
+        if (budget.exceeded()) {
+          lines.push(`TOOL ${call.name} SKIPPED: task token budget exhausted — answer from what you have.`);
+          continue;
+        }
         if (ENUM_TOOLS.has(call.name)) enumerated = true;
         if (SEARCH_TOOLS.has(call.name)) searchFormulations.add(normalizeFormulation(call.name, call.input));
         if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);

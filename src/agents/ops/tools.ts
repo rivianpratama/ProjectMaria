@@ -596,6 +596,8 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           mimeType: input.mime_type ? String(input.mime_type) : undefined,
           sizeBytes: input.size_bytes ? Number(input.size_bytes) : undefined,
           dealId,
+          chatId: task.chatId,
+          taskId: task.id,
         });
         if (res.status !== 'ok') return { result: `extraction ${res.status}${res.warning ? `: ${res.warning}` : ''}` };
         return { result: JSON.stringify(res.facts) };
@@ -633,6 +635,8 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           address: input.address ? String(input.address) : undefined,
           instructions: String(input.instructions),
           tone: input.tone as 'standard' | 'firm' | 'warm' | undefined,
+          chatId: task.chatId,
+          taskId: task.id,
         });
         if (d.status !== 'ok') return { result: 'draft failed' };
         return { result: `Subject: ${d.subject}\n\n${d.body}\n\n(context used: ${d.contextUsed.join(', ') || 'none'})` };

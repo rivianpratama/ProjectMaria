@@ -9,7 +9,7 @@ import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import { shouldFallback } from './fallbackPolicy.js';
-import { checkCallBudgets } from './budget.js';
+import { checkCallBudgets, reportTaskUsage } from './budget.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
 
 const anthropic = new Anthropic();
@@ -365,6 +365,9 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
       }
     }
   }
+  // Feed the task's budget (if one is registered for this taskId) — the single accounting path
+  // that sees loop steps AND tool-internal calls alike.
+  reportTaskUsage(req.trace?.taskId, result.usage);
   record({
     type: 'llm', role: req.role, label: req.trace?.label,
     chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,

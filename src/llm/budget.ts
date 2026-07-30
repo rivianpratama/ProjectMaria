@@ -55,6 +55,29 @@ export class TaskBudget {
   spentTokens(): number { return this.spent; }
 }
 
+// Task-budget registry: the SINGLE accounting path for a task's spend. callLLM reports every
+// successful call's usage against trace.taskId, so tool-INTERNAL calls (PDF extraction, attachment
+// reads, email drafting — each its own callLLM under the same taskId) hit the same budget as the
+// loop's own steps. Without this, only loop steps were metered and a tool-happy model could spend
+// unbounded tokens through tools while the 750k breaker never tripped.
+const taskBudgets = new Map<string, TaskBudget>();
+
+export function registerTaskBudget(taskId: string, budget: TaskBudget): void {
+  taskBudgets.set(taskId, budget);
+}
+
+/** Compare-and-delete: an abandoned (timed-out) leg's late cleanup must not evict the escalation
+ *  leg's budget, which re-registers under the same task id. */
+export function unregisterTaskBudget(taskId: string, budget: TaskBudget): void {
+  if (taskBudgets.get(taskId) === budget) taskBudgets.delete(taskId);
+}
+
+/** Called by callLLM after every successful call. No-op for untracked tasks/roles. */
+export function reportTaskUsage(taskId: string | undefined, usage?: LlmResult['usage']): void {
+  if (!taskId || !usage) return;
+  taskBudgets.get(taskId)?.add(usage);
+}
+
 // ── (c) daily per-role kill switch ──────────────────────────────────────────
 
 /** Daily billed-token cap for the ops+ops_escalation roles combined. 0 = off. */
