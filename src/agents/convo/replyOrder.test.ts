@@ -5,9 +5,9 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderReplyOrder, handleCancelResearch } from './shared.js';
+import { renderReplyOrder, handleCancelResearch, renderActiveOps } from './shared.js';
 import { dateTimeInZone } from '../../pipeline/zonedTime.js';
-import { markOpsStart, markOpsDone, isOpsCancelled, getActiveOps, __resetOpsCoordination } from '../../state/opsCoordination.js';
+import { markOpsStart, markOpsDone, isOpsCancelled, getActiveOps, __resetOpsCoordination, type ActiveOps } from '../../state/opsCoordination.js';
 import type { StoredMessage } from '../../state/conversation.js';
 
 const NOW = dateTimeInZone('2026-07-06', { hour: 21, minute: 14 });
@@ -123,4 +123,51 @@ test('double-cancel: second call finds nothing running (idempotent, honest)', ()
   const second = handleCancelResearch('', 'chatA');
   assert.equal(second?.kind, 'nothing_found');
   markOpsDone('chatA', 't1'); // cleanup
+});
+
+// ── renderActiveOps ──────────────────────────────────────────────────────────
+
+const active = (o: Partial<ActiveOps> & { request: string }): ActiveOps => ({
+  taskId: 't', kind: 'general', startedAt: Date.now(), ...o,
+});
+
+test('empty list renders nothing', () => {
+  assert.equal(renderActiveOps([]), '');
+});
+
+test('a bare entry (no milestone) renders elapsed but no "right now" clause', () => {
+  const out = renderActiveOps([active({ request: 'pull comps for 41 Oak', startedAt: Date.now() - 125_000 })]);
+  assert.match(out, /You're already pulling something for them right now/);
+  assert.match(out, /"pull comps for 41 Oak" — started ~2m ago/);
+  assert.ok(!out.includes('right now:')); // no milestone → no activity clause
+  assert.match(out, /haven't heard back yet/); // user-requested framing
+});
+
+test('an entry with a milestone renders the mapped phrase + elapsed', () => {
+  const out = renderActiveOps([active({ request: 'scan the inbox', lastMilestone: 'search_deal_emails', startedAt: Date.now() - 40_000 })]);
+  assert.match(out, /"scan the inbox" — started ~40s ago, right now: digging through emails/);
+});
+
+test('an unmapped milestone key omits the activity clause (safe fallback)', () => {
+  const out = renderActiveOps([active({ request: 'do the thing', lastMilestone: 'some_unlisted_tool' })]);
+  assert.ok(!out.includes('right now:'));
+});
+
+test('a scheduled entry gets the scheduled paragraph, not the "waiting on a reply" framing', () => {
+  const out = renderActiveOps([active({ request: 'weekly Maplewood sweep', origin: 'scheduled', lastMilestone: 'lookup_property' })]);
+  assert.match(out, /a scheduled check they set up earlier/);
+  assert.match(out, /cancel_automation/);
+  assert.match(out, /right now: pulling property data/);
+  assert.ok(!out.includes("haven't heard back yet")); // no user-requested block for a scheduled-only list
+});
+
+test('a mixed list renders both framings', () => {
+  const out = renderActiveOps([
+    active({ taskId: 'u1', request: 'comps on 412 Maple' }),
+    active({ taskId: 's1', request: 'nightly deadline sweep', origin: 'scheduled' }),
+  ]);
+  assert.match(out, /haven't heard back yet/);       // user-requested block present
+  assert.match(out, /"comps on 412 Maple"/);
+  assert.match(out, /a scheduled check they set up earlier/); // scheduled block present
+  assert.match(out, /"nightly deadline sweep"/);
 });

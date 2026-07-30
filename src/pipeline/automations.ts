@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { nextRunAt } from './cron.js';
 import { inQuietHours } from './zonedTime.js';
 import { sweepExpiredShortTerm } from '../db/repositories/memoryShort.js';
+import { hasInFlightRequest } from '../state/opsCoordination.js';
 import { prepareAutonomeJob } from '../agents/autonome/client.js';
 import { runReflexionQueued, reflexionEnabled } from '../agents/reflexion/client.js';
 import type { Automation } from '../db/types.js';
@@ -38,6 +39,10 @@ type SendFollowUp = (chatId: string, content: string | (() => Promise<string | n
 
 const INTERVAL_MS = Number(process.env.AUTONOME_INTERVAL_MS || 60_000);
 const BATCH = Number(process.env.AUTONOME_BATCH || 10);
+// How far to push a needsOps row whose exact research is already running live. 5 min > the 4-min
+// scheduled-Ops timeout, so on re-fire the live run has settled and its 90s "recent" dedupe window
+// has expired — the deferred row then runs fresh instead of being suppressed.
+const DUP_DEFER_MS = Number(process.env.AUTONOME_DUP_DEFER_MS || 5 * 60_000);
 const MAX_ATTEMPTS = 4;
 
 // Quiet hours (9pm–8am, shared definition in zonedTime.ts) apply ONLY to rows with
@@ -69,6 +74,23 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
       if (a.scheduleKind === 'cron' && a.cron) await rescheduleAutomation(a, nextRunAt(a.cron, a.timezone, new Date()));
       else await completeAutomation(a);
       void runReflexionForAutomation(a).catch(e => console.error('[reflexion] scheduled run failed', e));
+      continue;
+    }
+
+    // A live Convo delegation of this EXACT ask is running right now (the user just asked, or a
+    // prior lease-lapse re-claim is mid-flight) — don't double-spend Ops on the identical research.
+    // Kind-agnostic on purpose: the row's opsKind and the kind Convo chose for the same wording
+    // routinely differ. deferAutomation (not reschedule/complete) releases the lease, re-arms a
+    // claim-retired row, and rolls back run_count — a skipped occurrence never counts as a run.
+    if (a.needsOps && hasInFlightRequest(a.chatId, a.instruction)) {
+      if (a.scheduleKind === 'cron' && a.cron) {
+        // Skip this occurrence: the user is already getting the identical answer live.
+        await deferAutomation(a, nextRunAt(a.cron, a.timezone, new Date()));
+      } else {
+        // A one-time reminder is at-least-once — defer past the live run, never skip it.
+        await deferAutomation(a, new Date(Date.now() + DUP_DEFER_MS).toISOString());
+      }
+      console.log(`[autonome] deferred automation ${a.id} — identical research already in flight`);
       continue;
     }
 

@@ -12,6 +12,8 @@ import { randomUUID } from 'node:crypto';
 import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
 import { runTask } from '../ops/client.js';
+import { markOpsStart, markOpsDone, isOpsCancelled, noteOpsProgress } from '../../state/opsCoordination.js';
+import { withDeadline, DeadlineError } from '../deadline.js';
 import { createConsentLink } from '../../oauth/google.js';
 import { getConversation, StoredMessage } from '../../state/conversation.js';
 import { buildUserMemory } from '../../memory/wrappers.js';
@@ -37,6 +39,11 @@ const HISTORY_WINDOW = 10;
 // to "not live" (never barge). Don't reuse this shortcut where facts depend on ordering —
 // interveningMessages does it properly on a single clock.
 const LIVE_EXCHANGE_MS = 90_000;
+
+// Hard cap on a scheduled Ops run. MUST stay under STALE_MS (5 min in opsCoordination) — an entry
+// that overruns it silently drops from getActiveOps mid-run — and well under the 10-min claim lease,
+// so a cron row is never re-claimed while its own run is still going. Defaults to the live-path knob.
+const AUTONOME_OPS_TIMEOUT_MS = Number(process.env.AUTONOME_OPS_TIMEOUT_MS || process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000);
 
 function buildOpsTask(a: Automation): OpsTask {
   return {
@@ -130,19 +137,48 @@ function formatHistory(messages: StoredMessage[]): LlmMessage[] {
 export async function prepareAutonomeJob(a: Automation): Promise<{ voice: () => Promise<string | null> }> {
   // Resolve fresh data first if the automation needs it.
   let result: OpsResult | null = null;
+  let cancelledByUser = false;
   if (a.needsOps) {
     const task = buildOpsTask(a);
     record({
       type: 'delegation', chatId: a.chatId, handle: a.agentHandle, taskId: task.id,
       label: `autonome:${task.kind}`, detail: { source: a.source, instruction: a.instruction },
     });
-    result = await runTask(task);
+    // Register in the coordination map so this scheduled run is visible to Convo (its "already
+    // pulling" prompt section + status), suppresses an identical live delegation, and is reachable
+    // by cancel_research — none of which it was when runTask ran bare.
+    const abort = new AbortController();
+    markOpsStart(a.chatId, task.id, { kind: task.kind, request: task.request, origin: 'scheduled' }, abort);
+    try {
+      // Milestones feed the registry (so Convo can see what the scheduled pull is doing) but never
+      // voice — scheduled runs stay silent until the reach-out lands.
+      const run = runTask(task, key => noteOpsProgress(a.chatId, task.id, key), abort.signal);
+      try {
+        result = await withDeadline(run, AUTONOME_OPS_TIMEOUT_MS, `autonome ops ${task.id}`);
+      } catch (err) {
+        if (!(err instanceof DeadlineError)) throw err;
+        // Same abandoned-leg discipline as the orchestrator: abort the in-flight request and wait
+        // (bounded) for the leg to settle so it doesn't keep billing tools/LLM in the background.
+        abort.abort();
+        await Promise.race([run.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
+        record({ type: 'event', chatId: a.chatId, handle: a.agentHandle, taskId: task.id, label: 'autonome:ops-timeout', detail: { ms: AUTONOME_OPS_TIMEOUT_MS } });
+        // A synthetic error result folds into buildBrief's branch C ("the data step didn't land").
+        result = { taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that' };
+      }
+      // Capture BEFORE markOpsDone clears the entry: a cancel_research mid-run silences THIS
+      // occurrence, but the runner still reschedules the series (cancel_automation kills the series).
+      cancelledByUser = isOpsCancelled(a.chatId, task.id);
+    } finally {
+      markOpsDone(a.chatId, task.id);
+    }
     if (result.status === 'needs_auth' && !result.authUrl) {
       result.authUrl = await createConsentLink(a.agentHandle, a.chatId, {
         kind: 'reply_in_chat', chatId: a.chatId, agentHandle: a.agentHandle, request: a.instruction,
       });
     }
   }
+  // User killed this occurrence via cancel_research — stay silent (the mouth drops a null thunk).
+  if (cancelledByUser) return { voice: () => Promise.resolve(null) };
   return { voice: () => voiceAutonomeJob(a, result) };
 }
 

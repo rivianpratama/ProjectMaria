@@ -17,6 +17,9 @@ interface InFlightEntry {
   request: string;
   normKey: string;
   startedAt: number; // epoch ms (app clock — only ever compared to Date.now())
+  origin?: 'scheduled';     // set for Autonome-scheduled runs; user-delegated runs leave it unset
+  lastMilestone?: string;   // most recent user-noticeable tool the run started (raw onProgress key)
+  milestoneAt?: number;     // epoch ms that milestone landed — lets Convo say what's happening NOW
   cancel?: AbortController; // aborts the running task's step loop (best-effort, token-saving)
   cancelled?: boolean;      // the load-bearing flag: the orchestrator suppresses delivery on it
 }
@@ -37,12 +40,13 @@ export function normalizeRequest(kind: string, request: string): string {
 }
 
 /** Record that an Ops task just started for a chat. Call SYNCHRONOUSLY before `void runOps...`.
- *  Pass the task's AbortController so a user cancel can reach the running loop. */
-export function markOpsStart(chatId: string, taskId: string, info: { kind: TaskKind; request: string }, cancel?: AbortController): void {
+ *  Pass the task's AbortController so a user cancel can reach the running loop.
+ *  `origin: 'scheduled'` marks an Autonome background run (framed differently in Convo's prompt). */
+export function markOpsStart(chatId: string, taskId: string, info: { kind: TaskKind; request: string; origin?: 'scheduled' }, cancel?: AbortController): void {
   const normKey = normalizeRequest(info.kind, info.request);
   const now = Date.now();
   const byTask = inFlight.get(chatId) ?? new Map<string, InFlightEntry>();
-  byTask.set(taskId, { kind: info.kind, request: info.request, normKey, startedAt: now, cancel });
+  byTask.set(taskId, { kind: info.kind, request: info.request, normKey, startedAt: now, origin: info.origin, cancel });
   inFlight.set(chatId, byTask);
   const ring = recentlyDelegated.get(chatId) ?? new Map<string, number>();
   ring.set(normKey, now);
@@ -84,6 +88,23 @@ export function refreshOpsStart(chatId: string, taskId: string): void {
   if (entry && !entry.cancelled) entry.startedAt = Date.now();
 }
 
+/**
+ * Record the latest user-noticeable milestone for an in-flight run — the tool it just started
+ * (a stable key like 'search_deal_emails'). Fed by runTask's onProgress signal; this is what lets
+ * Convo answer "how's that going?" with what the run is ACTUALLY doing instead of a generic beat.
+ * Unlike the texted progress pings (throttled to 1/run so the user isn't spammed), EVERY milestone
+ * updates the registry — the throttle is about the mouth, not about what Convo is allowed to know.
+ * In-place; no-op if the entry is gone or cancelled (a timed-out abandoned leg's late milestones
+ * must never resurrect or mutate a cleared/cancelled entry — mirrors refreshOpsStart's discipline).
+ */
+export function noteOpsProgress(chatId: string, taskId: string, milestoneKey: string): void {
+  const entry = inFlight.get(chatId)?.get(taskId);
+  if (entry && !entry.cancelled) {
+    entry.lastMilestone = milestoneKey;
+    entry.milestoneAt = Date.now();
+  }
+}
+
 /** Clear a single finished task. Call from runOpsAndFollowUp's finally, AFTER the result handoff. */
 export function markOpsDone(chatId: string, taskId: string): void {
   const byTask = inFlight.get(chatId);
@@ -92,7 +113,15 @@ export function markOpsDone(chatId: string, taskId: string): void {
   if (byTask.size === 0) inFlight.delete(chatId);
 }
 
-export interface ActiveOps { taskId: string; kind: TaskKind; request: string; startedAt: number }
+export interface ActiveOps {
+  taskId: string;
+  kind: TaskKind;
+  request: string;
+  startedAt: number;
+  origin?: 'scheduled';
+  lastMilestone?: string;
+  milestoneAt?: number;
+}
 
 /** Snapshot of research currently running for this chat (stale and cancelled entries filtered out —
  *  a cancelled task must stop reading as "still pulling" the moment the user killed it). */
@@ -102,7 +131,25 @@ export function getActiveOps(chatId: string): ActiveOps[] {
   const now = Date.now();
   return [...byTask.entries()]
     .filter(([, e]) => now - e.startedAt < STALE_MS && !e.cancelled)
-    .map(([taskId, e]) => ({ taskId, kind: e.kind, request: e.request, startedAt: e.startedAt }));
+    .map(([taskId, e]) => ({ taskId, kind: e.kind, request: e.request, startedAt: e.startedAt, origin: e.origin, lastMilestone: e.lastMilestone, milestoneAt: e.milestoneAt }));
+}
+
+/**
+ * Kind-agnostic "is THIS exact ask running right now?" — matches on the normalized request text
+ * alone, across any TaskKind. The Autonome scheduler uses this before firing a needsOps job: the
+ * row's opsKind and the kind Convo's model picked for the same wording routinely differ, so the
+ * kind-scoped isDuplicateDelegation would miss the overlap. Full-request equality makes cross-kind
+ * false positives negligible. Same freshness/cancel filters as getActiveOps.
+ */
+export function hasInFlightRequest(chatId: string, request: string): boolean {
+  const byTask = inFlight.get(chatId);
+  if (!byTask) return false;
+  const now = Date.now();
+  const norm = request.trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const e of byTask.values()) {
+    if (now - e.startedAt < STALE_MS && !e.cancelled && e.request.trim().toLowerCase().replace(/\s+/g, ' ') === norm) return true;
+  }
+  return false;
 }
 
 /**

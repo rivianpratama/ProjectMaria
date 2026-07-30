@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   markOpsStart, markOpsDone, getActiveOps, isDuplicateDelegation,
-  requestOpsCancel, isOpsCancelled, refreshOpsStart,
+  requestOpsCancel, isOpsCancelled, refreshOpsStart, noteOpsProgress, hasInFlightRequest,
   normalizeRequest, __resetOpsCoordination,
 } from './opsCoordination.js';
 
@@ -123,5 +123,70 @@ test('refreshOpsStart preserves a cancelled entry (never resurrects it)', () => 
 test('refreshOpsStart is a no-op on a missing entry (never throws)', () => {
   __resetOpsCoordination();
   assert.doesNotThrow(() => refreshOpsStart('chatA', 'nope'));
+  assert.equal(getActiveOps('chatA').length, 0);
+});
+
+test('origin is exposed via getActiveOps for scheduled runs; unset stays undefined (back-compat)', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'user1', { kind: 'general', request: 'live ask' });
+  markOpsStart('chatA', 'sched1', { kind: 'general', request: 'scheduled ask', origin: 'scheduled' });
+  const byTask = Object.fromEntries(getActiveOps('chatA').map(o => [o.taskId, o]));
+  assert.equal(byTask['user1'].origin, undefined);
+  assert.equal(byTask['sched1'].origin, 'scheduled');
+});
+
+test('noteOpsProgress records the latest milestone; a later call overwrites', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' });
+  noteOpsProgress('chatA', 'task1', 'search_deal_emails');
+  let active = getActiveOps('chatA')[0];
+  assert.equal(active.lastMilestone, 'search_deal_emails');
+  assert.equal(typeof active.milestoneAt, 'number');
+  noteOpsProgress('chatA', 'task1', 'lookup_property');
+  active = getActiveOps('chatA')[0];
+  assert.equal(active.lastMilestone, 'lookup_property'); // most recent wins
+});
+
+test('noteOpsProgress is a no-op on a missing entry and on a cancelled entry', () => {
+  __resetOpsCoordination();
+  assert.doesNotThrow(() => noteOpsProgress('chatA', 'nope', 'read_email'));
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' }, new AbortController());
+  requestOpsCancel('chatA', 'task1');
+  // A late milestone from an abandoned/cancelled leg must not mutate or resurrect the entry.
+  noteOpsProgress('chatA', 'task1', 'read_email');
+  assert.equal(getActiveOps('chatA').length, 0); // still hidden (cancelled)
+});
+
+test('hasInFlightRequest matches case/whitespace-insensitively across a DIFFERENT kind', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'dealmachine', request: 'Comps on 412 Maple' });
+  // The scheduler's row keyed this ask under 'general', but the running one is 'dealmachine' —
+  // kind-agnostic match still fires.
+  assert.equal(hasInFlightRequest('chatA', 'comps on   412 maple'), true);
+  assert.equal(hasInFlightRequest('chatA', 'comps on 999 oak'), false);
+});
+
+test('hasInFlightRequest is chat-scoped and clears with the task', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'weekly sweep' });
+  assert.equal(hasInFlightRequest('chatB', 'weekly sweep'), false); // other chat never sees it
+  markOpsDone('chatA', 'task1');
+  assert.equal(hasInFlightRequest('chatA', 'weekly sweep'), false); // gone after done
+});
+
+test('hasInFlightRequest ignores a cancelled run (a scheduled fire must not be blocked by it)', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'weekly sweep' }, new AbortController());
+  assert.equal(hasInFlightRequest('chatA', 'weekly sweep'), true);
+  requestOpsCancel('chatA', 'task1');
+  assert.equal(hasInFlightRequest('chatA', 'weekly sweep'), false);
+});
+
+test('a scheduled entry is cancellable like any other run', () => {
+  __resetOpsCoordination();
+  const cancel = new AbortController();
+  markOpsStart('chatA', 'sched1', { kind: 'general', request: 'scheduled sweep', origin: 'scheduled' }, cancel);
+  assert.equal(requestOpsCancel('chatA', 'sched1'), 'signalled');
+  assert.equal(cancel.signal.aborted, true);
   assert.equal(getActiveOps('chatA').length, 0);
 });

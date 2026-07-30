@@ -17,7 +17,7 @@ import { validateDirective } from '../../memory/preferences.js';
 import { FACT_KEYS } from '../../memory/mediumTerm.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
 import { isGroupHandle } from '../../memory/identity.js';
-import { isDuplicateDelegation, getActiveOps, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
+import { isDuplicateDelegation, getActiveOps, hasInFlightRequest, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
 import { needsGrounding, salvageHoldingText } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
@@ -311,10 +311,56 @@ function renderToolDocs(tools: LlmToolDef[]): string {
   ].join('\n\n');
 }
 
-function renderActiveOps(activeOps: ActiveOps[]): string {
+// Maps Ops's progress milestone keys (the tool that just started — see PROGRESS_PHRASE_TOOLS in
+// ops/client.ts) to a short user-meaning phrase, so Convo can say WHAT a run is doing rather than a
+// generic "still on it". Unmapped keys render no "right now" clause (safe fallback).
+const MILESTONE_PHRASES: Record<string, string> = {
+  list_all_deals: 'scanning the pipeline',
+  pipeline_deadline_sweep: 'scanning the pipeline',
+  pipeline_closing_week: 'scanning the pipeline',
+  pipeline_open_contingencies: 'scanning the pipeline',
+  pipeline_stalled: 'scanning the pipeline',
+  search_deal_emails: 'digging through emails',
+  search_inbox_local: 'digging through emails',
+  read_email: 'digging through emails',
+  read_attachment: 'reading documents',
+  read_chat_attachment: 'reading documents',
+  extract_contract_facts: 'reading documents',
+  lookup_property: 'pulling property data',
+  dealmachine_request: 'pulling property data',
+  assemble_party_map: 'pulling deal history',
+  client_history: 'pulling deal history',
+};
+
+/** Friendly elapsed label from an in-flight run's startedAt: "~40s", "~2m". */
+function elapsedLabel(startedAt: number): string {
+  const secs = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+  return secs < 60 ? `~${secs}s` : `~${Math.round(secs / 60)}m`;
+}
+
+/** One status line per in-flight run: the ask, how long it's been going, and — when Ops has
+ *  signalled a milestone — what it's doing right now (mapped from the tool to user-meaning). */
+function opsStatusLine(o: ActiveOps): string {
+  const phrase = o.lastMilestone ? MILESTONE_PHRASES[o.lastMilestone] : undefined;
+  return `- "${o.request}" — started ${elapsedLabel(o.startedAt)} ago${phrase ? `, right now: ${phrase}` : ''}`;
+}
+
+// Exported for unit tests (same pattern as renderReplyOrder).
+export function renderActiveOps(activeOps: ActiveOps[]): string {
   if (!activeOps.length) return '';
-  const items = activeOps.map(o => `"${o.request}"`).join(', ');
-  return `\n\n## You're already pulling something for them right now\nYou're mid-research on: ${items}.\nIf their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Check the thread and the timestamps first — if the answer already landed in a recent bubble of yours, their ack is just closing the loop: close it warmly (a tiny ack or a reaction) and say nothing about still working. Only if the result genuinely has NOT gone out yet does one short "still on it" beat fit. Either way, only delegate if they've clearly asked for something genuinely different.\nIf they tell you to STOP ("stop", "cancel that", "nevermind", "forget it"): call cancel_research. One lookup running → cancel it right away (empty match) and confirm lightly. Several running and they didn't say which → ask which one in ONE short bubble first (the list above names them), no cancel yet. A bare "ok"/"thanks" is NEVER a cancel.`;
+  const requested = activeOps.filter(o => o.origin !== 'scheduled');
+  const scheduled = activeOps.filter(o => o.origin === 'scheduled');
+  const blocks: string[] = ["## You're already pulling something for them right now"];
+  if (requested.length) {
+    blocks.push(`You're mid-research and they haven't heard back yet:\n${requested.map(opsStatusLine).join('\n')}`);
+  }
+  blocks.push('If their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Check the thread and the timestamps first — if the answer already landed in a recent bubble of yours, their ack is just closing the loop: close it warmly (a tiny ack or a reaction) and say nothing about still working. Only if the result genuinely has NOT gone out yet does one short "still on it" beat fit. Either way, only delegate if they\'ve clearly asked for something genuinely different.');
+  blocks.push('If they ask how it\'s going, answer from the status above in your own words — one short bubble naming what it\'s doing and roughly how long it\'s been ("still digging through the emails, couple minutes in") — never invent progress beyond what the status shows.');
+  if (scheduled.length) {
+    blocks.push(`Also running right now — a scheduled check they set up earlier (they did NOT just ask for this):\n${scheduled.map(opsStatusLine).join('\n')}\nDon't say "still on it" as if you're answering them. But if their new message asks about that same thing, do NOT delegate_to_ops for it — tell them you're actually pulling exactly that right now and it'll reach them in a moment. cancel_research stops this run; if they want the recurring check itself gone, that's cancel_automation.`);
+  }
+  blocks.push('If they tell you to STOP ("stop", "cancel that", "nevermind", "forget it"): call cancel_research. One lookup running → cancel it right away (empty match) and confirm lightly. Several running and they didn\'t say which → ask which one in ONE short bubble first (the list above names them), no cancel yet. A bare "ok"/"thanks" is NEVER a cancel.');
+  return `\n\n${blocks.join('\n')}`;
 }
 
 /**
@@ -915,9 +961,9 @@ export async function processConvoResult(args: {
       && handle && chatContext?.senderHandle) {
     const lastUser = textToSend ?? '';
     // In-flight dedup must be KIND-AGNOSTIC: the running task may have been delegated under any
-    // kind, while the gate would key its check as 'general' and miss it.
-    const normText = lastUser.trim().toLowerCase().replace(/\s+/g, ' ');
-    const alreadyRunning = getActiveOps(chatId).some(a => a.request.trim().toLowerCase().replace(/\s+/g, ' ') === normText);
+    // kind, while the gate would key its check as 'general' and miss it. hasInFlightRequest is the
+    // shared source of truth for that match (same normalization + freshness/cancel filters).
+    const alreadyRunning = hasInFlightRequest(chatId, lastUser);
     if (needsGrounding(lastUser) === 'yes' && !alreadyRunning && isDuplicateDelegation(chatId, 'general', lastUser) !== 'in_flight') {
       // Tier-first freshness: the newest short-term research/media row; legacy prefs stash as
       // the soak-window fallback. Both kinds — the running task may have been either.

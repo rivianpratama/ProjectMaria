@@ -7,7 +7,7 @@ import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { addShortTerm } from '../db/repositories/memoryShort.js';
 import { buildUserMemory } from '../memory/wrappers.js';
-import { markOpsDone, isOpsCancelled, refreshOpsStart } from '../state/opsCoordination.js';
+import { markOpsDone, isOpsCancelled, refreshOpsStart, noteOpsProgress } from '../state/opsCoordination.js';
 import { detectCause, decide, splitMiss, buildEscalationMetaPrompt, type TriageDecision } from './ops/triage.js';
 import { OPS_ESCALATION_ENABLED, OPS_ESCALATION_TIMEOUT_MS, PROVIDERS, MODELS } from '../llm/models.js';
 import { selectInterveningUserMessages } from './interveningMessages.js';
@@ -472,7 +472,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     // Keep the promise: on timeout we must WAIT for the aborted leg to actually settle before the
     // escalation starts, or the two legs bill tools + LLM steps concurrently (July 24: ops:step5
     // landed after ops-esc:step0-2 had already run).
-    const primaryRun = runTask(task, milestoneKey => { void primary.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, primaryAbort.signal), sink);
+    const primaryRun = runTask(task, milestoneKey => { noteOpsProgress(task.chatId, task.id, milestoneKey); void primary.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, primaryAbort.signal), sink);
     try {
       result = await withDeadline(primaryRun, OPS_TASK_TIMEOUT_MS, `ops task ${task.id}`);
     } catch (err) {
@@ -545,7 +545,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         // and wait (bounded) for the leg to settle — otherwise a timed-out escalation keeps
         // running tools + max-effort LLM steps in the background while the reply composes.
         const escAbort = new AbortController();
-        const escRun = runTask(escTask, milestoneKey => { void esc.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, escAbort.signal), undefined, priorCorpus);
+        const escRun = runTask(escTask, milestoneKey => { noteOpsProgress(escTask.chatId, escTask.id, milestoneKey); void esc.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, escAbort.signal), undefined, priorCorpus);
         try {
           result = await withDeadline(escRun, OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`);
         } catch (err) {
