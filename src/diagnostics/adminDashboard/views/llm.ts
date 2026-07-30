@@ -23,6 +23,9 @@ export const LLM_HTML = `
   <input id="llm-handle" placeholder="filter by handle" style="width:170px">
   <span class="pill" id="llm-note" hidden></span>
 </div>
+<h3 class="sh">Today (UTC)</h3>
+<div class="cards" id="llm-today"></div>
+<h3 class="sh">Window</h3>
 <div class="cards" id="llm-cards"></div>
 <div class="cards" style="margin-top:.8rem">
   <div class="cardbox" style="grid-column:1/-1"><div class="ct">calls per hour <span id="llm-hourly-note"></span></div><div id="llm-hourly"></div></div>
@@ -46,10 +49,30 @@ export const LLM_JS = `
   function card(t, v, s){
     return '<div class="cardbox"><div class="ct">'+M.esc(t)+'</div><div class="cv">'+v+'</div>'+(s?'<div class="cs">'+s+'</div>':'')+'</div>';
   }
+  function fmtUsd(v){ return '$'+(v>=10 ? v.toFixed(2) : v.toFixed(3)); }
+  // tokens vs a daily cap: red once the kill switch is within 20% of tripping.
+  function capStyle(tokens, cap){
+    if (!cap) return {text: M.fmtNum(tokens)+' \\u00B7 no cap', hot: false};
+    var pct = Math.round(100*tokens/cap);
+    return {text: M.fmtNum(tokens)+' / '+M.fmtNum(cap)+' ('+pct+'%)', hot: pct >= 80};
+  }
+  function renderToday(today){
+    var roles = (today.roles||[]).slice(0,4).map(function(r){
+      return M.esc(r.role)+' '+fmtUsd(r.estCostUsd||0);
+    }).join(' \\u00B7 ') || 'no calls yet';
+    var caps = today.caps||{};
+    var ops = capStyle(today.opsTokens||0, caps.ops);
+    var all = capStyle(today.totalTokens||0, caps.global);
+    document.getElementById('llm-today').innerHTML =
+      card('est. spend today', fmtUsd(today.estCostUsd||0), roles)
+      + card('ops tokens vs daily cap', ops.hot?('<span style="color:var(--err)">'+ops.text+'</span>'):ops.text, 'ops + ops_escalation')
+      + card('all tokens vs daily cap', all.hot?('<span style="color:var(--err)">'+all.text+'</span>'):all.text, 'every role');
+  }
   function render(j){
-    var fp = JSON.stringify([j.since, j.totals, (j.hourly||[]).length, (j.slowest||[]).length, (j.roleStats||[]).length, cur.handle]);
+    var fp = JSON.stringify([j.since, j.totals, j.today, (j.hourly||[]).length, (j.slowest||[]).length, (j.roleStats||[]).length, cur.handle]);
     M.renderIf('llm:all', fp, function(){
       var t = j.totals||{};
+      renderToday(j.today||{});
       document.getElementById('llm-cards').innerHTML =
         card('calls ('+M.esc(j.since)+')', M.fmtNum(t.calls||0), M.fmtNum(t.inputTokens||0)+' in \\u00B7 '+M.fmtNum(t.outputTokens||0)+' out')
         + card('total tokens', M.fmtNum(t.totalTokens||0), 'incl. cache')

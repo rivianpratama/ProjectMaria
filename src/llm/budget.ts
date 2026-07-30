@@ -115,6 +115,27 @@ export async function checkDailyBudget(
   }
 }
 
+// ── Rough $ estimation for the dashboard ────────────────────────────────────
+
+// $/Mtok by model-name substring, first match wins. A smoke alarm, not an invoice — rates drift
+// and providers discount; keep entries coarse. Cache reads are counted at 10% of input price.
+const MODEL_PRICES: Array<{ match: RegExp; inPerM: number; outPerM: number }> = [
+  { match: /gpt-5\.6-(sol|luna|terra)-pro/i, inPerM: 15, outPerM: 120 }, // deep-research billing class
+  { match: /opus/i, inPerM: 15, outPerM: 75 },
+  { match: /sonnet/i, inPerM: 3, outPerM: 15 },
+  { match: /haiku/i, inPerM: 1, outPerM: 5 },
+  { match: /deepseek/i, inPerM: 0.1, outPerM: 0.3 },
+  { match: /gemini.*flash/i, inPerM: 0.3, outPerM: 1.2 },
+];
+const DEFAULT_PRICE = { inPerM: 3, outPerM: 15 };
+
+export function estimateCostUsd(model: string, tokens: { inputTokens: number; outputTokens: number; cacheReadTokens?: number }): number {
+  const price = MODEL_PRICES.find(p => p.match.test(model)) ?? DEFAULT_PRICE;
+  return (tokens.inputTokens * price.inPerM
+    + tokens.outputTokens * price.outPerM
+    + (tokens.cacheReadTokens ?? 0) * price.inPerM * 0.1) / 1_000_000;
+}
+
 /** The per-call gate callLLM runs before dispatching any request. */
 export async function checkCallBudgets(req: LlmRequest): Promise<void> {
   const est = estimateInputTokens(req);

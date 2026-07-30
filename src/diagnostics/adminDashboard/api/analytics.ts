@@ -1,8 +1,38 @@
 import { Router, Request, Response } from 'express';
 import { getLlmRoleStats, getLlmHourly, listSlowestCalls } from '../../../db/repositories/tokenUsage.js';
+import { estimateCostUsd, OPS_DAILY_TOKEN_CAP, LLM_DAILY_TOKEN_CAP } from '../../../llm/budget.js';
 import { driver } from '../../../db/client.js';
 import { authed } from '../auth.js';
 import { cached } from '../cache.js';
+
+// Today-UTC spend strip: per-role tokens + rough $ since UTC midnight, with the daily-cap
+// budget guards' ceilings so the dashboard shows how close the kill switches are to tripping.
+async function todaySpend() {
+  const midnight = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  const stats = await getLlmRoleStats(midnight);
+  const byRole = new Map<string, { role: string; calls: number; totalTokens: number; estCostUsd: number }>();
+  let totalTokens = 0;
+  let estCostUsd = 0;
+  let opsTokens = 0;
+  for (const s of stats) {
+    const cost = estimateCostUsd(s.model, { inputTokens: s.inputTokens, outputTokens: s.outputTokens, cacheReadTokens: s.cacheReadTokens });
+    const agg = byRole.get(s.role) ?? { role: s.role, calls: 0, totalTokens: 0, estCostUsd: 0 };
+    agg.calls += s.calls;
+    agg.totalTokens += s.totalTokens;
+    agg.estCostUsd += cost;
+    byRole.set(s.role, agg);
+    totalTokens += s.totalTokens;
+    estCostUsd += cost;
+    if (s.role === 'ops' || s.role === 'ops_escalation') opsTokens += s.totalTokens;
+  }
+  return {
+    roles: [...byRole.values()].sort((a, b) => b.estCostUsd - a.estCostUsd),
+    totalTokens,
+    estCostUsd,
+    opsTokens,
+    caps: { ops: OPS_DAILY_TOKEN_CAP || null, global: LLM_DAILY_TOKEN_CAP || null },
+  };
+}
 
 // LLM call analytics over the durable token_usage ledger.
 
@@ -21,10 +51,11 @@ export function registerAnalyticsRoutes(router: Router): void {
       const handle = req.query.handle ? String(req.query.handle) : undefined;
       const since = Date.now() - WINDOWS[windowKey];
       const payload = await cached(`analytics:${windowKey}:${handle ?? ''}`, 15_000, async () => {
-        const [roleStats, hourly, slowest] = await Promise.all([
+        const [roleStats, hourly, slowest, today] = await Promise.all([
           getLlmRoleStats(since, handle),
           getLlmHourly(since),
           listSlowestCalls(since, 20),
+          todaySpend(),
         ]);
         const totals = roleStats.reduce((acc, s) => ({
           calls: acc.calls + s.calls,
@@ -41,6 +72,7 @@ export function registerAnalyticsRoutes(router: Router): void {
           roleStats,
           hourly,
           slowest,
+          today,
           totals,
           fallbackRate: { calls: denom, fallbacks: totals.fallbacks, rate: denom ? totals.fallbacks / denom : 0 },
           errorRate: { calls: denom, errors: totals.errors, rate: denom ? totals.errors / denom : 0 },
