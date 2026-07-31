@@ -96,6 +96,18 @@ export interface SlowLlmCall {
   chatId: string | null;
 }
 
+export interface LlmErrorCall {
+  createdAt: number;
+  role: string;
+  label: string | null;
+  provider: string;
+  model: string;
+  latencyMs: number | null;
+  error: string | null;
+  handle: string | null;
+  chatId: string | null;
+}
+
 const num = (v: unknown): number => (v == null ? 0 : Number(v));
 const numOrNull = (v: unknown): number | null => (v == null ? null : Number(v));
 
@@ -175,6 +187,38 @@ export async function listSlowestCalls(since: number, limit = 20): Promise<SlowL
     }));
   } catch (error) {
     logDbError('listSlowestCalls', error);
+    return [];
+  }
+}
+
+/** Most recent FAILED LLM calls in the window (status='error'), newest first — the dashboard's
+ *  error log. Errors are already durably recorded by recordLlmError (callLLM.ts); this just reads
+ *  them back. Mirrors listSlowestCalls' shape/limits; returns [] on the memory backend. */
+export async function listRecentErrors(since: number, limit = 20): Promise<LlmErrorCall[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('token_usage')
+      .select('created_at, role, label, provider, model, latency_ms, error, handle, chat_id')
+      .eq('status', 'error')
+      .gte('created_at', new Date(since).toISOString())
+      .order('created_at', { ascending: false })
+      .limit(Math.min(Math.max(limit, 1), 50));
+    if (error) throw error;
+    return ((data ?? []) as Record<string, unknown>[]).map(r => ({
+      createdAt: Date.parse(r.created_at as string),
+      role: r.role as string,
+      label: (r.label as string | null) ?? null,
+      provider: r.provider as string,
+      model: r.model as string,
+      latencyMs: numOrNull(r.latency_ms),
+      error: (r.error as string | null) ?? null,
+      handle: (r.handle as string | null) ?? null,
+      chatId: (r.chat_id as string | null) ?? null,
+    }));
+  } catch (error) {
+    logDbError('listRecentErrors', error);
     return [];
   }
 }

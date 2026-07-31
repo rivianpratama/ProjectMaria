@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { getLlmRoleStats, getLlmHourly, listSlowestCalls } from '../../../db/repositories/tokenUsage.js';
+import { getLlmRoleStats, getLlmHourly, listSlowestCalls, listRecentErrors } from '../../../db/repositories/tokenUsage.js';
 import { estimateCostUsd, OPS_DAILY_TOKEN_CAP, LLM_DAILY_TOKEN_CAP } from '../../../llm/budget.js';
 import { driver } from '../../../db/client.js';
 import { authed } from '../auth.js';
@@ -76,10 +76,11 @@ export function registerAnalyticsRoutes(router: Router): void {
       const payload = await cached(`analytics:${windowKey}:${handle ?? ''}`, 15_000, async () => {
         // The credits fetch has its OWN longer TTL: the analytics payload rebuilds every 15s, but
         // hitting OpenRouter's API that often is wasteful (and the balance moves slowly).
-        const [roleStats, hourly, slowest, today, openrouter] = await Promise.all([
+        const [roleStats, hourly, slowest, errors, today, openrouter] = await Promise.all([
           getLlmRoleStats(since, handle),
           getLlmHourly(since),
           listSlowestCalls(since, 20),
+          listRecentErrors(since, 20),
           todaySpend(),
           cached('openrouter-credits', 300_000, openrouterCredits),
         ]);
@@ -98,6 +99,7 @@ export function registerAnalyticsRoutes(router: Router): void {
           roleStats,
           hourly,
           slowest,
+          errors,
           today,
           openrouter,
           totals,

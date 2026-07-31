@@ -38,6 +38,10 @@ export const LLM_HTML = `
 <div class="tablewrap"><table class="t" id="llm-slow"><thead><tr>
 <th>when</th><th>role</th><th>label</th><th>provider</th><th>model</th><th>latency</th><th>tokens</th><th>handle</th>
 </tr></thead><tbody></tbody></table></div>
+<h3 class="sh">Recent errors <span id="llm-errors-note"></span></h3>
+<div class="tablewrap"><table class="t" id="llm-errors"><thead><tr>
+<th>when</th><th>role</th><th>label</th><th>provider</th><th>model</th><th>latency</th><th>error</th><th>handle</th>
+</tr></thead><tbody></tbody></table></div>
 `;
 
 export const LLM_JS = `
@@ -82,7 +86,7 @@ export const LLM_JS = `
       + creditsCard(openrouter);
   }
   function render(j){
-    var fp = JSON.stringify([j.since, j.totals, j.today, j.openrouter, (j.hourly||[]).length, (j.slowest||[]).length, (j.roleStats||[]).length, cur.handle]);
+    var fp = JSON.stringify([j.since, j.totals, j.today, j.openrouter, (j.hourly||[]).length, (j.slowest||[]).length, (j.errors||[]).length, (j.roleStats||[]).length, cur.handle]);
     M.renderIf('llm:all', fp, function(){
       var t = j.totals||{};
       renderToday(j.today||{}, j.openrouter);
@@ -121,6 +125,21 @@ export const LLM_JS = `
           + '<td><b>'+M.esc(M.fmtMs(r.latencyMs))+'</b></td><td>'+M.fmtNum(r.totalTokens)+'</td>'
           + '<td>'+(r.handle?('<a href="'+M.buildHash('memory',[r.handle])+'">'+M.esc(r.handle)+'</a>'):'\\u2014')+'</td></tr>';
       }).join('') : '<tr><td colspan="8"><div class="empty">no latency data yet</div></td></tr>';
+
+      // Recent errors: durable status='error' rows (see recordLlmError). Full message in the cell's
+      // title attribute; the cell shows a truncated, HTML-escaped preview in the error color.
+      var eb = document.querySelector('#llm-errors tbody');
+      var errs = j.errors||[];
+      document.getElementById('llm-errors-note').textContent = errs.length ? ('('+errs.length+')') : '';
+      eb.innerHTML = errs.length ? errs.map(function(r){
+        var msg = r.error||'\\u2014';
+        var short = msg.length > 90 ? msg.slice(0,90)+'\\u2026' : msg;
+        return '<tr><td>'+M.esc(M.fmtDateTime(r.createdAt))+'</td><td>'+M.esc(r.role)+'</td><td>'+M.esc(r.label||'\\u2014')+'</td>'
+          + '<td>'+M.esc(r.provider)+'</td><td>'+M.esc(r.model)+'</td>'
+          + '<td>'+M.esc(M.fmtMs(r.latencyMs))+'</td>'
+          + '<td title="'+M.esc(msg)+'"><span style="color:var(--err)">'+M.esc(short)+'</span></td>'
+          + '<td>'+(r.handle?('<a href="'+M.buildHash('memory',[r.handle])+'">'+M.esc(r.handle)+'</a>'):'\\u2014')+'</td></tr>';
+      }).join('') : '<tr><td colspan="8"><div class="empty">no errors in this window</div></td></tr>';
     });
     M.ui.setPill('analytics \\u00B7 '+j.since, null);
   }
