@@ -26,6 +26,7 @@ import { parseReply } from '../../pipeline/bubbleJson.js';
 import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTime.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
+import { record } from '../../diagnostics/trace.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
 import { voiceInstant } from '../fallfirm/voiceInstant.js';
 import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
@@ -239,7 +240,13 @@ export function handleCancelResearch(match: string, chatId: string): Outcome | n
 //     about what THEY asked for, never about storage.
 // The remaining failure outcomes are briefs for Fallfirm: behavior language only, no
 // save/store/settings vocabulary for it to pick up.
-async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<Outcome | null> {
+// Returns { note, acted }. `note` is a voiced Outcome (failure/ambiguity) or null. `acted` is true
+// when the directive request actually reached its asked-for end-state — a performed add/update/remove
+// OR a remove that matched nothing (the absence they wanted already holds) — so the caller can give a
+// silent success its own acknowledgment beat (a tapback) instead of leaving the user hanging. `acted`
+// is false for pure no-ops (empty text) and for anything with a `note` (a rejection/ambiguity/snag is
+// its own reply — never also react).
+async function handleUpdateDirectives(input: Record<string, unknown>, handle: string): Promise<{ note: Outcome | null; acted: boolean }> {
   const op = String(input.op ?? '').toLowerCase();
   const text = String(input.text ?? '').trim();
   const match = String(input.match ?? '').trim().toLowerCase();
@@ -252,16 +259,16 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
     nextStep: 'ask them to tell you again in a minute',
   };
 
-  const addAsNew = async (t: string): Promise<Outcome | null> => {
+  const addAsNew = async (t: string): Promise<{ note: Outcome | null; acted: boolean }> => {
     const v = await validateDirective(t);
-    if (!v.ok) return { kind: 'failed', summary: `you can't take that one on because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' };
-    await addDirective(handle, t); // dedupes a restated ask silently; Convo's own confirmation stands
-    return null;
+    if (!v.ok) return { note: { kind: 'failed', summary: `you can't take that one on because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' }, acted: false };
+    await addDirective(handle, t); // dedupes a restated ask silently; the acknowledgment beat stands
+    return { note: null, acted: true };
   };
 
   try {
     if (op === 'add') {
-      if (!text) return null;
+      if (!text) return { note: null, acted: false };
       return await addAsNew(text);
     }
 
@@ -270,25 +277,25 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
     const hits = match ? directives.filter(d => d.text.toLowerCase().includes(match)) : directives;
 
     if (op === 'remove') {
-      // Nothing stored, or nothing matching: the end-state they asked for already holds.
-      if (hits.length === 0) return null;
-      if (hits.length > 1) return { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want dropped", nextStep: 'ask which one they mean, in plain behavior terms' };
+      // Nothing stored, or nothing matching: the end-state they asked for already holds — still an ack.
+      if (hits.length === 0) return { note: null, acted: true };
+      if (hits.length > 1) return { note: { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want dropped", nextStep: 'ask which one they mean, in plain behavior terms' }, acted: false };
       const ok = await retractEntry(handle, hits[0].id);
-      return ok ? null : snag;
+      return ok ? { note: null, acted: true } : { note: snag, acted: false };
     }
     if (op === 'update') {
-      if (!text) return null;
+      if (!text) return { note: null, acted: false };
       // No old rule to change? They just told us the new one — take it as new.
       if (hits.length === 0) return await addAsNew(text);
-      if (hits.length > 1) return { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want changed", nextStep: 'ask which one they mean, in plain behavior terms' };
+      if (hits.length > 1) return { note: { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want changed", nextStep: 'ask which one they mean, in plain behavior terms' }, acted: false };
       const v = await validateDirective(text);
-      if (!v.ok) return { kind: 'failed', summary: `that change can't be made because it ${v.reason}` };
+      if (!v.ok) return { note: { kind: 'failed', summary: `that change can't be made because it ${v.reason}` }, acted: false };
       const ok = await updateDirective(handle, hits[0].id, text);
-      return ok ? null : snag;
+      return ok ? { note: null, acted: true } : { note: snag, acted: false };
     }
-    return null;
+    return { note: null, acted: false };
   } catch (err) {
-    if (err instanceof MediumWriteError) return snag;
+    if (err instanceof MediumWriteError) return { note: snag, acted: false };
     throw err;
   }
 }
@@ -314,6 +321,7 @@ function renderToolDocs(tools: LlmToolDef[]): string {
   return [
     '## Your tools — you act by WRITING them into `"tool_calls"`',
     'The `"tool_calls"` array in your JSON reply is the ONLY way anything actually happens. Saying "let me check" in a bubble runs NOTHING on its own — the matching tool_calls entry is what runs the look. Each entry is `{"name":"<tool>","args":{...}}`: pick the name from the tools below, fill ONLY the args that tool needs, and set every other args field to null. Multiple entries in one turn are fine when the turn genuinely needs them. No tool needed → `"tool_calls": null`.',
+    'An empty `"bubbles"` array is allowed ONLY when the same reply also carries a `send_reaction` call (a reaction-only turn). Any other turn MUST send at least one bubble. Acting through a tool is NOT a reply on its own: saving a preference, setting a reminder, or firing any tool pairs with a short bubble ("got it") or a tapback in the SAME reply. Never leave them with no bubble AND no reaction — a silent tool call reads as ignoring them.',
     ...sections,
   ].join('\n\n');
 }
@@ -717,6 +725,9 @@ export async function processConvoResult(args: {
   let disconnectConfirmation: Outcome | null = null;
   // And for "remember this": a saved important note must never be met with silence.
   let noteConfirmation: Outcome | null = null;
+  // A directive/preference that saved silently (no failure note) — the turn must still acknowledge it
+  // (a tapback, or a voiced line on SMS) so a tool-only reply never leaves the user hanging.
+  let directiveActed = false;
 
   for (const call of res.toolCalls) {
     const input = call.input;
@@ -988,8 +999,9 @@ export async function processConvoResult(args: {
       const note = handleCancelResearch(String(input.match ?? ''), chatId);
       if (note) outcomeParts.push(note);
     } else if (call.name === 'update_directives' && handle) {
-      const note = await handleUpdateDirectives(input, handle);
+      const { note, acted } = await handleUpdateDirectives(input, handle);
       if (note) outcomeParts.push(note);
+      else if (acted) directiveActed = true;
     }
   }
 
@@ -1095,6 +1107,19 @@ export async function processConvoResult(args: {
   if (!textResponse && scheduleConfirmation) textResponse = await voiceOutcome(scheduleConfirmation, chatId, handle);
   if (!textResponse && disconnectConfirmation) textResponse = await voiceOutcome(disconnectConfirmation, chatId, handle);
   if (!textResponse && noteConfirmation) textResponse = await voiceOutcome(noteConfirmation, chatId, handle);
+  // A directive/preference that saved with no bubble of its own must still land an acknowledgment —
+  // a bare tool-only turn is what left the user hanging (the update_directives silent-success bug).
+  // A tapback is the lightest honest ack, so prefer it; SMS has no reactions, so voice a short line
+  // there instead. Only when the model produced NEITHER text NOR a reaction of its own — its own
+  // beat always wins. A reaction-only turn records `[reacted with like]`, which also breaks the
+  // self-perpetuating loop (next turn no longer sees a dangling unresolved ask).
+  if (directiveActed && !textResponse && !reaction) {
+    if (chatContext?.service === 'SMS') {
+      textResponse = await voiceOutcome({ kind: 'confirmed', summary: "you've taken that on — it's their way from here on" }, chatId, handle);
+    } else {
+      reaction = { type: 'like' };
+    }
+  }
   // Tool-outcome notes (list / schedule-cancel / directive). Fallfirm is fallback-only here too:
   // - Correction outcomes (failed / nothing_found / needs_auth) mean the model's optimistic text
   //   ("got it, cancelled") is WRONG — the voiced correction REPLACES it, never sits next to it.
@@ -1151,6 +1176,16 @@ export async function processConvoResult(args: {
     if (textToSend) recent.push({ role: 'user', content: textToSend, handle });
     if (cleanForRecord) recent.push({ role: 'assistant', content: cleanForRecord });
     void updateDossier(handle, recent);
+  }
+
+  // Tripwire: a turn that produced NOTHING the user or the thread can see — no bubble, no reaction,
+  // no effect, no action, no consent link — is the silent-turn failure mode. Legal code paths can
+  // still reach it (a tool-only envelope whose tool has no acknowledgment floor was the original
+  // bug). Leave a diagnostic event so the dashboard surfaces the next variant instead of it
+  // vanishing without a trace.
+  if (!textResponse && !reaction && !effect && !renameChat && !rememberedUser && !removeMember && !delegatedTask && !gmailConsentUrl) {
+    console.warn('[convo] turn produced no user-visible output — nothing sent');
+    record({ type: 'event', label: 'convo:silent_turn', chatId, handle });
   }
 
   return { text: textResponse, reaction, effect, renameChat, rememberedUser, removeMember, delegatedTask, reflexionTask, gmailConsentUrl, generatedImage: null, groupChatIcon: null };

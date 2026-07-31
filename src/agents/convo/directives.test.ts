@@ -91,3 +91,58 @@ test('no outcome brief carries storage vocabulary for the voicer to pick up', as
     assert.ok(!out.text!.toLowerCase().includes(banned), `voiced text leaked "${banned}": ${out.text}`);
   }
 });
+
+// ── Silent-turn regression: a tool-only update_directives (empty bubbles, no reaction) must never
+// leave the user hanging. The incident: "stop using capitals" saved a directive and sent nothing.
+
+test('tool-only directive success gets a tapback on iMessage (never a silent turn)', async () => {
+  __resetOpsCoordination();
+  const a = baseArgs(); // ctx() sets no service → treated as reaction-capable (iMessage/RCS)
+  // Empty bubbles + a directive call, exactly the envelope the model produced in the incident.
+  const res = makeResult([], [directives('update', { match: 'caps', text: 'no capital letters, keep it all lowercase' })]);
+  const out = await processConvoResult({ ...a, res, textToSend: 'stop using capitals' });
+
+  assert.equal(out.text, null, 'no synthesized text — the acknowledgment is a tapback');
+  assert.deepEqual(out.reaction, { type: 'like' }, 'a like tapback acknowledges the saved preference');
+  const stored = await listMediumActive(a.handle, ['directive']);
+  assert.deepEqual(stored.map(d => d.body), ['no capital letters, keep it all lowercase'], 'the directive actually persisted');
+});
+
+test('tool-only directive success voices a line on SMS (no reactions there)', async () => {
+  __resetOpsCoordination();
+  const a = baseArgs();
+  a.chatContext.service = 'SMS';
+  const res = makeResult([], [directives('add', { text: 'text me only in the morning' })]);
+  const out = await processConvoResult({ ...a, res, textToSend: 'only text me in the mornings' });
+
+  assert.ok(out.text && out.text.trim().length > 0, 'SMS gets a voiced acknowledgment, not a dropped turn');
+  assert.equal(out.reaction, null, 'no reaction on SMS');
+  // Still no storage-vocabulary leak in the voiced floor.
+  for (const banned of ['saved', 'settings', 'preference stored', 'nothing saved']) {
+    assert.ok(!out.text!.toLowerCase().includes(banned), `voiced text leaked "${banned}": ${out.text}`);
+  }
+});
+
+test('the acknowledgment floor never overrides the model\'s own beat', async () => {
+  __resetOpsCoordination();
+  const a = baseArgs();
+  // Model wrote its own confirmation bubble alongside the directive → floor must stay out.
+  const res = makeResult(['got it, all lowercase from here'], [directives('add', { text: 'keep everything lowercase' })]);
+  const out = await processConvoResult({ ...a, res, textToSend: 'lowercase please' });
+
+  assert.equal(out.text, 'got it, all lowercase from here');
+  assert.equal(out.reaction, null, 'no floor tapback added when the model already spoke');
+});
+
+test('an empty no-op directive is NOT falsely acknowledged (and trips no reaction)', async () => {
+  __resetOpsCoordination();
+  const a = baseArgs();
+  // add with empty text is a pure no-op — acted:false, so no tapback, no voiced line.
+  const res = makeResult([], [directives('add', { text: '' })]);
+  const out = await processConvoResult({ ...a, res, textToSend: 'hey' });
+
+  assert.equal(out.text, null, 'nothing to acknowledge → no synthesized text');
+  assert.equal(out.reaction, null, 'nothing acted on → no floor tapback');
+  const stored = await listMediumActive(a.handle, ['directive']);
+  assert.equal(stored.length, 0, 'no directive stored for an empty no-op');
+});
