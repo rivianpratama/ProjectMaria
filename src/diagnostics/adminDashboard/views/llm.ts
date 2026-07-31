@@ -50,13 +50,25 @@ export const LLM_JS = `
     return '<div class="cardbox"><div class="ct">'+M.esc(t)+'</div><div class="cv">'+v+'</div>'+(s?'<div class="cs">'+s+'</div>':'')+'</div>';
   }
   function fmtUsd(v){ return '$'+(v>=10 ? v.toFixed(2) : v.toFixed(3)); }
+  // Credit balance can go negative (account overdrawn), so keep the sign: '-$0.16', not '$-0.160'.
+  function fmtSignedUsd(v){ return (v<0?'-$':'$')+Math.abs(v).toFixed(2); }
+  // OpenRouter credit runway. Omitted entirely when the API had no key / was unreachable (null),
+  // so the card only appears when we actually know the balance. Red once it dips below the warn
+  // floor — a heads-up before the out-of-credits 402s start (see fallbackPolicy.ts).
+  function creditsCard(cr){
+    if (!cr) return '';
+    var rem = cr.remainingUsd||0;
+    var txt = fmtSignedUsd(rem);
+    var hot = rem < (cr.warnUsd||5);
+    return card('OpenRouter credits', hot?('<span style="color:var(--err)">'+txt+'</span>'):txt, 'balance \\u00B7 warn < '+fmtSignedUsd(cr.warnUsd||5));
+  }
   // tokens vs a daily cap: red once the kill switch is within 20% of tripping.
   function capStyle(tokens, cap){
     if (!cap) return {text: M.fmtNum(tokens)+' \\u00B7 no cap', hot: false};
     var pct = Math.round(100*tokens/cap);
     return {text: M.fmtNum(tokens)+' / '+M.fmtNum(cap)+' ('+pct+'%)', hot: pct >= 80};
   }
-  function renderToday(today){
+  function renderToday(today, openrouter){
     var roles = (today.roles||[]).slice(0,4).map(function(r){
       return M.esc(r.role)+' '+fmtUsd(r.estCostUsd||0);
     }).join(' \\u00B7 ') || 'no calls yet';
@@ -66,13 +78,14 @@ export const LLM_JS = `
     document.getElementById('llm-today').innerHTML =
       card('est. spend today', fmtUsd(today.estCostUsd||0), roles)
       + card('ops tokens vs daily cap', ops.hot?('<span style="color:var(--err)">'+ops.text+'</span>'):ops.text, 'ops + ops_escalation')
-      + card('all tokens vs daily cap', all.hot?('<span style="color:var(--err)">'+all.text+'</span>'):all.text, 'every role');
+      + card('all tokens vs daily cap', all.hot?('<span style="color:var(--err)">'+all.text+'</span>'):all.text, 'every role')
+      + creditsCard(openrouter);
   }
   function render(j){
-    var fp = JSON.stringify([j.since, j.totals, j.today, (j.hourly||[]).length, (j.slowest||[]).length, (j.roleStats||[]).length, cur.handle]);
+    var fp = JSON.stringify([j.since, j.totals, j.today, j.openrouter, (j.hourly||[]).length, (j.slowest||[]).length, (j.roleStats||[]).length, cur.handle]);
     M.renderIf('llm:all', fp, function(){
       var t = j.totals||{};
-      renderToday(j.today||{});
+      renderToday(j.today||{}, j.openrouter);
       document.getElementById('llm-cards').innerHTML =
         card('calls ('+M.esc(j.since)+')', M.fmtNum(t.calls||0), M.fmtNum(t.inputTokens||0)+' in \\u00B7 '+M.fmtNum(t.outputTokens||0)+' out')
         + card('total tokens', M.fmtNum(t.totalTokens||0), 'incl. cache')

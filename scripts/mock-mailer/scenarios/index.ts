@@ -7,6 +7,9 @@ import { deal312Maple } from './deal-312-maple.js';
 import { deal789Birch } from './deal-789-birch.js';
 import { deal900Pine } from './deal-900-pine.js';
 import { deal210Cedar } from './deal-210-cedar.js';
+import { deal77Spruce } from './deal-77-spruce.js';
+import { deal1401Magnolia } from './deal-1401-magnolia.js';
+import { deal550Juniper } from './deal-550-juniper.js';
 import { relationshipScenarios } from './relationships.js';
 import { noiseScenario } from './noise.js';
 
@@ -18,6 +21,9 @@ export const allScenarios: Scenario[] = [
   deal789Birch,
   deal900Pine,
   deal210Cedar,
+  deal77Spruce,
+  deal1401Magnolia,
+  deal550Juniper,
   ...relationshipScenarios,
   noiseScenario,
 ];

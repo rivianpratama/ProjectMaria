@@ -208,6 +208,44 @@ export const PERSONAS: Record<string, Persona> = {
     voice: 'HOA management company. Bureaucratic, slow, form-driven.',
   },
 
+  // ── New clients (phase 2 corpus) ────────────────────────────────────
+  jordanwebb: {
+    id: 'jordanwebb',
+    name: 'Jordan Webb',
+    role: 'client',
+    accountId: 'buyerside',
+    signature: 'Jordan Webb\n(737) 555-8190',
+    voice: 'First-time buyer, nervous about numbers, asks about every fee and wants everything explained. Earnest and grateful.',
+  },
+  laurenito: {
+    id: 'laurenito',
+    name: 'Lauren Ito',
+    role: 'client',
+    accountId: 'buyerside',
+    signature: 'Lauren Ito\n(512) 555-4105',
+    voice: 'Organized, decisive seller. Wants top dollar. Asks sharp questions about marketing and strategy.',
+  },
+
+  // ── New other-side agent (phase 2 corpus) ──────────────────────────
+  rajkapoor: {
+    id: 'rajkapoor',
+    name: 'Raj Kapoor',
+    role: 'buyer-agent',
+    accountId: 'otherside',
+    signature: 'Raj Kapoor, Realtor®\nPinnacle Realty\n(512) 555-3365',
+    voice: 'Aggressive deal-closer, follows up constantly, pushes hard on timelines.',
+  },
+
+  // ── Wire fraud spoof (noise account, impersonates title company) ───
+  wirefraudspoof: {
+    id: 'wirefraudspoof',
+    name: 'Lone Star Title & Escrow',
+    role: 'noise',
+    accountId: 'noise',
+    signature: 'Escrow Dept.\nLone Star Title & Escrow\n(512) 555-3401\nescrow@lonestartitle-secure.example',
+    voice: 'Impersonating the real title company. Urgent, formal, demands confirmation of receipt.',
+  },
+
   // ── Noise ──────────────────────────────────────────────────────────────
   zillow: {
     id: 'zillow',

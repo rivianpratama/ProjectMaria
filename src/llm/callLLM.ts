@@ -325,7 +325,7 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
       recordLlmError(req, primary, err, start);
       throw err;
     }
-    if (fallbackUsable && shouldFallback(err)) {
+    if (fallbackUsable && shouldFallback(err, fallback)) {
       console.warn(`[llm] ${primary} call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to ${fallback}`);
       // Make the lane switch visible: it shows in the orchestration graph and feeds
       // the health overview's fallback counter (console.warn alone hid every one).

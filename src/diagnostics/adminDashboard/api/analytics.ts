@@ -34,6 +34,29 @@ async function todaySpend() {
   };
 }
 
+// OpenRouter credit runway. The out-of-credits 402 is deterministic and (for OpenRouter-primary
+// roles) fails loud or degrades to the Anthropic fallback lane — surfacing the balance here turns
+// that into a heads-up before it bites (see fallbackPolicy.ts). Failure-tolerant: null on any
+// error or a missing key, so an OpenRouter API blip never 500s the dashboard.
+const OPENROUTER_CREDITS_WARN_USD = Number(process.env.OPENROUTER_CREDITS_WARN_USD) || 5;
+async function openrouterCredits(): Promise<{ totalCredits: number; totalUsage: number; remainingUsd: number; warnUsd: number } | null> {
+  const key = process.env.OPENROUTER_API_KEY;
+  if (!key) return null;
+  try {
+    const resp = await fetch('https://openrouter.ai/api/v1/credits', {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return null;
+    const body = (await resp.json()) as { data?: { total_credits?: number; total_usage?: number } };
+    const totalCredits = body.data?.total_credits ?? 0;
+    const totalUsage = body.data?.total_usage ?? 0;
+    return { totalCredits, totalUsage, remainingUsd: totalCredits - totalUsage, warnUsd: OPENROUTER_CREDITS_WARN_USD };
+  } catch {
+    return null;
+  }
+}
+
 // LLM call analytics over the durable token_usage ledger.
 
 const WINDOWS: Record<string, number> = {
@@ -51,11 +74,14 @@ export function registerAnalyticsRoutes(router: Router): void {
       const handle = req.query.handle ? String(req.query.handle) : undefined;
       const since = Date.now() - WINDOWS[windowKey];
       const payload = await cached(`analytics:${windowKey}:${handle ?? ''}`, 15_000, async () => {
-        const [roleStats, hourly, slowest, today] = await Promise.all([
+        // The credits fetch has its OWN longer TTL: the analytics payload rebuilds every 15s, but
+        // hitting OpenRouter's API that often is wasteful (and the balance moves slowly).
+        const [roleStats, hourly, slowest, today, openrouter] = await Promise.all([
           getLlmRoleStats(since, handle),
           getLlmHourly(since),
           listSlowestCalls(since, 20),
           todaySpend(),
+          cached('openrouter-credits', 300_000, openrouterCredits),
         ]);
         const totals = roleStats.reduce((acc, s) => ({
           calls: acc.calls + s.calls,
@@ -73,6 +99,7 @@ export function registerAnalyticsRoutes(router: Router): void {
           hourly,
           slowest,
           today,
+          openrouter,
           totals,
           fallbackRate: { calls: denom, fallbacks: totals.fallbacks, rate: denom ? totals.fallbacks / denom : 0 },
           errorRate: { calls: denom, errors: totals.errors, rate: denom ? totals.errors / denom : 0 },
