@@ -79,9 +79,17 @@ export const LLM_JS = `
     var caps = today.caps||{};
     var ops = capStyle(today.opsTokens||0, caps.ops);
     var all = capStyle(today.totalTokens||0, caps.global);
+    // Judge card only when a judge cap is configured — it runs a deep-research model per inbound
+    // email (gpt-5.6-luna-pro), so its own smoke-alarm card is worth the space when armed.
+    var judgeCard = '';
+    if (caps.judge){
+      var judge = capStyle(today.judgeTokens||0, caps.judge);
+      judgeCard = card('judge tokens vs daily cap', judge.hot?('<span style="color:var(--err)">'+judge.text+'</span>'):judge.text, 'per inbound email');
+    }
     document.getElementById('llm-today').innerHTML =
       card('est. spend today', fmtUsd(today.estCostUsd||0), roles)
       + card('ops tokens vs daily cap', ops.hot?('<span style="color:var(--err)">'+ops.text+'</span>'):ops.text, 'ops + ops_escalation')
+      + judgeCard
       + card('all tokens vs daily cap', all.hot?('<span style="color:var(--err)">'+all.text+'</span>'):all.text, 'every role')
       + creditsCard(openrouter);
   }

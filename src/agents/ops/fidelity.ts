@@ -301,12 +301,22 @@ export function checkGrounding(summary: string, corpus: string, softGround: stri
 
 // ── Layer 2: bounded LLM rescue for Layer-1 false positives ──────────────────
 
+/**
+ * Head + tail window of the corpus for the bounded Layer-2 rescue call. A fact grounded near the
+ * END of a long multi-step run (a late tool read / web-search result) is invisible to a head-only
+ * slice, which silently turns a real fact into a false suppression. 12k head + 8k tail keeps the
+ * call bounded while covering both ends; short corpora pass through whole.
+ */
+export function corpusWindow(corpus: string): string {
+  return corpus.length > 20_000 ? `${corpus.slice(0, 12_000)}\n…\n${corpus.slice(-8_000)}` : corpus;
+}
+
 async function rescueWithClassify(ungrounded: AtomicFact[], corpus: string): Promise<Set<string>> {
   // Returns the norms Layer 2 judges as actually supported (to remove from the ungrounded set).
   if (!ungrounded.length) return new Set();
   const list = ungrounded.map((f, i) => `${i}. [${f.family}] ${f.raw}`).join('\n');
   const system = 'You verify whether specific facts are supported by SOURCE text. A fact is SUPPORTED if the SOURCE states it, even paraphrased or in a different format (e.g. "$489k" vs "489,000", "July 21 2026" vs "2026-07-21", "in 6 days" vs an explicit date the source implies). Reply with ONLY a JSON array of the numbers of facts that ARE supported. If none, reply [].';
-  const user = `SOURCE:\n${corpus.slice(0, 12000)}\n\nFACTS:\n${list}\n\nWhich are supported by the SOURCE? JSON array of numbers only.`;
+  const user = `SOURCE:\n${corpusWindow(corpus)}\n\nFACTS:\n${list}\n\nWhich are supported by the SOURCE? JSON array of numbers only.`;
   try {
     const res = await callLLM({ role: 'classify', system, maxTokens: 100, messages: [{ role: 'user', content: user }] });
     const m = (res.text || '').match(/\[[\d,\s]*\]/);

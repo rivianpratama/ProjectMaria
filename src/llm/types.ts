@@ -115,6 +115,11 @@ export interface LlmResult {
   provider: LlmProvider;
   model: string;
   usage?: LlmUsage;          // optional: not every provider path reports usage
+  /** Human-readable text harvested from SERVER-SIDE web-search results (titles/urls/cited snippets),
+   *  when the turn ran web_search. Undefined when no web results were returned. Ops seeds this into
+   *  its grounding corpus so a legitimately web-sourced fact isn't flagged ungrounded (see
+   *  llm/serverToolText.ts). Diagnostics-adjacent — never the reply text itself. */
+  serverToolText?: string;
   /** The provider's UNPARSED wire response body, for diagnostics only (never used by agents).
    *  Anthropic: the Message object (an array of them when pause_turn continuations occurred).
    *  OpenRouter: the full chat.completion object. */

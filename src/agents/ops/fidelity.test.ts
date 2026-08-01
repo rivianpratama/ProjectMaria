@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAtomicFacts, checkGrounding, groundOrDowngrade } from './fidelity.js';
+import { extractAtomicFacts, checkGrounding, groundOrDowngrade, corpusWindow } from './fidelity.js';
 import { renderFinancialSummary } from './tools.js';
 import type { FinancialSummary } from '../../pipeline/queries.js';
 
@@ -207,6 +207,33 @@ test('THE EARNEST-TOTAL FIX: a total QUOTED from the sweep grounds; a recomputed
   // A different, recomputed sum is nowhere in the corpus → suppressed as ungrounded currency.
   const bad = checkGrounding('ANSWER: total earnest is $21,500.', corpus, 'total earnest across all active deals');
   assert.ok(bad.ungrounded.some(f => f.family === 'currency' && f.norm === '21500'), 'a recomputed total must not ground');
+});
+
+test('THE MARGARET HARRIS FIX: web-search results seeded into the corpus ground web-sourced facts', () => {
+  // Prod incident: Ops web-searched a public agent, found her brokerage/phone/email, but every
+  // web-sourced fact was flagged ungrounded (server results never entered the corpus) and Maria
+  // answered "no sign of her." With serverToolText seeded as a WEB SEARCH RESULTS entry, they ground.
+  const summary = 'ANSWER: Margaret Harris is at First Weber; reach her at mharris@firstweber.com or (414) 699-6676.';
+  const corpus = [
+    'CURRENT DATE: 2026-08-02 (August 2, 2026)',
+    'WEB SEARCH RESULTS (step 3):',
+    'Margaret Harris, mharris@firstweber.com, (414) 699-6676 — First Weber — https://firstweber.com/agents/mharris',
+  ].join('\n\n');
+  const r = checkGrounding(summary, corpus, 'who is Margaret Harris');
+  assert.equal(r.ok, true, `web-sourced facts wrongly ungrounded: ${JSON.stringify(r.ungrounded)}`);
+});
+
+test('corpusWindow: short corpus passes through whole; a long one keeps head + tail', () => {
+  const short = 'TOOL x RESULT: earnest 7500';
+  assert.equal(corpusWindow(short), short, 'short corpus untouched');
+
+  // A fact stated at the very END of a long run must survive into the Layer-2 window.
+  const tailFact = 'TOOL read_email RESULT: her cell is (414) 699-6676';
+  const long = 'A'.repeat(30_000) + '\n' + tailFact;
+  const win = corpusWindow(long);
+  assert.ok(win.length < long.length, 'long corpus is windowed');
+  assert.ok(win.includes('(414) 699-6676'), 'the tail fact must be preserved');
+  assert.ok(win.startsWith('AAAA'), 'the head is preserved too');
 });
 
 test('FIDELITY_ENFORCE=hard excludes names from suppression', () => {

@@ -82,13 +82,18 @@ export function reportTaskUsage(taskId: string | undefined, usage?: LlmResult['u
 
 /** Daily billed-token cap for the ops+ops_escalation roles combined. 0 = off. */
 export const OPS_DAILY_TOKEN_CAP = Number(process.env.OPS_DAILY_TOKEN_CAP || 0);
+/** Daily billed-token cap for the judge role alone. 0 = off. Judge runs per inbound email on a
+ *  deep-research-class model (gpt-5.6-luna-pro) as of 2026-08-01, so it gets its own smoke alarm
+ *  independent of the global cap (whose trip would kill every role). A tripped judge cap degrades
+ *  that email to "not important" (judge/client.ts) — mail flow continues, only surfacing stops. */
+export const JUDGE_DAILY_TOKEN_CAP = Number(process.env.JUDGE_DAILY_TOKEN_CAP || 0);
 /** Daily billed-token cap across ALL roles. 0 = off. */
 export const LLM_DAILY_TOKEN_CAP = Number(process.env.LLM_DAILY_TOKEN_CAP || 0);
 
 const STATS_CACHE_MS = 5 * 60_000;
 const OPS_ROLES = new Set(['ops', 'ops_escalation']);
 
-interface DailySpend { ops: number; total: number; fetchedAt: number; dayKey: string }
+interface DailySpend { ops: number; judge: number; total: number; fetchedAt: number; dayKey: string }
 let cache: DailySpend | null = null;
 let warnedDayKey: string | null = null;
 
@@ -100,12 +105,14 @@ async function fetchDailySpend(now: number, fetchStats: typeof getLlmRoleStats):
   const midnight = Date.parse(`${utcDayKey(now)}T00:00:00Z`);
   const stats = await fetchStats(midnight).catch(() => []);
   let ops = 0;
+  let judge = 0;
   let total = 0;
   for (const s of stats) {
     total += s.totalTokens;
     if (OPS_ROLES.has(s.role)) ops += s.totalTokens;
+    if (s.role === 'judge') judge += s.totalTokens;
   }
-  return { ops, total, fetchedAt: now, dayKey: utcDayKey(now) };
+  return { ops, judge, total, fetchedAt: now, dayKey: utcDayKey(now) };
 }
 
 /** Test seam: reset the 5-minute cache between cases. */
@@ -120,21 +127,24 @@ export async function checkDailyBudget(
   role: string,
   deps: { now?: () => number; fetchStats?: typeof getLlmRoleStats } = {},
 ): Promise<void> {
-  if (!OPS_DAILY_TOKEN_CAP && !LLM_DAILY_TOKEN_CAP) return;
+  if (!OPS_DAILY_TOKEN_CAP && !JUDGE_DAILY_TOKEN_CAP && !LLM_DAILY_TOKEN_CAP) return;
   const now = deps.now?.() ?? Date.now();
   if (!cache || now - cache.fetchedAt > STATS_CACHE_MS || cache.dayKey !== utcDayKey(now)) {
     cache = await fetchDailySpend(now, deps.fetchStats ?? getLlmRoleStats);
   }
   const nearing = (spent: number, cap: number) => cap > 0 && spent >= cap * 0.8 && spent < cap;
-  if ((nearing(cache.ops, OPS_DAILY_TOKEN_CAP) || nearing(cache.total, LLM_DAILY_TOKEN_CAP)) && warnedDayKey !== cache.dayKey) {
+  if ((nearing(cache.ops, OPS_DAILY_TOKEN_CAP) || nearing(cache.judge, JUDGE_DAILY_TOKEN_CAP) || nearing(cache.total, LLM_DAILY_TOKEN_CAP)) && warnedDayKey !== cache.dayKey) {
     warnedDayKey = cache.dayKey;
-    console.warn(`[budget] daily token spend at 80%+ of cap (ops=${cache.ops}/${OPS_DAILY_TOKEN_CAP || '∞'}, total=${cache.total}/${LLM_DAILY_TOKEN_CAP || '∞'})`);
+    console.warn(`[budget] daily token spend at 80%+ of cap (ops=${cache.ops}/${OPS_DAILY_TOKEN_CAP || '∞'}, judge=${cache.judge}/${JUDGE_DAILY_TOKEN_CAP || '∞'}, total=${cache.total}/${LLM_DAILY_TOKEN_CAP || '∞'})`);
   }
   if (LLM_DAILY_TOKEN_CAP > 0 && cache.total >= LLM_DAILY_TOKEN_CAP) {
     throw new BudgetExceededError(`daily global token cap exhausted (${cache.total}/${LLM_DAILY_TOKEN_CAP})`);
   }
   if (OPS_DAILY_TOKEN_CAP > 0 && OPS_ROLES.has(role) && cache.ops >= OPS_DAILY_TOKEN_CAP) {
     throw new BudgetExceededError(`daily ops token cap exhausted (${cache.ops}/${OPS_DAILY_TOKEN_CAP})`);
+  }
+  if (JUDGE_DAILY_TOKEN_CAP > 0 && role === 'judge' && cache.judge >= JUDGE_DAILY_TOKEN_CAP) {
+    throw new BudgetExceededError(`daily judge token cap exhausted (${cache.judge}/${JUDGE_DAILY_TOKEN_CAP})`);
   }
 }
 
@@ -143,7 +153,13 @@ export async function checkDailyBudget(
 // $/Mtok by model-name substring, first match wins. A smoke alarm, not an invoice — rates drift
 // and providers discount; keep entries coarse. Cache reads are counted at 10% of input price.
 const MODEL_PRICES: Array<{ match: RegExp; inPerM: number; outPerM: number }> = [
-  { match: /gpt-5\.6-(sol|luna|terra)-pro/i, inPerM: 15, outPerM: 120 }, // deep-research billing class
+  // gpt-5.6 tiers, pro and non-pro sharing a unit price — the pro/deep-research cost shows up as
+  // browsing VOLUME (real prompt tokens the ledger already counts), NOT a higher per-token rate.
+  // Live OpenRouter $/Mtok as of 2026-08-01; the old single "-pro at 15/120" entry was wrong and
+  // left the non-pro slugs (now on ops_escalation) falling through to DEFAULT_PRICE.
+  { match: /gpt-5\.6-luna(-pro)?/i, inPerM: 0.1, outPerM: 0.6 },
+  { match: /gpt-5\.6-terra(-pro)?/i, inPerM: 1, outPerM: 6 },
+  { match: /gpt-5\.6-sol(-pro)?/i, inPerM: 5, outPerM: 30 },
   { match: /opus/i, inPerM: 15, outPerM: 75 },
   { match: /sonnet/i, inPerM: 3, outPerM: 15 },
   { match: /haiku/i, inPerM: 1, outPerM: 5 },

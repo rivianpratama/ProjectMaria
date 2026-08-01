@@ -96,9 +96,11 @@ test('web_search cap defaults to 3 when webSearchMaxUses is unset', () => {
   assert.equal(params.max_tool_calls, 3);
 });
 
-test('max_tool_calls is absent when web search is off (no stray request fields)', () => {
+test('web search off still carries the always-on server-tool ceiling (default 8)', () => {
+  // Even with no web_search tool, a deep-research model browses server-side; the default ceiling
+  // bounds it (OpenRouter's own default is 30). See OPENROUTER_MAX_TOOL_CALLS_DEFAULT.
   const req: LlmRequest = { role: 'ops', messages: [{ role: 'user', content: 'x' }] };
-  assert.equal(buildOpenRouterParams(req).max_tool_calls, undefined);
+  assert.equal(buildOpenRouterParams(req).max_tool_calls, 8);
 });
 
 test('file-parser plugin attaches only when a PDF is present', () => {

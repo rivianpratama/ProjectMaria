@@ -18,11 +18,13 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   },
   // Ops-Escalation: the "second opinion" engine. When a first Ops run FAILS (times out, hits a
   // provider snag, or comes back ungrounded/empty for a researchable reason), the orchestrator runs
-  // ONE more look on THIS role. Both legs are Anthropic/Opus by default now — the second opinion's
-  // value comes from the enriched triage brief + EFFORT=max, not lane diversity. Fully env-tunable
-  // at deploy (OPS_ESCALATION_*), but keep any OpenRouter slug in the SAME family/cost class as the
-  // primary: a fallback lane flip must never be a billing surprise (the July 24 incident was this
-  // slot pointing at a deep-research-billing model).
+  // ONE more look on THIS role. The CODE defaults below keep a same-family Opus slug on BOTH lanes so
+  // an UNSET deploy is safe — a fallback flip must never be a billing surprise (the July 24 incident
+  // was this slot pointing at a deep-research-billing model). NOTE: the 2026-08-01 DEPLOY deliberately
+  // overrides this via OPS_ESCALATION_* — provider=openrouter on openai/gpt-5.6-sol (standard-
+  // reasoning, NOT the -pro deep-research class that caused July 24) by explicit operator decision,
+  // bounded by the per-leg task budget + daily cap + timeout + tool-call ceiling in deploy/app.env;
+  // Opus 4.8 stays the transient-error fallback.
   ops_escalation: {
     anthropic: process.env.OPS_ESCALATION_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_ESCALATION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
@@ -213,9 +215,9 @@ function parseProvider(envName: string, fallback: LlmProvider = 'anthropic'): Ll
 export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   convo: parseProvider('CONVO_PROVIDER'),
   ops: parseProvider('OPS_PROVIDER'),
-  // Escalation defaults to Anthropic even if OPS_ESCALATION_PROVIDER is unset. Ops is
-  // Anthropic-primary too now — the second look's value is the enriched brief + max effort,
-  // not lane diversity (see the ops_escalation MODELS note).
+  // Code default stays Anthropic even if OPS_ESCALATION_PROVIDER is unset (the safe fallback). The
+  // 2026-08-01 deploy sets openrouter on gpt-5.6-sol by explicit operator decision — see the
+  // ops_escalation MODELS note for the guards that bound it.
   ops_escalation: parseProvider('OPS_ESCALATION_PROVIDER', 'anthropic'),
   classify: parseProvider('CLASSIFY_PROVIDER'),
   autonome: parseProvider('AUTONOME_PROVIDER'),

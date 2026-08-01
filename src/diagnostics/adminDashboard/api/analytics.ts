@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { getLlmRoleStats, getLlmHourly, listSlowestCalls, listRecentErrors } from '../../../db/repositories/tokenUsage.js';
-import { estimateCostUsd, OPS_DAILY_TOKEN_CAP, LLM_DAILY_TOKEN_CAP } from '../../../llm/budget.js';
+import { estimateCostUsd, OPS_DAILY_TOKEN_CAP, JUDGE_DAILY_TOKEN_CAP, LLM_DAILY_TOKEN_CAP } from '../../../llm/budget.js';
 import { driver } from '../../../db/client.js';
 import { authed } from '../auth.js';
 import { cached } from '../cache.js';
@@ -14,6 +14,7 @@ async function todaySpend() {
   let totalTokens = 0;
   let estCostUsd = 0;
   let opsTokens = 0;
+  let judgeTokens = 0;
   for (const s of stats) {
     const cost = estimateCostUsd(s.model, { inputTokens: s.inputTokens, outputTokens: s.outputTokens, cacheReadTokens: s.cacheReadTokens });
     const agg = byRole.get(s.role) ?? { role: s.role, calls: 0, totalTokens: 0, estCostUsd: 0 };
@@ -24,13 +25,15 @@ async function todaySpend() {
     totalTokens += s.totalTokens;
     estCostUsd += cost;
     if (s.role === 'ops' || s.role === 'ops_escalation') opsTokens += s.totalTokens;
+    if (s.role === 'judge') judgeTokens += s.totalTokens;
   }
   return {
     roles: [...byRole.values()].sort((a, b) => b.estCostUsd - a.estCostUsd),
     totalTokens,
     estCostUsd,
     opsTokens,
-    caps: { ops: OPS_DAILY_TOKEN_CAP || null, global: LLM_DAILY_TOKEN_CAP || null },
+    judgeTokens,
+    caps: { ops: OPS_DAILY_TOKEN_CAP || null, judge: JUDGE_DAILY_TOKEN_CAP || null, global: LLM_DAILY_TOKEN_CAP || null },
   };
 }
 

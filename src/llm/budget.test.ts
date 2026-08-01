@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  estimateInputTokens, checkCallBudgets, checkDailyBudget, resetDailySpendCache,
+  estimateInputTokens, estimateCostUsd, checkCallBudgets, checkDailyBudget, resetDailySpendCache,
   TaskBudget, BudgetExceededError, LLM_MAX_INPUT_TOKENS_EST,
   registerTaskBudget, unregisterTaskBudget, reportTaskUsage,
 } from './budget.js';
@@ -83,6 +83,18 @@ test('unregister is compare-and-delete: an abandoned leg cannot evict the escala
   reportTaskUsage('task-2', { inputTokens: 42, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 });
   assert.equal(escalation.spentTokens(), 42, 'escalation budget still registered');
   unregisterTaskBudget('task-2', escalation);
+});
+
+test('estimateCostUsd prices each gpt-5.6 tier (pro and non-pro alike); sonnet stays below the pro rate', () => {
+  const M = 1_000_000;
+  const oneEach = { inputTokens: M, outputTokens: M };
+  // luna 0.10/0.60 → $0.70, terra 1/6 → $7, sol 5/30 → $35; pro shares the unit price.
+  assert.equal(estimateCostUsd('openai/gpt-5.6-luna', oneEach).toFixed(2), '0.70');
+  assert.equal(estimateCostUsd('openai/gpt-5.6-luna-pro', oneEach).toFixed(2), '0.70');
+  assert.equal(estimateCostUsd('openai/gpt-5.6-terra-pro', oneEach).toFixed(2), '7.00');
+  assert.equal(estimateCostUsd('openai/gpt-5.6-sol', oneEach).toFixed(2), '35.00');
+  // ordering guard: the gpt-5.6 entries sit ABOVE /opus//sonnet/, so a sonnet slug still hits 3/15.
+  assert.equal(estimateCostUsd('claude-sonnet-4-6', oneEach).toFixed(2), '18.00');
 });
 
 test('checkDailyBudget is a no-op when both daily caps are off', async () => {

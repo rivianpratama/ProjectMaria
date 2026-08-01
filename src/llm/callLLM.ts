@@ -8,6 +8,7 @@ import { inlineImageBlocks } from './inlineImages.js';
 import { inlineMediaBlocks } from './inlineMedia.js';
 import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
+import { fromAnthropicContent, fromOpenRouterMessage } from './serverToolText.js';
 import { shouldFallback } from './fallbackPolicy.js';
 import { checkCallBudgets, reportTaskUsage } from './budget.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
@@ -169,6 +170,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     }
   }
   const textParts: string[] = [];
+  const serverTextParts: string[] = [];
   let toolCalls: LlmResult['toolCalls'] = [];
   // Accumulate usage across pause_turn continuations (web_search), each leg billed separately.
   const usage = { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 };
@@ -193,6 +195,11 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
       // server_tool_use / web_search_tool_result blocks are resolved server-side; ignore them here.
     }
     toolCalls = stepToolCalls;
+    // Harvest server-side web_search results (titles/urls/cited snippets) from this leg's content —
+    // they never arrive as a client tool_use, so Ops can only ground web-sourced facts if we surface
+    // them (see serverToolText.ts). Accumulated across pause_turn legs.
+    const legWeb = fromAnthropicContent(resp.content);
+    if (legWeb) serverTextParts.push(legWeb);
 
     // Continue the same turn while the server tool (web_search) pauses, bounded.
     if ((resp.stop_reason as string) === 'pause_turn' && i < MAX_PAUSE_CONTINUATIONS) {
@@ -210,6 +217,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     provider: 'anthropic',
     model,
     usage,
+    serverToolText: serverTextParts.length ? serverTextParts.join('\n') : undefined,
     raw: rawLegs.length === 1 ? rawLegs[0] : rawLegs,
   };
 }
@@ -247,6 +255,7 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
     }
   }
   const u = resp.usage;
+  const serverToolText = fromOpenRouterMessage(choice.message);
   return {
     text: choice.message.content || null,
     toolCalls,
@@ -256,6 +265,7 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
     usage: u
       ? { inputTokens: u.prompt_tokens ?? 0, outputTokens: u.completion_tokens ?? 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
       : undefined,
+    serverToolText: serverToolText || undefined,
     raw: resp,
   };
 }

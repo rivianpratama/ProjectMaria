@@ -81,6 +81,25 @@ export type OpenRouterParams =
 const MAX_PRICE_PROMPT = Number(process.env.OPENROUTER_MAX_PRICE_PROMPT || 0);
 const MAX_PRICE_COMPLETION = Number(process.env.OPENROUTER_MAX_PRICE_COMPLETION || 0);
 
+// Request-level ceiling on server-side tool invocations for EVERY OpenRouter request, even ones
+// with NO web_search tool attached. OpenRouter's own default is 30/request — a deep-research model
+// (gpt-5.6-*-pro) browses internally and bills every fetched page as prompt tokens (July 24), and
+// the judge role runs such a model with web search OFF, so without a ceiling here it rides that 30.
+// 8 bounds that internal browsing while staying >= OPS_MAX_TOOL_CALLS_PER_STEP (6) in case a
+// provider ever counts client tool calls against this. When web_search IS on, webSearchMaxUses wins
+// (below). 0 = omit the field entirely (emergency lever / opt-out). Invalid → the 8 default.
+function parseMaxToolCalls(): number {
+  const raw = (process.env.OPENROUTER_MAX_TOOL_CALLS_DEFAULT || '').trim();
+  if (raw === '') return 8;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    console.warn(`[llm] OPENROUTER_MAX_TOOL_CALLS_DEFAULT="${raw}" invalid — using 8`);
+    return 8;
+  }
+  return Math.floor(n);
+}
+const MAX_TOOL_CALLS_DEFAULT = parseMaxToolCalls();
+
 // OpenRouter's unified `reasoning` param caps at effort 'high' (no xhigh/max/adaptive) — map down.
 function toOpenRouterEffort(effort: EffortLevel | null): 'low' | 'medium' | 'high' | null {
   if (!effort) return null;
@@ -133,9 +152,12 @@ export function buildOpenRouterParams(req: LlmRequest): OpenRouterParams {
     params.reasoning = { enabled: true, ...(orEffort ? { effort: orEffort } : {}) };
   }
   if (tools.length) params.tools = tools;
-  // Belt to the max_uses suspenders: the request-level ceiling on server-tool invocations
-  // (OpenRouter's default is 30 per request — far too loose for a cost-bounded agent step).
+  // Request-level ceiling on server-tool invocations (OpenRouter's default is 30 — far too loose for
+  // a cost-bounded agent, and it applies even with NO web_search tool: a deep-research model browses
+  // server-side regardless). Web search ON → the web-search cap wins (belt to max_uses' suspenders);
+  // OFF → the always-on default (see MAX_TOOL_CALLS_DEFAULT above; 0 disables the field).
   if (req.enableWebSearch) params.max_tool_calls = req.webSearchMaxUses ?? 3;
+  else if (MAX_TOOL_CALLS_DEFAULT > 0) params.max_tool_calls = MAX_TOOL_CALLS_DEFAULT;
   // Force schema-valid bubble JSON at the API (OpenRouter structured outputs). NOTE: native tools +
   // response_format coexistence proved provider-DEPENDENT in practice — several deepseek-v4-flash
   // providers (incl. DeepSeek first-party) accept response_format but lack structured_outputs, so

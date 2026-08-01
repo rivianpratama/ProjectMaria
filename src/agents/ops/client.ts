@@ -207,11 +207,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
 
   // read_chat_attachment registers only when the task actually carries chat media (every kind).
   const tools = toolsForKind(task.kind, { chatMediaCount: flattenChatMedia(task.media).length });
-  // forceGrounding (routing-gate tasks) turns web search OFF as well as enforcement ON: server-side
-  // web results never enter toolCorpus, so enforcing grounding WITH web search on would suppress
-  // every legitimately web-sourced fact. Gate-forced questions are about the user's own data
-  // (inbox/deals/records), which the full 'general' toolset still covers.
-  const enableWebSearch = webSearchForKind(task.kind) && task.forceGrounding !== true;
+  // Web search follows the KIND alone. forceGrounding (routing-gate tasks) keeps enforcement ON (see
+  // finalize) but no longer disables web search: server-side web results now enter toolCorpus via
+  // res.serverToolText in the loop below, so a legitimately web-sourced fact grounds instead of being
+  // suppressed. A gate-pushed data question can therefore reach the open web AND stay fidelity-checked.
+  const enableWebSearch = webSearchForKind(task.kind);
 
   // MM's prior read of the user's recent chat file(s), chat-scoped (24h TTL). One cheap indexed
   // query per run — [] almost always. Rendered into the prompt as <media_analysis> AND seeded into
@@ -328,6 +328,21 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       // Usage lands on `budget` via callLLM's reportTaskUsage (keyed by trace.taskId) — no
       // explicit add here, or loop steps would double-count.
       const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
+
+      // Seed server-side web-search results into the grounding corpus BEFORE any finalize below, so a
+      // legitimately web-sourced fact grounds instead of being suppressed (the corpus is otherwise
+      // only client tool outputs; web_search runs server-side). Also traced so "did web search
+      // actually run, and did it return anything" is answerable from the dashboard.
+      if (res.serverToolText) {
+        const webEntry = `WEB SEARCH RESULTS (step ${step}):\n${res.serverToolText}`;
+        toolCorpus.push(webEntry);
+        debrief.corpus.push(webEntry);
+        record({
+          type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          label: `${tracePrefix}:web_search`,
+          detail: { step, chars: res.serverToolText.length, lines: res.serverToolText.split('\n').length },
+        });
+      }
 
       if (res.toolCalls.length === 0) {
         // One-time completeness nudge: a cross-deal question answered without enumerating first is

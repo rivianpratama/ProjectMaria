@@ -1127,8 +1127,9 @@ export async function processConvoResult(args: {
         delegatedTask = {
           id: randomUUID(), chatId, agentHandle: chatContext.senderHandle,
           kind: 'general', request: lastUser,
-          // forceGrounding: 'general' carries web search (so enforce would be off by kind), but a
-          // pushed-in DATA question must stay honest — this keeps the fidelity backstop ON for it.
+          // forceGrounding keeps the fidelity backstop ON for a pushed-in DATA question. Web search
+          // stays ON too (Ops seeds server-side results into the grounding corpus), so the question
+          // can reach the open web and still be held to grounded facts.
           forceGrounding: true,
           metaPrompt: `The user asked: "${lastUser}". This needs their real data (their Gmail, property/public records, or their deals) — do NOT answer from general knowledge. Use the right tools and return only grounded facts; if you can't find it, say so.`,
           replyToMessageId: chatContext?.incomingMessageId, attempt: 1,
