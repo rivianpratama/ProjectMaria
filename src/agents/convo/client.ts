@@ -21,7 +21,7 @@ import { getConversation, addMessage, clearConversation, clearUserProfile } from
 import { timestampLabel } from '../../pipeline/chatTime.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmMessage, LlmToolDef } from '../../llm/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateTappedReply } from './shared.js';
+import { buildSystemPrompt, convoPersonaChars, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateTappedReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { effectLabelFloor, helpText } from '../fallfirm/floor.js';
 import type { ChatContext, ChatResponse, Reaction } from './shared.js';
@@ -173,6 +173,9 @@ export async function chat(
     const res = await callConvoLLM({
       role: 'convo',
       system: buildSystemPrompt(chatContext, gmailConnected, gmailDeclined, contextBlock, activeOps, undefined, tools, history, textToSend, agentTz || undefined),
+      // The persona is the stable HEAD of that system string; mark its length so the Anthropic lane
+      // caches the persona across turns instead of cache-writing the whole per-turn-varying system.
+      systemCachePrefixLen: convoPersonaChars(),
       tools,
       jsonBubbles: true,   // force the schema-valid envelope at the API on BOTH providers
       toolsViaJson: true,  // tools are WRITTEN into that envelope (tool_calls), never sent natively

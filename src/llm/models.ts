@@ -178,12 +178,15 @@ export const EFFORT: Record<LlmRole, EffortLevel | null> = {
   reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM),
- *  plus Convo (env: CONVO_CACHE_SYSTEM, default on). Convo's ~28k-token persona prefix is byte-identical every turn and far
- *  over the 4096-token cache floor, so caching it drops ~90% off the persona input WHENEVER Convo runs on the Anthropic lane
- *  — its transient-error fallback, and any deliberate CONVO_PROVIDER=anthropic flip (the credit-outage flip that ran every
- *  Convo turn on Sonnet 5 for ~4.8M uncached tokens on 2026-08-01, a top contributor to the global-cap trip). Harmless on
- *  the OpenRouter/deepseek primary lane: cache_control is an Anthropic passthrough non-Anthropic providers ignore (Ops
- *  already sends it through OpenRouter to gpt-5.6 with no ill effect). */
+ *  plus Convo (env: CONVO_CACHE_SYSTEM, default on). Convo's ~28k-token persona is byte-identical every turn and far over the
+ *  4096-token cache floor, so caching it drops ~90% off the persona input WHENEVER Convo runs on the Anthropic lane — its
+ *  transient-error fallback, and any deliberate CONVO_PROVIDER=anthropic flip (the credit-outage flip that ran every Convo
+ *  turn on Sonnet 5 for ~4.8M uncached tokens on 2026-08-01, a top contributor to the global-cap trip). CRITICAL: Convo's
+ *  system is `persona + PER-TURN sections` (current time to ms, dossier, …), so this flag ALONE is not enough — the cache
+ *  breakpoint must sit AFTER the persona, which is why convo/client.ts passes LlmRequest.systemCachePrefixLen (see
+ *  buildAnthropicSystem). Without that split the marker lands after the varying tail and every turn is a full cache WRITE
+ *  (no reads, +25% premium) — do not remove the systemCachePrefixLen plumbing. Harmless no-op on the OpenRouter/deepseek
+ *  primary lane: cache_control is an Anthropic-only feature non-Anthropic providers ignore. */
 export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
   convo: parseBoolEnv(process.env.CONVO_CACHE_SYSTEM, true), ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true),
   ops_escalation: parseBoolEnv(process.env.OPS_ESCALATION_CACHE_SYSTEM, true), ops_mm: false, classify: false,

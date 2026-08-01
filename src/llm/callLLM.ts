@@ -61,6 +61,39 @@ export function patchServerToolInputs(content: Array<{ type: string; input?: unk
   }
 }
 
+/** One `cache_control`-carrying text block. The remainder block after a prefix split has no marker. */
+type AnthropicSystemBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };
+
+/**
+ * Build the Anthropic `system` param, caching the large stable prefix for opted-in roles. Sub-
+ * 1024/4096-token cached spans silently won't cache (no error). Three shapes:
+ *  • caching off → the bare string (Anthropic bills it as ordinary input every call).
+ *  • caching on WITH a stable-prefix boundary (Convo: static persona THEN per-turn sections) → the
+ *    persona as its OWN cached block + the per-turn remainder as a second, UNcached block, so the
+ *    cache matches the persona across turns. Without the split the single breakpoint sits after the
+ *    per-turn-varying tail (current time to ms, dossier, …), making every turn a full cache WRITE —
+ *    no reads, ~25% premium, and the write tokens still count toward the daily cap. This is the bug
+ *    the split fixes; the boundary is validated (0 < len < system.length) or we fall through.
+ *  • caching on with no valid boundary → the whole system as one cached block (Ops/Reflexion, whose
+ *    system is stable end to end).
+ * Exported for unit tests.
+ */
+export function buildAnthropicSystem(
+  system: string | undefined,
+  cacheEnabled: boolean,
+  cachePrefixLen: number | undefined,
+): string | AnthropicSystemBlock[] | undefined {
+  if (!system) return undefined;
+  if (!cacheEnabled) return system;
+  if (typeof cachePrefixLen === 'number' && cachePrefixLen > 0 && cachePrefixLen < system.length) {
+    return [
+      { type: 'text', text: system.slice(0, cachePrefixLen), cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: system.slice(cachePrefixLen) },
+    ];
+  }
+  return [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
+}
+
 async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const model = req.modelOverride || MODELS[req.role].anthropic;
   // toolsViaJson: tools travel inside the envelope schema + prompt docs, never as the native param
@@ -91,13 +124,8 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   if (temp !== undefined && thinking) {
     console.warn(`[llm] ${req.role}: temperature ignored — mutually exclusive with adaptive thinking on Claude 4.x (set thinking off to use it)`);
   }
-  // Cache the large, stable system prefix for opted-in roles: pass system as a text block carrying
-  // cache_control instead of a bare string. Sub-4096-token prefixes silently won't cache (no error).
-  const systemParam = req.system
-    ? (CACHE_SYSTEM[req.role]
-        ? [{ type: 'text' as const, text: req.system, cache_control: { type: 'ephemeral' as const } }]
-        : req.system)
-    : undefined;
+  // Cache the large, stable system prefix for opted-in roles (see buildAnthropicSystem).
+  const systemParam = buildAnthropicSystem(req.system, CACHE_SYSTEM[req.role], req.systemCachePrefixLen);
 
   // jsonBubbles: enforce the bubble envelope AT THE API on this path too, via structured outputs
   // (output_config.format, GA — coexists with tools exactly like OpenRouter's response_format).

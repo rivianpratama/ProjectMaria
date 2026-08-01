@@ -481,6 +481,14 @@ export function renderArrivalGap(
  * time/Gmail sections never drift. `extraSection`, when given, is appended at the very end (Convo-MM
  * uses it for its short "you can see/hear media natively" addendum).
  */
+/** Byte length of Convo's static persona — the cache-reusable HEAD of buildSystemPrompt's output
+ *  (which emits `${persona}\n\n${per-turn}…`). Passed as LlmRequest.systemCachePrefixLen so the
+ *  Anthropic lane caches the persona across turns instead of cache-writing the whole per-turn-varying
+ *  system every call. loadContext is in-process cached, so this is a cheap length read, not a re-read. */
+export function convoPersonaChars(): number {
+  return loadContext('convo').length;
+}
+
 export function buildSystemPrompt(
   chatContext: ChatContext | undefined,
   gmailConnected: boolean,
