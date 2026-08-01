@@ -111,6 +111,102 @@ export interface LlmErrorCall {
 const num = (v: unknown): number => (v == null ? 0 : Number(v));
 const numOrNull = (v: unknown): number | null => (v == null ? null : Number(v));
 
+/** One ledger row with everything the per-turn cost view needs (id for cross-query dedup). */
+export interface UsageRowLite {
+  id: number;
+  taskId: string | null;
+  chatId: string | null;
+  handle: string | null;
+  role: string;
+  label: string | null;
+  provider: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  status: string;
+  latencyMs: number | null;
+  createdAt: number;   // epoch ms
+}
+
+const LITE_COLUMNS = 'id, task_id, chat_id, handle, role, label, provider, model, '
+  + 'input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, '
+  + 'status, latency_ms, created_at';
+
+function rowToLite(r: Record<string, unknown>): UsageRowLite {
+  return {
+    id: num(r.id),
+    taskId: (r.task_id as string | null) ?? null,
+    chatId: (r.chat_id as string | null) ?? null,
+    handle: (r.handle as string | null) ?? null,
+    role: r.role as string,
+    label: (r.label as string | null) ?? null,
+    provider: r.provider as string,
+    model: r.model as string,
+    inputTokens: num(r.input_tokens),
+    outputTokens: num(r.output_tokens),
+    cacheReadTokens: num(r.cache_read_input_tokens),
+    cacheCreationTokens: num(r.cache_creation_input_tokens),
+    status: (r.status as string) ?? 'ok',
+    latencyMs: numOrNull(r.latency_ms),
+    createdAt: Date.parse(r.created_at as string),
+  };
+}
+
+/**
+ * Ledger rows inside a time window, scoped to a chat or (for chat-less turns like
+ * the email Judge) to a handle with no chat_id — so a user's simultaneous chat
+ * traffic can't leak into their email-turn costs. Uses the (chat_id, created_at)
+ * / (handle, created_at) indexes. Returns [] on the memory backend.
+ */
+export async function listUsageInWindow(
+  scope: { chatId?: string; handle?: string },
+  sinceMs: number,
+  untilMs: number,
+): Promise<UsageRowLite[]> {
+  const supabase = getSupabase();
+  if (!supabase || (!scope.chatId && !scope.handle)) return [];
+  try {
+    let q = supabase.from('token_usage').select(LITE_COLUMNS);
+    if (scope.chatId) q = q.eq('chat_id', scope.chatId);
+    else q = q.eq('handle', scope.handle!).is('chat_id', null);
+    const { data, error } = await q
+      .gte('created_at', new Date(sinceMs).toISOString())
+      .lte('created_at', new Date(untilMs).toISOString())
+      .order('created_at', { ascending: true })
+      .limit(1000);
+    if (error) throw error;
+    return ((data ?? []) as unknown as Record<string, unknown>[]).map(rowToLite);
+  } catch (error) {
+    logDbError('listUsageInWindow', error);
+    return [];
+  }
+}
+
+/**
+ * Ledger rows for a set of delegated task ids — the exact-attribution leg. Late
+ * Ops/Composer work lands outside any turn's time window; task_id is how it still
+ * bills to the turn that delegated it. Returns [] on the memory backend.
+ */
+export async function listUsageForTasks(taskIds: string[]): Promise<UsageRowLite[]> {
+  const supabase = getSupabase();
+  if (!supabase || !taskIds.length) return [];
+  try {
+    const { data, error } = await supabase
+      .from('token_usage')
+      .select(LITE_COLUMNS)
+      .in('task_id', taskIds.slice(0, 200))
+      .order('created_at', { ascending: true })
+      .limit(1000);
+    if (error) throw error;
+    return ((data ?? []) as unknown as Record<string, unknown>[]).map(rowToLite);
+  } catch (error) {
+    logDbError('listUsageForTasks', error);
+    return [];
+  }
+}
+
 export async function getLlmRoleStats(since: number, handle?: string): Promise<LlmRoleStat[]> {
   const supabase = getSupabase();
   if (!supabase) return [];

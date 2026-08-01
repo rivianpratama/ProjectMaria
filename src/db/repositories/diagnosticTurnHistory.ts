@@ -116,6 +116,32 @@ export async function listTurnHistory(opts: {
   }
 }
 
+/**
+ * Newest N FULL turns for a key (turn jsonb, events raw-stripped at save time),
+ * returned oldest-first. One query — avoids N× getHistoricalTurn round trips when
+ * a view needs every turn's events (e.g. the per-turn cost chat view).
+ */
+export async function listFullTurnHistory(key: string, limit = 20): Promise<Turn[]> {
+  const supabase = getSupabase();
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('diagnostic_turn_history')
+      .select('turn')
+      .eq('key', key)
+      .order('last_at', { ascending: false })
+      .limit(Math.min(Math.max(limit, 1), 50));
+    if (error) throw error;
+    return ((data ?? []) as Array<{ turn: Turn | null }>)
+      .map(r => r.turn)
+      .filter((t): t is Turn => !!t && typeof t === 'object')
+      .reverse();
+  } catch (error) {
+    logDbError('listFullTurnHistory', error);
+    return [];
+  }
+}
+
 /** One full historical turn (events raw-stripped at save time). */
 export async function getHistoricalTurn(key: string, turnId: string): Promise<Turn | null> {
   const supabase = getSupabase();

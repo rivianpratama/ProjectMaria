@@ -1,6 +1,7 @@
 import { THEME_CSS } from './views/theme.js';
 import { CORE_JS } from './views/core.js';
 import { ORCH_CSS, ORCH_HTML, ORCH_JS } from './views/orchestration.js';
+import { TURNCOST_CSS, TURNCOST_HTML, TURNCOST_JS } from './views/turncost.js';
 import { OVERVIEW_CSS, OVERVIEW_HTML, OVERVIEW_JS } from './views/overview.js';
 import { LLM_CSS, LLM_HTML, LLM_JS } from './views/llm.js';
 import { USERS_CSS, USERS_HTML, USERS_JS } from './views/users.js';
@@ -24,6 +25,7 @@ export interface ViewDef {
 export const VIEWS: ViewDef[] = [
   { id: 'overview', label: 'Overview',      nopad: false, css: OVERVIEW_CSS, html: OVERVIEW_HTML, js: OVERVIEW_JS },
   { id: 'orch',     label: 'Orchestration', nopad: true,  css: ORCH_CSS,     html: ORCH_HTML,     js: ORCH_JS },
+  { id: 'turncost', label: 'Turn cost',     nopad: true,  css: TURNCOST_CSS, html: TURNCOST_HTML, js: TURNCOST_JS },
   { id: 'llm',      label: 'LLM',           nopad: false, css: LLM_CSS,      html: LLM_HTML,      js: LLM_JS },
   { id: 'users',    label: 'Users',         nopad: false, css: USERS_CSS,    html: USERS_HTML,    js: USERS_JS },
   { id: 'deals',    label: 'Pipeline',      nopad: false, css: DEALS_CSS,    html: DEALS_HTML,    js: DEALS_JS },
