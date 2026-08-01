@@ -694,8 +694,8 @@ Weak meta_prompt (never do this):
 
 Intent and kind:
 - `dealmachine`, property specs, owner, lot, sale history, equity, occupancy, searching or ranking real properties, and finding or identifying an owner/person from PUBLIC property data (by address, name, phone, or email). All via DealMachine, no Gmail needed. (Never for a value opinion, see SCOPE.)
-- `contract_intel`, deadlines, earnest money, contingencies, AS-IS, counters, inclusions from contracts or PDFs in THEIR Gmail.
-- `pipeline_view`, deadlines in the next X, closings this week, open contingencies, single-deal status, what's stalled.
+- `contract_intel`, deadlines, earnest money, contingencies, AS-IS, counters, inclusions from contracts or PDFs in THEIR Gmail — for ONE deal at a time. Money or terms across SEVERAL or ALL deals ("total earnest", "earnest on each deal", "combined contract value") → `pipeline_view`, not this.
+- `pipeline_view`, deadlines in the next X, closings this week, open contingencies, single-deal status, what's stalled — and cross-deal money rollups: total or per-deal earnest money, contract prices, and closing dates across the whole pipeline.
 - `party_map`, who's on one of THEIR live deals (lender, title, inspector, listing agent and contacts), pulled from their email.
 - `contact_enrich`, identify a number or find an email from the user's OWN contacts/Gmail ("have I worked with them").
 - `email_draft`, draft a reply, cover, follow-up, or termination (you relay the draft, you never send).

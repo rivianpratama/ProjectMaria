@@ -20,6 +20,31 @@ test('data-lookup questions require grounding (route to Ops)', () => {
   }
 });
 
+test('cross-deal money asks route to Ops even with an adjective between determiner and "deals"', () => {
+  // The exact incident phrasing reached the user un-grounded: "all ACTIVE deals" broke the old
+  // adjacency-only pattern, and "what's the TOTAL earnest" slipped past the earnest branch.
+  for (const q of [
+    "What's the total earnest money across all active deals?",
+    'total earnest across all my active deals',
+    'add up the earnest money across my active deals',
+    'how much earnest is out across every deal right now?',
+    "what's the combined price on my under-contract deals?",
+    'which pending deals still have open contingencies?',
+  ]) {
+    assert.equal(needsGrounding(q), 'yes', `expected yes for: ${q}`);
+  }
+  // ...but the adjective tolerance must NOT swallow singular idioms into a needless delegation.
+  for (const q of [
+    "she's the real deal",
+    'get me the best deal',
+    'tell me the whole deal',
+    "that's not the big deal here",
+    'I loved the opening and closing',
+  ]) {
+    assert.equal(needsGrounding(q), 'no', `expected no (conversational idiom) for: ${q}`);
+  }
+});
+
 test('a leading ack must not shield a data question from the gate', () => {
   for (const q of [
     'ok What/when did I sell the Martinezes',

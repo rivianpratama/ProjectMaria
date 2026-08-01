@@ -900,7 +900,7 @@ export async function processConvoResult(args: {
       // "asked about all my deals, only heard about 123 Main".
       if ((opsKind === 'pipeline_view' || opsKind === 'general')
         && /\b(all|across|every|each|which deals|my deals|listings|buyer[- ]side|portfolio|anything (?:due|closing|open))\b/i.test(opsRequest)) {
-        const enumerate = 'This is a CROSS-DEAL question: enumerate the full set of deals first (list_all_deals, or the matching pipeline_* sweep) and confirm you covered every one before answering. Never answer a portfolio question from a single email search.';
+        const enumerate = 'This is a CROSS-DEAL question: enumerate the full set of deals first (list_all_deals, or the matching pipeline_* sweep) and confirm you covered every one before answering. Never answer a portfolio question from a single email search. For a cross-deal MONEY question (earnest, prices, closing dates), pipeline_financial_summary does the whole sweep in one call — per-deal figures plus a computed TOTAL; quote its TOTAL line verbatim rather than computing a sum yourself.';
         metaPrompt = metaPrompt ? `${enumerate}\n\n${metaPrompt}` : enumerate;
       }
       // Attach the chat file(s) the research is grounded in, so Ops can open them itself

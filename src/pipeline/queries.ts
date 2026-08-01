@@ -1,6 +1,7 @@
 // Cross-deal pipeline reads (inventory bucket 5). Pure DB reads scoped by agent.
 import { findDealsByAgent } from '../db/repositories/deals.js';
 import { getDeadlinesForDeal, sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
+import { getContractFactsForDeals, type ContractFactsRecord } from '../db/repositories/contractFacts.js';
 import { resolveDeal } from './resolveDeal.js';
 import type { Deal, Deadline, DeadlineWithDeal } from '../db/types.js';
 
@@ -27,6 +28,135 @@ export async function listDeals(agentHandle: string, opts: { activeOnly?: boolea
     closingDate: d.closingDate ?? null,
     lastActivity: d.lastGmailActivityAt ?? null,
   }));
+}
+
+// ── Cross-deal financial rollup (pipeline_financial_summary) ──────────────────────────────────
+// The money question ("total earnest across my deals") that no single-deal tool could answer:
+// enumerate the agent's deals, bulk-read their contract facts, and reduce to a per-deal line plus a
+// computed total. The TOTAL is rendered verbatim into tool output so fidelity grounds it (a sum the
+// model computes itself never appears in any tool corpus and would be withheld as ungrounded).
+
+export interface DealFinancialLine {
+  address: string;
+  status: string;
+  side: string | null;
+  earnest: number | null;
+  earnestDocKind: string | null;        // doc_kind of the document the operative earnest came from
+  earnestConflicts: number[];           // OTHER distinct non-null earnest values on file for this deal
+  price: number | null;                 // accepted purchase price, operative document
+  closingDate: string | null;
+  hasFacts: boolean;                     // any contract facts extracted for this deal at all
+}
+
+export interface FinancialSummary {
+  activeOnly: boolean;
+  lines: DealFinancialLine[];
+  totalEarnest: number;
+  dealsWithEarnest: number;
+  dealsWithoutEarnest: number;
+  totalPrice: number;                   // combined contract value across deals with a price on file
+  dealsWithPrice: number;
+}
+
+function asFactNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    // Strip currency punctuation, then require an actual number — '' and '$' must NOT coerce to 0
+    // (Number('') === 0), which would render a phantom "$0" and hide a real value in an older doc.
+    const cleaned = v.replace(/[$,\s]/g, '');
+    if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function factDocKind(record: ContractFactsRecord | null): string | null {
+  const dk = record?.facts?.doc_kind;
+  return typeof dk === 'string' && dk ? dk : null;
+}
+
+/**
+ * Operative value for a field across a deal's extracted documents: the first non-null value in
+ * newest-extraction-first order. A later document that simply omits the field (null) does NOT erase
+ * an earlier stated value — it just didn't restate it. Exported so get_deal_facts can adopt the same
+ * precedence later. `records` must be pre-sorted newest-first.
+ */
+export function operativeFactValue(
+  records: ContractFactsRecord[], key: string,
+): { value: unknown; record: ContractFactsRecord | null } {
+  for (const r of records) {
+    const v = r.facts?.[key];
+    if (v !== null && v !== undefined) return { value: v, record: r };
+  }
+  return { value: null, record: null };
+}
+
+/**
+ * Operative NUMERIC value for a money field: the first value that coerces to a real number, newest
+ * first. Distinct from operativeFactValue so a newest document with a non-numeric earnest ("TBD",
+ * "see PA") can't mask a real dollar figure stated in an older document (and can't leave a phantom
+ * $0 line). Returns the source record so the caller can read its doc_kind.
+ */
+function operativeNumber(
+  records: ContractFactsRecord[], key: string,
+): { value: number | null; record: ContractFactsRecord | null } {
+  for (const r of records) {
+    const n = asFactNumber(r.facts?.[key]);
+    if (n != null) return { value: n, record: r };
+  }
+  return { value: null, record: null };
+}
+
+/** Per-deal earnest/price/closing across the agent's pipeline, plus a computed earnest total. */
+export async function financialSummary(
+  agentHandle: string, opts: { activeOnly?: boolean } = {},
+): Promise<FinancialSummary> {
+  const activeOnly = opts.activeOnly !== false; // default true
+  let deals = await findDealsByAgent(agentHandle);
+  if (activeOnly) deals = deals.filter(d => ACTIVE.includes(d.status));
+  deals = [...deals].sort((a, b) => a.addressLine1.localeCompare(b.addressLine1));
+
+  const factsByDeal = new Map<string, ContractFactsRecord[]>();
+  for (const f of await getContractFactsForDeals(deals.map(d => d.id))) {
+    (factsByDeal.get(f.dealId) ?? factsByDeal.set(f.dealId, []).get(f.dealId)!).push(f);
+  }
+
+  const lines: DealFinancialLine[] = deals.map(d => {
+    // Re-sort per deal so the operative pick is correct on any backend, even if the bulk read's
+    // global ordering doesn't guarantee per-deal order (memory fallback, mixed sources).
+    const recs = (factsByDeal.get(d.id) ?? []).slice().sort((a, b) => b.extractedAt - a.extractedAt);
+    const earnestPick = operativeNumber(recs, 'earnest_money_amount');
+    const earnest = earnestPick.value;
+    const price = operativeNumber(recs, 'accepted_purchase_price').value;
+    const conflicts = [...new Set(
+      recs.map(r => asFactNumber(r.facts?.earnest_money_amount)).filter((n): n is number => n != null),
+    )].filter(n => n !== earnest);
+    const closingFact = operativeFactValue(recs, 'closing_date').value;
+    return {
+      address: d.addressLine1,
+      status: d.status,
+      side: d.side ?? null,
+      earnest,
+      earnestDocKind: earnest != null ? factDocKind(earnestPick.record) : null,
+      earnestConflicts: conflicts,
+      price,
+      closingDate: d.closingDate ?? (typeof closingFact === 'string' ? closingFact : null),
+      hasFacts: recs.length > 0,
+    };
+  });
+
+  const withEarnest = lines.filter(l => l.earnest != null);
+  const withPrice = lines.filter(l => l.price != null);
+  return {
+    activeOnly,
+    lines,
+    totalEarnest: withEarnest.reduce((s, l) => s + (l.earnest ?? 0), 0),
+    dealsWithEarnest: withEarnest.length,
+    dealsWithoutEarnest: lines.length - withEarnest.length,
+    totalPrice: withPrice.reduce((s, l) => s + (l.price ?? 0), 0),
+    dealsWithPrice: withPrice.length,
+  };
 }
 
 export async function deadlineSweep(agentHandle: string, withinHours = 72): Promise<DeadlineWithDeal[]> {

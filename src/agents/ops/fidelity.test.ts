@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { extractAtomicFacts, checkGrounding, groundOrDowngrade } from './fidelity.js';
+import { renderFinancialSummary } from './tools.js';
+import type { FinancialSummary } from '../../pipeline/queries.js';
 
 // checkGrounding is the deterministic Layer 1; groundOrDowngrade's Layer 2 needs the LLM, so the
 // unit tests target Layer 1 (the always-on guarantee). FIDELITY_ENFORCE defaults to 'all'.
@@ -180,6 +182,31 @@ test('a fabricated phone in the ANSWER section still suppresses (scoping did not
   const g = await groundOrDowngrade(summary, corpus, '', { enforce: true, useLayer2: false });
   assert.equal(g.downgraded, true);
   assert.ok(g.summary.startsWith('NO RESULT:'));
+});
+
+test('THE EARNEST-TOTAL FIX: a total QUOTED from the sweep grounds; a recomputed different sum does not', () => {
+  // The whole point of rendering the computed TOTAL into tool output: a cross-deal sum never appears
+  // in any single tool result, so a model that adds it up itself is ungroundable and suppressed.
+  // Quoting the sweep's own TOTAL line makes the currency fact present in the corpus.
+  const sweep: FinancialSummary = {
+    activeOnly: true,
+    lines: [
+      { address: '123 Main Street', status: 'active', side: null, earnest: 5000, earnestDocKind: 'purchase_agreement', earnestConflicts: [], price: null, closingDate: '2026-07-30', hasFacts: true },
+      { address: '210 Cedar Avenue', status: 'active', side: null, earnest: 7500, earnestDocKind: null, earnestConflicts: [], price: null, closingDate: null, hasFacts: true },
+      { address: '312 Maple Street', status: 'active', side: null, earnest: null, earnestDocKind: null, earnestConflicts: [], price: null, closingDate: null, hasFacts: false },
+    ],
+    totalEarnest: 12500, dealsWithEarnest: 2, dealsWithoutEarnest: 1,
+  };
+  const corpus = `TOOL pipeline_financial_summary RESULT:\n${renderFinancialSummary(sweep)}`;
+
+  // Quoting the sweep's TOTAL grounds.
+  assert.equal(
+    checkGrounding('ANSWER: total earnest on file across your active deals is $12,500.', corpus, 'total earnest across all active deals').ok,
+    true,
+  );
+  // A different, recomputed sum is nowhere in the corpus → suppressed as ungrounded currency.
+  const bad = checkGrounding('ANSWER: total earnest is $21,500.', corpus, 'total earnest across all active deals');
+  assert.ok(bad.ungrounded.some(f => f.family === 'currency' && f.norm === '21500'), 'a recomputed total must not ground');
 });
 
 test('FIDELITY_ENFORCE=hard excludes names from suppression', () => {

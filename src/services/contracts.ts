@@ -33,7 +33,7 @@ export interface ContractFacts {
   as_is_addendum: { present: boolean; summary: string | null };
   hoa_disclosure_received: boolean | null;
   parties: { buyer: string | null; seller: string | null } | null;
-  doc_kind: 'purchase_agreement' | 'addendum' | 'counter' | 'inspection_report' | 'disclosure' | 'other' | null;
+  doc_kind: 'purchase_agreement' | 'addendum' | 'counter' | 'inspection_report' | 'disclosure' | 'termination' | 'other' | null;
   confidence_notes: string | null;
 }
 
@@ -56,10 +56,10 @@ Return ONLY a single JSON object (no prose, no code fences) matching this TypeSc
   "as_is_addendum": {"present": boolean, "summary": string|null},
   "hoa_disclosure_received": boolean|null,
   "parties": {"buyer": string|null, "seller": string|null}|null,
-  "doc_kind": "purchase_agreement"|"addendum"|"counter"|"inspection_report"|"disclosure"|"other"|null,
+  "doc_kind": "purchase_agreement"|"addendum"|"counter"|"inspection_report"|"disclosure"|"termination"|"other"|null,
   "confidence_notes": string|null
 }
-Rules: extract only what is literally in the document. Use ISO dates. Use null for absent fields. Never infer a deadline that is not stated. Put scan-quality or ambiguity caveats in confidence_notes. This is read-only intelligence, never legal advice.`;
+Rules: extract only what is literally in the document. Use ISO dates. Use null for absent fields. Never infer a deadline that is not stated. Put scan-quality or ambiguity caveats in confidence_notes. doc_kind is "termination" ONLY for an EXECUTED release or cancellation that actually ends the contract (a signed mutual release, a cancellation agreement, a fully executed termination) — a termination NOTICE, demand, threat, or one party merely stating intent to terminate is NOT a termination: classify those as "other". This is read-only intelligence, never legal advice.`;
 
 export interface ExtractResult {
   status: 'ok' | 'too_large' | 'not_pdf' | 'error';
@@ -183,6 +183,30 @@ export async function persistFactsForDeal(
   source?: { messageId?: string; attachmentId?: string },
 ): Promise<void> {
   await saveContractFacts(dealId, facts as unknown as Record<string, unknown>, source);
+  // An EXECUTED termination/release kills the deal: flip status to 'dead' so cross-deal sweeps
+  // (pipeline_financial_summary, closingThisWeek, etc. — all filter on the ACTIVE status set) stop
+  // counting it, and DON'T promote deadlines off a release document. Because the ONLY trigger is a
+  // single LLM doc_kind, we deliberately keep the effect to the status flip alone — we do NOT complete
+  // deadlines or retire reminders, since a status flip is fully reversible (a misclassified live deal
+  // can be flipped back and everything returns) while completeDeadline has no inverse. A genuinely
+  // dead deal is already hidden from every user-facing pipeline view by the ACTIVE filter, so the flip
+  // is sufficient; the residual cost is that one already-armed 48h reminder may still fire, which is a
+  // recoverable annoyance, not silent irreversible data loss. The prompt classifies 'termination' only
+  // for an executed release (a notice/threat stays doc_kind 'other'); body-only termination emails
+  // with no PDF don't reach extraction — accepted gap, correctable by a manual status change. Facts
+  // are still saved above (the earnest-refund figure stays on file for history).
+  if (facts.doc_kind === 'termination') {
+    await updateDeal(dealId, { status: 'dead', lastGmailActivityAt: new Date().toISOString() });
+    return;
+  }
+  // A new executed purchase agreement on a previously-dead deal means the property re-listed and went
+  // back under contract (resolveOrCreateDeal re-attaches to the same address row regardless of status).
+  // Revive it so the fresh earnest/price/closing rejoin the active sweeps instead of staying invisibly
+  // 'dead'. Scoped to purchase_agreement (the clearest re-list signal) so a stray addendum can't flip it.
+  if (facts.doc_kind === 'purchase_agreement') {
+    const deal = await getDeal(dealId);
+    if (deal?.status === 'dead') await updateDeal(dealId, { status: 'active' });
+  }
   await promoteDeadlines(dealId, facts);
 }
 

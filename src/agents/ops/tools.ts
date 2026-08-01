@@ -26,6 +26,7 @@ import { isValidCron } from '../../pipeline/cron.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
 import {
   deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck, listDeals,
+  financialSummary, type FinancialSummary,
 } from '../../pipeline/queries.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
@@ -142,6 +143,11 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: "List ALL of the user's deals (address, side, status, closing date). START HERE for any cross-deal or portfolio question — \"all my deals\", \"which deals is X on\", \"listings vs buyer-side\", \"what am I closing\" — then use the per-deal tools to fill in details. Never answer a portfolio question from a single email search.",
     inputSchema: { type: 'object', properties: { active_only: { type: 'boolean', description: 'Only active/under-contract/pending deals (default false = all).' } } },
   },
+  pipeline_financial_summary: {
+    name: 'pipeline_financial_summary',
+    description: "One-call MONEY sweep across ALL the user's deals: per-deal earnest money, contract price, and closing date read from extracted contract facts, plus computed TOTAL earnest and TOTAL contract-price lines and an explicit list of deals with no figures on file. USE THIS FIRST for any cross-deal financial question (\"total earnest across my deals\", \"earnest on each deal\", \"combined contract value\") — one call replaces enumerating then reading every deal one by one. Quote the relevant TOTAL line verbatim in your ANSWER; never recompute your own sum (an unquoted total is withheld as ungrounded). active_only defaults to true (active/under-contract/pending only).",
+    inputSchema: { type: 'object', properties: { active_only: { type: 'boolean', description: 'Only active/under-contract/pending deals (default true). Pass false to include closed/dead deals.' } } },
+  },
   recall_history: {
     name: 'recall_history',
     description: "Search Maria's own recent chat history with this user (last ~7 days) by keyword — for \"what did we discuss about X\", a detail they mentioned in passing, or context from an earlier conversation. Returns matching messages with who said them and when. Older than that, durable facts live in the user context block instead.",
@@ -228,8 +234,8 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 // read-only union so one investigation can combine Gmail + DealMachine + web + the deal DB.
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
-  contract_intel: ['search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'schedule_followup'],
-  pipeline_view: ['list_all_deals', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
+  contract_intel: ['search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'pipeline_financial_summary', 'schedule_followup'],
+  pipeline_view: ['list_all_deals', 'pipeline_financial_summary', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs'],
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
   email_draft: ['draft_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'get_deal_facts'],
@@ -417,6 +423,49 @@ export function renderLocalSearch(hits: IndexedEmail[], stats: { count: number; 
       (e.attachments.length ? `\n  attachments: ${e.attachments.map(a => `${a.filename} (id=${a.attachmentId}, ${a.mimeType}, ${a.sizeBytes}b)`).join('; ')}` : '');
   });
   return [coverage, `${hits.length} result(s), newest first:`, ...lines].join('\n');
+}
+
+// Whole-dollar money for tool output. Grounding matches $5,000 == 5000, so the exact rendering
+// doesn't affect grounding — but a clean "$5,000" reads back well and re-voices cleanly.
+const money = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
+const MAX_GAP_LIST = 20; // cap the "no earnest on file" address list so 100-deal books don't bloat the corpus
+
+/**
+ * Render the cross-deal financial sweep. Every dollar figure is `$`-prefixed and the TOTAL line is
+ * spelled out verbatim so the fidelity Layer-1 currency check grounds the model's quoted total
+ * (a total the model computes on its own would not appear in any tool corpus). Exported for tests.
+ */
+export function renderFinancialSummary(s: FinancialSummary): string {
+  const scope = s.activeOnly
+    ? 'active/under-contract/pending only — pass active_only:false for all'
+    : 'all deals, any status';
+  if (!s.lines.length) return `no deals on record${s.activeOnly ? ' with an active status' : ''} yet`;
+
+  const lines: string[] = [`${s.lines.length} deal(s) surveyed (${scope}):`];
+  for (const l of s.lines) {
+    const bits = [`- ${l.address}`, `status: ${l.status}`];
+    if (l.earnest != null) bits.push(`earnest: ${money(l.earnest)}${l.earnestDocKind ? ` (${l.earnestDocKind})` : ''}`);
+    else bits.push('no earnest money on file');
+    if (l.price != null) bits.push(`price: ${money(l.price)}`);
+    if (l.closingDate) bits.push(`closing ${l.closingDate.slice(0, 10)}`);
+    lines.push(bits.join(' | '));
+    if (l.earnestConflicts.length) {
+      lines.push(`  CONFLICT: another extracted document shows earnest ${l.earnestConflicts.map(money).join(', ')} — verify which document is operative`);
+    }
+  }
+
+  lines.push(`TOTAL earnest money on file across ${s.dealsWithEarnest} deal(s): ${money(s.totalEarnest)}`);
+  if (s.dealsWithPrice > 0) {
+    lines.push(`TOTAL contract price on file across ${s.dealsWithPrice} deal(s): ${money(s.totalPrice)}`);
+  }
+  if (s.dealsWithoutEarnest > 0) {
+    const gaps = s.lines.filter(l => l.earnest == null).map(l => l.address);
+    const shown = gaps.slice(0, MAX_GAP_LIST).join(', ');
+    const more = gaps.length > MAX_GAP_LIST ? `, +${gaps.length - MAX_GAP_LIST} more` : '';
+    lines.push(`No earnest money on file for ${s.dealsWithoutEarnest} deal(s): ${shown}${more}`);
+  }
+  lines.push('NOTE: figures come from extracted contract documents; deal status reflects the deal record and can lag real events. Quote the relevant TOTAL line(s) above verbatim in your ANSWER and name the deals with nothing on file — never recompute a different sum, it will be withheld as ungrounded.');
+  return lines.join('\n');
 }
 
 /** Resolve the user's IANA timezone for date compilation (falls back to the app default). */
@@ -656,6 +705,10 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         return { result: deals.map(d =>
           `${d.address} | side: ${d.side ?? 'unknown'} | status: ${d.status}${d.closingDate ? ` | closing ${d.closingDate.slice(0, 10)}` : ''}`
         ).join('\n') };
+      }
+      case 'pipeline_financial_summary': {
+        const s = await financialSummary(task.agentHandle, { activeOnly: input.active_only !== false });
+        return { result: renderFinancialSummary(s) };
       }
       case 'pipeline_deadline_sweep': {
         const items = await deadlineSweep(task.agentHandle, input.within_hours ? Number(input.within_hours) : 72);

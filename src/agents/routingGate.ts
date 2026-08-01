@@ -12,14 +12,21 @@ const STREET = /\b\d+\s+[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+)*\s+(?:st|street|ave|aven
 
 // Data-lookup phrasings that need the user's own email / records / deals.
 const STRONG: RegExp[] = [
-  /\b(my|any|all|which|the)\s+(deal|deals|closing|closings|contingenc\w*|deadlines?|listings?)\b/i,
+  // Determiner immediately followed by a deal/pipeline noun (the original adjacency pattern).
+  /\b(my|any|all|which|the|every|each)\s+(deal|deals|closing|closings|contingenc\w*|deadlines?|listings?)\b/i,
+  // Determiner + one or two adjectives + a PLURAL portfolio noun ("all ACTIVE deals", "my
+  // UNDER-CONTRACT deals", "my open contingencies") — the cross-deal case the adjacency pattern
+  // missed, which let "total earnest across all active deals" reach the user un-grounded. Restricted
+  // to PLURAL nouns and to plural determiners (excludes "the"/"any") so singular idioms ("the real
+  // deal", "the best deal", "the whole deal", "the big deal") don't force a needless Ops round-trip.
+  /\b(my|all|which)\s+(?:[\w-]+\s+){1,2}(deals|closings|contingencies|deadlines|listings)\b/i,
   /\b(who'?s|who is|whose)\b[^?]*\b(lender|title|escrow|attorney|inspector|appraiser|agent|buyer|seller|owner|number|email|contact)\b/i,
   /\b(who owns|owner of|pull up|pull the|look up|find (?:the )?email|did (?:we|i) get|has .*\b(responded|sent|replied)\b|when did (?:i|we) last|last contact)\b/i,
   // Transaction-history questions about the agent's own past work ("when did I sell the
   // Martinezes", "did we ever close on Pine") — answerable only from their records, and the exact
   // shape Convo has been seen role-playing an inbox check for instead of delegating.
   /\bdid (?:i|we) (?:ever |already |just )?(?:sell|buy|close|list|represent|work with)\b/i,
-  /\b(what'?s|what is)\s+the\s+(earnest|price|closing|deadline|counter|commission|rent-?back|appraisal|survey|title commitment|hoa)\b/i,
+  /\b(what'?s|what is)\s+the\s+(?:(?:total|combined|overall|sum of)\s+)?(earnest|price|closing|deadline|counter|commission|rent-?back|appraisal|survey|title commitment|hoa)\b/i,
   /\b(inbox|my (?:gmail|email)|the contract|the counter|the addendum|the inspection report|party map|parties on|who'?s on)\b/i,
   /\b(closing (?:this|next) week|deadlines?\b[^?]*\b(?:this|next|coming|72|hours|week)|anything (?:due|closing|stalled|open|missing)|from (?:zillow|the mls|mls))\b/i,
 ];

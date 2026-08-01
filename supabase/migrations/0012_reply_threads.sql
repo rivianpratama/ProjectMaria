@@ -27,3 +27,9 @@ create table if not exists inbound_messages (
 );
 create index if not exists idx_inbound_messages_chat
   on inbound_messages(chat_id, created_at desc);
+
+-- Enable RLS to match the project convention (0001/0002/0004/0005/0009/0010/0011). The app connects
+-- with the service_role key, which BYPASSES RLS, so this changes nothing for the server — it only
+-- denies anon/authenticated keys, which is correct for a server-only table. No policies = no access
+-- for anyone but service_role. Idempotent, so re-running the migration is safe.
+alter table inbound_messages enable row level security;

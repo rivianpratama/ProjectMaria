@@ -5,9 +5,10 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderGmailSearch, renderLocalSearch } from './tools.js';
+import { renderGmailSearch, renderLocalSearch, renderFinancialSummary, toolsForKind } from './tools.js';
 import type { EmailSearchResult, DealEmail } from '../../services/gmail.js';
 import type { IndexedEmail } from '../../db/repositories/emails.js';
+import type { FinancialSummary, DealFinancialLine } from '../../pipeline/queries.js';
 
 function hit(id: string): DealEmail {
   return {
@@ -85,4 +86,81 @@ test('local search always leads with coverage; empty index redirects to live sea
   const empty = renderLocalSearch([], { count: 0, oldestMs: null, newestMs: null });
   assert.match(empty, /not been backfilled yet/);
   assert.match(empty, /search_deal_emails/);
+});
+
+// ── pipeline_financial_summary: the cross-deal money sweep. The rendered TOTAL is what fidelity
+// grounds the model's quoted total against, so it must appear verbatim; gaps must be named. ──
+
+function fline(over: Partial<DealFinancialLine> & { address: string }): DealFinancialLine {
+  return {
+    status: 'active', side: null, earnest: null, earnestDocKind: null,
+    earnestConflicts: [], price: null, closingDate: null, hasFacts: false, ...over,
+  };
+}
+
+function summary(over: Partial<FinancialSummary> & { lines: DealFinancialLine[] }): FinancialSummary {
+  const withEarnest = over.lines.filter(l => l.earnest != null);
+  const withPrice = over.lines.filter(l => l.price != null);
+  return {
+    activeOnly: true,
+    totalEarnest: withEarnest.reduce((s, l) => s + (l.earnest ?? 0), 0),
+    dealsWithEarnest: withEarnest.length,
+    dealsWithoutEarnest: over.lines.length - withEarnest.length,
+    totalPrice: withPrice.reduce((s, l) => s + (l.price ?? 0), 0),
+    dealsWithPrice: withPrice.length,
+    ...over,
+  };
+}
+
+test('financial sweep renders a verbatim $ TOTAL, per-deal $ lines, and names the gaps', () => {
+  const out = renderFinancialSummary(summary({
+    lines: [
+      fline({ address: '123 Main Street', earnest: 5000, earnestDocKind: 'purchase_agreement', closingDate: '2026-07-30', hasFacts: true }),
+      fline({ address: '210 Cedar Avenue', earnest: 7500, hasFacts: true }),
+      fline({ address: '312 Maple Street', hasFacts: false }),
+    ],
+  }));
+  assert.match(out, /- 123 Main Street \| status: active \| earnest: \$5,000 \(purchase_agreement\) \| closing 2026-07-30/);
+  assert.match(out, /- 210 Cedar Avenue \| status: active \| earnest: \$7,500/);
+  assert.match(out, /- 312 Maple Street \| status: active \| no earnest money on file/);
+  assert.match(out, /TOTAL earnest money on file across 2 deal\(s\): \$12,500/);
+  assert.match(out, /No earnest money on file for 1 deal\(s\): 312 Maple Street/);
+  assert.match(out, /Quote the relevant TOTAL line\(s\) above verbatim/);
+});
+
+test('financial sweep renders a combined contract-price TOTAL (the advertised "combined contract value")', () => {
+  const out = renderFinancialSummary(summary({
+    lines: [
+      fline({ address: '123 Main Street', earnest: 5000, price: 400000, hasFacts: true }),
+      fline({ address: '210 Cedar Avenue', earnest: 7500, price: 520000, hasFacts: true }),
+      fline({ address: '312 Maple Street', hasFacts: false }), // no price -> not counted
+    ],
+  }));
+  assert.match(out, /TOTAL contract price on file across 2 deal\(s\): \$920,000/);
+  // No price total line at all when nothing has a price on file.
+  assert.ok(!/TOTAL contract price/.test(renderFinancialSummary(summary({
+    lines: [fline({ address: '1 A St', earnest: 1000, hasFacts: true })],
+  }))));
+});
+
+test('financial sweep flags a conflicting earnest value between documents on one deal', () => {
+  const out = renderFinancialSummary(summary({
+    lines: [fline({ address: '123 Main Street', earnest: 5000, earnestConflicts: [4000], hasFacts: true })],
+  }));
+  assert.match(out, /CONFLICT: another extracted document shows earnest \$4,000/);
+});
+
+test('financial sweep with no deals steers instead of emitting a bare $0 total', () => {
+  assert.match(renderFinancialSummary(summary({ lines: [] })), /no deals on record/);
+});
+
+test('the sweep tool is wired into the money-capable kinds (pipeline_view, contract_intel, general)', () => {
+  for (const kind of ['pipeline_view', 'contract_intel', 'general'] as const) {
+    assert.ok(
+      toolsForKind(kind).some(t => t.name === 'pipeline_financial_summary'),
+      `pipeline_financial_summary must be available to ${kind}`,
+    );
+  }
+  // ...and NOT smuggled into an unrelated kind.
+  assert.ok(!toolsForKind('dealmachine').some(t => t.name === 'pipeline_financial_summary'));
 });
