@@ -117,7 +117,9 @@ test('file-parser plugin attaches only when a PDF is present', () => {
 });
 
 test('system prompt becomes a leading system message', () => {
-  const req: LlmRequest = { role: 'convo', system: 'you are maria', messages: [{ role: 'user', content: 'hi' }] };
+  // classify opts into no caching, so its system stays a bare string — keeps this a placement check,
+  // not a caching one (convo now sends a cache_control block; see the convo caching test below).
+  const req: LlmRequest = { role: 'classify', system: 'you are maria', messages: [{ role: 'user', content: 'hi' }] };
   const msgs = buildOpenRouterParams(req).messages as Any[];
   assert.equal(msgs[0].role, 'system');
   assert.equal(msgs[0].content, 'you are maria');
@@ -260,9 +262,21 @@ test('temperature passes through on the OpenRouter path when set', () => {
 });
 
 test('non-opted-in roles carry no reasoning and keep a plain-string system', () => {
-  const params = buildOpenRouterParams({ role: 'convo', system: 'sys', messages: [{ role: 'user', content: 'x' }] }) as Any;
+  // fallfirm opts into neither reasoning nor caching (both hardcoded off, not env-driven) — a stable
+  // example of the plain-string path. (convo used to sit here but now opts into caching; see below.)
+  const params = buildOpenRouterParams({ role: 'fallfirm', system: 'sys', messages: [{ role: 'user', content: 'x' }] }) as Any;
   assert.equal(params.reasoning, undefined);
   assert.equal(params.messages[0].content, 'sys');
+});
+
+test('convo system prompt is sent as a cache_control content block (persona caching, CONVO_CACHE_SYSTEM default on)', () => {
+  // Convo caches its ~28k-token persona so the Anthropic fallback lane bills it at ~10% on cache hits
+  // (the credit-outage flip ran every Convo turn on Sonnet 5 uncached, ~4.8M tokens, on 2026-08-01).
+  // On this OpenRouter lane the marker is a harmless passthrough non-Anthropic providers ignore.
+  const params = buildOpenRouterParams({ role: 'convo', system: 'persona', messages: [{ role: 'user', content: 'x' }] }) as Any;
+  assert.ok(Array.isArray(params.messages[0].content), 'convo system is now a cache_control block array');
+  assert.equal(params.messages[0].content[0].text, 'persona');
+  assert.equal(params.messages[0].content[0].cache_control.type, 'ephemeral');
 });
 
 test('isLengthStarved: length finish with no content and no tool calls is starvation', () => {

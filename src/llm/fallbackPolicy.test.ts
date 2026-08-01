@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { shouldFallback, isNonFallbackable } from './fallbackPolicy.js';
 
-function withStatus(status: number): Error {
-  const err = new Error(`http ${status}`) as Error & { status: number };
+function withStatus(status: number, message?: string): Error {
+  const err = new Error(message ?? `http ${status}`) as Error & { status: number };
   err.status = status;
   return err;
 }
@@ -39,6 +39,37 @@ test('the fallback lane only matters for 402 — every other status is direction
     assert.equal(shouldFallback(withStatus(401), lane), false);
     assert.equal(shouldFallback(withStatus(400), lane), false);
   }
+});
+
+test('a bad-model 400 (unusable slug) falls back ONLY toward Anthropic', () => {
+  // 2026-08-01: `deepseek/deepseek-v4-flash-latest` shipped as a model id and OpenRouter 400'd every
+  // Convo call with "…is not a valid model ID". A plain 400 fails loud, taking the role fully down;
+  // this class re-fires identically forever (like 402), so salvaging toward Anthropic (valid slug,
+  // first-party billing) keeps Maria replying instead. Toward OpenRouter it would re-hit the bad model.
+  const badModel = withStatus(400, '400 deepseek/deepseek-v4-flash-latest:exacto is not a valid model ID');
+  assert.equal(shouldFallback(badModel, 'anthropic'), true);
+  assert.equal(shouldFallback(badModel, 'openrouter'), false);
+  // Sibling model-unavailable messages (routing/data-policy) are the same class → salvage to Anthropic.
+  assert.equal(shouldFallback(withStatus(400, 'No endpoints found that support tool use'), 'anthropic'), true);
+  assert.equal(shouldFallback(withStatus(400, 'No allowed providers are available for the selected model'), 'anthropic'), true);
+});
+
+test('an ordinary validation 400 still fails loud (the bad-model salvage stays narrow)', () => {
+  // A schema/parameter 400 is a real bad request — re-running it on Anthropic would just 400 again
+  // (double-billing risk), so it must NOT match the bad-model salvage.
+  assert.equal(shouldFallback(withStatus(400, 'invalid_request_error: messages.0.content is required'), 'anthropic'), false);
+  assert.equal(shouldFallback(withStatus(400, 'output_config.format schema is invalid'), 'anthropic'), false);
+});
+
+test('a nonFallbackable error carrying a retryable status STILL fails loud (ordering guard)', () => {
+  // The budget breaker is statusless today, but the isNonFallbackable check must sit BEFORE the
+  // numeric-status branch so that if a nonFallbackable error ever gains a 429/5xx it can never be
+  // re-billed on the other lane. This locks that ordering in.
+  const err = new Error('daily global token cap exhausted') as Error & { status: number; nonFallbackable: boolean };
+  err.status = 503;
+  err.nonFallbackable = true;
+  assert.equal(shouldFallback(err, 'anthropic'), false);
+  assert.equal(shouldFallback(err, 'openrouter'), false);
 });
 
 test('statusless network errors fall back (the length-starved salvage path depends on this)', () => {

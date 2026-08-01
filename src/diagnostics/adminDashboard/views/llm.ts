@@ -4,6 +4,9 @@
 
 export const LLM_CSS = `
 #llm-controls{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-bottom:.8rem}
+#llm-cap-banner{margin:.2rem 0 .9rem;padding:.6rem .85rem;border-radius:8px;font-size:.82rem;line-height:1.45}
+#llm-cap-banner.tripped{background:rgba(255,72,72,.12);border:1px solid var(--err);color:var(--err)}
+#llm-cap-banner.near{background:rgba(240,180,40,.12);border:1px solid var(--warn);color:var(--warn)}
 #view-llm .brow{display:flex;align-items:center;gap:.5rem;margin:.22rem 0}
 #view-llm .blabel{flex:none;width:150px;font-size:.74rem;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
 #view-llm .btrack{flex:1;background:#0e1119;border-radius:6px;height:12px;overflow:hidden}
@@ -13,6 +16,7 @@ export const LLM_CSS = `
 
 export const LLM_HTML = `
 <h2 class="vh">LLM analytics</h2>
+<div id="llm-cap-banner" hidden></div>
 <div id="llm-controls">
   <select id="llm-window">
     <option value="1h">last hour</option>
@@ -72,6 +76,45 @@ export const LLM_JS = `
     var pct = Math.round(100*tokens/cap);
     return {text: M.fmtNum(tokens)+' / '+M.fmtNum(cap)+' ('+pct+'%)', hot: pct >= 80};
   }
+  // ms until the next UTC midnight — when every daily token cap resets (see budget.ts utcDayKey).
+  function msToUtcMidnight(){
+    var n = new Date();
+    return Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate()+1, 0, 0, 0, 0) - n.getTime();
+  }
+  function fmtDur(ms){
+    var m = Math.max(0, Math.floor(ms/60000)), h = Math.floor(m/60);
+    return h>0 ? (h+'h '+(m%60)+'m') : (m+'m');
+  }
+  // Loud banner when a daily kill switch is TRIPPED (calls on that scope are blocked until UTC
+  // midnight) or APPROACHING. Rendered every poll (outside the render-fingerprint gate) so the reset
+  // countdown keeps ticking even after a trip freezes the token totals that feed the fingerprint.
+  function renderCapBanner(today){
+    var el = document.getElementById('llm-cap-banner');
+    if (!el) return;
+    var caps = today.caps||{};
+    var checks = [
+      {name:'global (every role)', tok: today.totalTokens||0, cap: caps.global},
+      {name:'ops (ops + ops_escalation)', tok: today.opsTokens||0, cap: caps.ops},
+      {name:'judge', tok: today.judgeTokens||0, cap: caps.judge}
+    ].filter(function(c){ return c.cap; });
+    var tripped = checks.filter(function(c){ return c.tok >= c.cap; });
+    var near = checks.filter(function(c){ return c.tok < c.cap && c.tok >= c.cap*0.8; });
+    if (tripped.length){
+      var names = tripped.map(function(c){ return M.esc(c.name)+' ('+M.fmtNum(c.tok)+'/'+M.fmtNum(c.cap)+')'; }).join('; ');
+      el.hidden = false; el.className = 'tripped';
+      el.innerHTML = '<b>\\u26D4 daily token cap exhausted</b> \\u2014 '+names+'. '
+        + 'LLM calls on the affected scope are blocked until the cap resets at UTC midnight (in '+fmtDur(msToUtcMidnight())+'). '
+        + 'The cap is a smoke alarm \\u2014 investigate the spike (per role/model below) before raising LLM_DAILY_TOKEN_CAP / OPS_DAILY_TOKEN_CAP / JUDGE_DAILY_TOKEN_CAP.';
+      return;
+    }
+    if (near.length){
+      var names2 = near.map(function(c){ return M.esc(c.name)+' ('+Math.round(100*c.tok/c.cap)+'%)'; }).join('; ');
+      el.hidden = false; el.className = 'near';
+      el.innerHTML = '<b>\\u26A0 approaching daily token cap</b> \\u2014 '+names2+'. At 100% the breaker blocks that scope until the UTC-midnight reset (in '+fmtDur(msToUtcMidnight())+').';
+      return;
+    }
+    el.hidden = true; el.className = '';
+  }
   function renderToday(today, openrouter){
     var roles = (today.roles||[]).slice(0,4).map(function(r){
       return M.esc(r.role)+' '+fmtUsd(r.estCostUsd||0);
@@ -94,6 +137,9 @@ export const LLM_JS = `
       + creditsCard(openrouter);
   }
   function render(j){
+    // Outside the fingerprint gate: recompute the live reset countdown every poll even when a trip
+    // has frozen the token totals (no new calls → j.today stops changing → renderIf would skip).
+    renderCapBanner(j.today||{});
     var fp = JSON.stringify([j.since, j.totals, j.today, j.openrouter, (j.hourly||[]).length, (j.slowest||[]).length, (j.errors||[]).length, (j.roleStats||[]).length, cur.handle]);
     M.renderIf('llm:all', fp, function(){
       var t = j.totals||{};

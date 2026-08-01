@@ -2,6 +2,7 @@
 // a contract/addendum/inspection-report PDF using the Ops/Opus model's native
 // document support, persists them, and promotes dated facts to deadlines+reminders.
 import { callLLM } from '../llm/callLLM.js';
+import { BudgetExceededError } from '../llm/budget.js';
 import { getAttachment } from './gmail.js';
 import { getDeal } from '../db/repositories/deals.js';
 import { updateDeal } from '../db/repositories/deals.js';
@@ -62,7 +63,10 @@ Return ONLY a single JSON object (no prose, no code fences) matching this TypeSc
 Rules: extract only what is literally in the document. Use ISO dates. Use null for absent fields. Never infer a deadline that is not stated. Put scan-quality or ambiguity caveats in confidence_notes. doc_kind is "termination" ONLY for an EXECUTED release or cancellation that actually ends the contract (a signed mutual release, a cancellation agreement, a fully executed termination) — a termination NOTICE, demand, threat, or one party merely stating intent to terminate is NOT a termination: classify those as "other". This is read-only intelligence, never legal advice.`;
 
 export interface ExtractResult {
-  status: 'ok' | 'too_large' | 'not_pdf' | 'error';
+  // 'budget' = an LLM budget breaker (daily token cap / per-call ceiling) blocked the call before it
+  // dispatched — distinct from 'error' (a genuine parse failure) so callers can stop re-attempting an
+  // open breaker instead of misreading it as a corrupt PDF and hammering it every re-delivery.
+  status: 'ok' | 'too_large' | 'not_pdf' | 'error' | 'budget';
   facts: ContractFacts | null;
   warning?: string;
 }
@@ -158,6 +162,13 @@ export async function extractContractFacts(args: {
     }
     return { status: 'ok', facts };
   } catch (err) {
+    // A tripped budget breaker (daily cap / per-call ceiling) is not a parse failure — surface it as
+    // its own status so the indexer stops re-attempting the open breaker (a corrupt-PDF read would be
+    // pointless retries too, but this one re-fires identically for EVERY contract email until the UTC
+    // reset). Recorded loud in the ledger already (recordLlmError); here we just classify it.
+    if (err instanceof BudgetExceededError) {
+      return { status: 'budget', facts: null, warning: err.message };
+    }
     const msg = String((err as { status?: number; message?: string })?.status === 413 ? 'too_large' : (err as Error)?.message);
     if (msg === 'too_large') return { status: 'too_large', facts: null, warning: 'PDF too large for the model' };
     console.error('[contracts] extraction failed', err);

@@ -177,9 +177,15 @@ export const EFFORT: Record<LlmRole, EffortLevel | null> = {
   autonome: null, judge: null, mm: parseEffort(process.env.MM_EFFORT, null, 'MM_EFFORT'), fallfirm: null,
   reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
 };
-/** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM). */
+/** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM),
+ *  plus Convo (env: CONVO_CACHE_SYSTEM, default on). Convo's ~28k-token persona prefix is byte-identical every turn and far
+ *  over the 4096-token cache floor, so caching it drops ~90% off the persona input WHENEVER Convo runs on the Anthropic lane
+ *  — its transient-error fallback, and any deliberate CONVO_PROVIDER=anthropic flip (the credit-outage flip that ran every
+ *  Convo turn on Sonnet 5 for ~4.8M uncached tokens on 2026-08-01, a top contributor to the global-cap trip). Harmless on
+ *  the OpenRouter/deepseek primary lane: cache_control is an Anthropic passthrough non-Anthropic providers ignore (Ops
+ *  already sends it through OpenRouter to gpt-5.6 with no ill effect). */
 export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
-  convo: false, ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true),
+  convo: parseBoolEnv(process.env.CONVO_CACHE_SYSTEM, true), ops: parseBoolEnv(process.env.OPS_CACHE_SYSTEM, true),
   ops_escalation: parseBoolEnv(process.env.OPS_ESCALATION_CACHE_SYSTEM, true), ops_mm: false, classify: false,
   autonome: false, judge: false, mm: false, fallfirm: false,
   reflexion: parseBoolEnv(process.env.REFLEXION_CACHE_SYSTEM, true), // multi-step native loop re-sends the big prefix every step

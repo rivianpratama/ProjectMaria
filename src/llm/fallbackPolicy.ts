@@ -21,14 +21,30 @@ import type { LlmProvider } from './types.js';
  *  client-side with NO status, so without this check it looks exactly like a network blip. */
 const CONFIG_GUARD_PATTERNS = [/streaming is strongly recommended/i];
 
+/** A 400 from OpenRouter meaning the MODEL itself is unusable — a bad slug or a model no provider
+ *  will serve — rather than a bad request body. This is a deploy config mistake (2026-08-01:
+ *  `deepseek/deepseek-v4-flash-latest` shipped as a model id → "…is not a valid model ID"), so it
+ *  re-fires on every call like a 402; salvaging TOWARD Anthropic (valid first-party slug, first-party
+ *  billing) keeps Maria replying through the misconfig instead of taking the role fully down. Kept
+ *  deliberately narrow so ordinary validation 400s (schema/params) still fail loud. */
+const OPENROUTER_MODEL_UNUSABLE = /not a valid model|no endpoints found|no allowed providers/i;
+
 /** Errors marked by callers (budget guards) that must fail loud instead of re-billing elsewhere. */
 export function isNonFallbackable(err: unknown): boolean {
   return (err as { nonFallbackable?: boolean })?.nonFallbackable === true;
 }
 
 /** Retryable = transient. 4xx auth/validation must fail loud (no silent double-billing).
- *  `fallbackLane` is the provider we WOULD retry on — it gates the one directional exception (402). */
+ *  `fallbackLane` is the provider we WOULD retry on — it gates the directional exceptions (402,
+ *  bad-model 400), which are safe only toward Anthropic. */
 export function shouldFallback(err: unknown, fallbackLane: LlmProvider): boolean {
+  // Caller-marked non-fallbackable (budget breakers) ALWAYS fail loud — checked before the status
+  // branch so a nonFallbackable error that also carries a 429/5xx status can never be re-billed on
+  // the other lane. (BudgetExceededError is statusless today; this is the ordering that keeps it so
+  // if that ever changes.)
+  if (isNonFallbackable(err)) return false;
+
+  const message = String((err as Error)?.message ?? err);
   const status = (err as { status?: number })?.status;
   if (typeof status === 'number') {
     // 402 Payment Required = the account is out of credits (OpenRouter returns this when the
@@ -39,11 +55,12 @@ export function shouldFallback(err: unknown, fallbackLane: LlmProvider): boolean
     // keeps replying while the OpenRouter balance is empty. The lane flip stays visible via the
     // llm:fallback trace event (dashboard fallback counters + orchestration graph).
     if (status === 402) return fallbackLane === 'anthropic';
+    // A bad-model 400 (unusable slug / no-serving-provider) is likewise deterministic and likewise
+    // salvageable ONLY toward Anthropic — same reasoning as 402. Toward OpenRouter it would just
+    // re-hit the same bad model, so it stays loud there.
+    if (status === 400 && fallbackLane === 'anthropic' && OPENROUTER_MODEL_UNUSABLE.test(message)) return true;
     return status >= 500 || status === 429;
   }
-
-  // Statusless from here down: could be a network drop (retryable) or a client-side guard (not).
-  if (isNonFallbackable(err)) return false;
 
   // A cancelled request must not spawn a second billed call on the other provider. Abort errors
   // are shape-shifters: DOM aborts carry name 'AbortError', but Anthropic's APIUserAbortError never
@@ -52,7 +69,6 @@ export function shouldFallback(err: unknown, fallbackLane: LlmProvider): boolean
   const name = (err as { name?: string })?.name ?? '';
   const ctor = (err as object)?.constructor?.name ?? '';
   if (name === 'AbortError' || name === 'APIUserAbortError' || ctor === 'APIUserAbortError') return false;
-  const message = String((err as Error)?.message ?? err);
   if (/request was aborted|user aborted a request/i.test(message)) return false;
 
   if (CONFIG_GUARD_PATTERNS.some(p => p.test(message))) return false;

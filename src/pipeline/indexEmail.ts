@@ -72,7 +72,11 @@ export interface IndexOptions {
 export interface IndexOutcome {
   dealId: string | null;
   extracted: boolean;
-  skipped: 'no-address' | 'no-contract-pdf' | 'deduped' | 'budget' | 'extract-failed' | null;
+  // 'budget'      = the LOCAL extraction cap (EMAIL_EXTRACT_DAILY_CAP / opts.budget) is spent — a
+  //                 graceful anchor-only degrade; cheap deal creation continues for the rest of the batch.
+  // 'llm-budget'  = the GLOBAL/ops LLM daily-token breaker is OPEN — every further extraction this UTC
+  //                 day fails identically, so backfill stops the sweep instead of hammering it.
+  skipped: 'no-address' | 'no-contract-pdf' | 'deduped' | 'budget' | 'llm-budget' | 'extract-failed' | null;
 }
 
 // In-process guard against DOUBLE Opus extraction for the same attachment: the DB dedup read is
@@ -156,6 +160,14 @@ export async function indexEmailIntoIndex(
           mimeType: contractPdf.mimeType, sizeBytes: contractPdf.sizeBytes,
           // dealId omitted on purpose: extract first (no persist), then anchor to the PDF's own address.
         });
+        // A tripped LLM budget breaker isn't a real extraction — don't charge the backfill's extraction
+        // budget for it (the loop below stops on this outcome, so the remaining budget stays intact for
+        // the next run after the UTC reset). Still anchor the deal cheaply so it's enumerable meanwhile.
+        if (res.status === 'budget') {
+          const addr = firstAddress(email.subject) || firstAddress(email.bodyText);
+          if (addr) { const dealId = await resolveOrCreateDeal(handle, chatId, addr); await updateDeal(dealId, { lastGmailActivityAt: activityIso }); return { dealId, extracted: false, skipped: 'llm-budget' }; }
+          return { dealId: null, extracted: false, skipped: 'llm-budget' };
+        }
         if (opts.budget) opts.budget.extractions--;
         if (res.status !== 'ok' || !res.facts) return { dealId: null, extracted: false, skipped: 'extract-failed' };
         facts = res.facts;
@@ -214,6 +226,10 @@ export async function backfillIndexForHandle(
     if (r.dealId) dealIds.add(r.dealId);
     if (r.extracted) extracted++;
     if (r.skipped) skipped[r.skipped] = (skipped[r.skipped] ?? 0) + 1;
+    // The daily LLM breaker is open — every remaining contract PDF would fail its extraction
+    // identically (zero-cost, but pointless log noise). Stop the sweep; deal rows for the rest get
+    // created on the next run after the UTC-midnight reset. (Address-only emails already indexed above.)
+    if (r.skipped === 'llm-budget') { console.warn(`[index] backfill for ${handle} halted early: LLM daily budget breaker is open`); break; }
   }
   return { scanned: emails.length, dealsTouched: dealIds.size, extracted, skipped };
 }
