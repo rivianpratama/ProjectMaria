@@ -3,6 +3,10 @@
 // tokens/$ every agent spent to produce that reply (convo + classify + ops + judge
 // + composer + delegated work, task-routed like the Orchestration view groups them).
 // Data: /dashboard/api/turncost (turns + per-turn claimed ledger rows, server-side $).
+//
+// The left picker lists USER CHATS ONLY — pick a user's conversation to inspect.
+// Judge (email triage), automation pings, and reflexion/system sweeps are
+// agent-internal, not chat history, so they never appear in the rail.
 
 export const TURNCOST_CSS = `
 #view-turncost{padding:0}
@@ -70,13 +74,20 @@ export const TURNCOST_JS = `
     for (var i=0;i<S.chats.length;i++) if (S.chats[i].key===key) return S.chats[i];
     return null;
   }
+  // Only user-initiated conversations belong in the picker. A turn is user-sourced
+  // only when a user message opened it (turn:start always carries a chatId), which
+  // excludes judge (email, handle-keyed), automation, and reflexion/system turns.
+  function userChats(){
+    return S.chats.filter(function(c){ return c.source === 'user' && c.chatId; });
+  }
 
   // ---------- sidebar (same roster + markup the Orchestration rail uses) ----------
   function renderSide(){
-    var fp = String(S.selKey) + '|' + S.chats.map(function(c){ return c.key+' '+c.lastAt+' '+c.live+' '+c.turnCount; }).join(',');
+    var chats = userChats();
+    var fp = String(S.selKey) + '|' + chats.map(function(c){ return c.key+' '+c.lastAt+' '+c.live+' '+c.turnCount; }).join(',');
     M.renderIf('tc:side', fp, function(){
       var byUser = {};
-      S.chats.forEach(function(c){ var u=c.handle||'unknown user'; (byUser[u]=byUser[u]||[]).push(c); });
+      chats.forEach(function(c){ var u=c.handle||'unknown user'; (byUser[u]=byUser[u]||[]).push(c); });
       var html = '';
       Object.keys(byUser).forEach(function(u){
         html += '<div class="userhead">'+M.esc(u)+'</div>';
@@ -91,7 +102,7 @@ export const TURNCOST_JS = `
       });
       var side = document.getElementById('tcsidelist');
       var st = side.parentNode.scrollTop;
-      side.innerHTML = html || '<div class="empty">no activity yet</div>';
+      side.innerHTML = html || '<div class="empty">no user chats yet</div>';
       side.parentNode.scrollTop = st;
     });
   }
@@ -251,7 +262,8 @@ export const TURNCOST_JS = `
       S.chats = j.chats||[];
       renderSide();
       if (!S.selKey){
-        if (S.chats.length) M.nav('turncost', [S.chats[0].key]);
+        var uc = userChats();
+        if (uc.length) M.nav('turncost', [uc[0].key]);
         return;
       }
       // Server caches /api/turncost for 10s — safe to refetch every tick; late
