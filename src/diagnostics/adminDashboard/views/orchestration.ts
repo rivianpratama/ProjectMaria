@@ -238,7 +238,7 @@ export const ORCH_JS = `
 
   // ---------- turn bar ----------
   function renderTurnBar(){
-    var fp = String(S.selTurnId)+'|'+S.follow+'|'+S.turns.map(function(t){ return t.id+' '+t.eventCount+' '+t.lastAt; }).join(',');
+    var fp = String(S.selTurnId)+'|'+S.follow+'|'+S.turns.map(function(t){ return t.id+' '+t.eventCount+' '+t.lastAt+' '+(t.reply?t.reply.kind:''); }).join(',');
     M.renderIf('orch:bar', fp, function(){
       var bar = document.getElementById('turnbar');
       if (!S.selKey){ bar.innerHTML=''; return; }
@@ -246,8 +246,17 @@ export const ORCH_JS = `
       var html = '<span class="pill">turns ('+S.turns.length+')</span>';
       if (!S.follow) html += '<span class="tchip follow" data-act="follow">\\u25B6 follow latest</span>';
       S.turns.slice().reverse().forEach(function(t){
-        html += '<span class="tchip'+(t.id===S.selTurnId?' sel':'')+'" data-id="'+M.esc(t.id)+'">'
-          + M.srcIcon(t.source)+' '+M.fmtTime(t.startedAt)+' \\u00B7 '+t.eventCount+' ev</span>';
+        // \\u21A9 marks a turn whose user message tapped reply on an earlier one; the title spells out
+        // the resolved target + kind (resolved = a Maria bubble, thread = their own thread root,
+        // unresolved = target couldn't be identified — a candidate misattribution).
+        var rep = '', repTitle = '';
+        if (t.reply){
+          rep = ' \\u21A9';
+          var k = t.reply.kind==='maria'?'resolved':(t.reply.kind==='own-thread'?'thread':'unresolved');
+          repTitle = ' title="\\u21A9 replying to: '+M.esc(String(t.reply.snippet||'(unidentified)'))+' ('+k+')"';
+        }
+        html += '<span class="tchip'+(t.id===S.selTurnId?' sel':'')+'" data-id="'+M.esc(t.id)+'"'+repTitle+'>'
+          + M.srcIcon(t.source)+' '+M.fmtTime(t.startedAt)+' \\u00B7 '+t.eventCount+' ev'+rep+'</span>';
       });
       var c = findChat(S.selKey);
       if (c && c.turnCount > S.turns.length){

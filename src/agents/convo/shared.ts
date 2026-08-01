@@ -33,6 +33,7 @@ import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmRequest, LlmResult, LlmMessage, LlmToolDef } from '../../llm/types.js';
 import type { OpsTask, MmTask, ReflexionTask, TaskKind, PendingClarification } from '../types.js';
+import type { ResolvedReply } from '../../state/replyResolution.js';
 
 // ── Shared Convo types & logic ──────────────────────────────────────────────
 // The front-line chat surface (voice, tools, tool-result handling) lives here for the Convo agent
@@ -57,6 +58,10 @@ export interface ChatContext {
   senderProfile?: UserProfile | null;
   service?: MessageService;
   incomingMessageId?: string;  // the inbound message id, so a delegated follow-up can thread back to it
+  // Thread-aware tapped-reply resolution (state/replyResolution.ts): the earlier message they tapped
+  // reply on, resolved to one of Maria's bubbles, the user's own thread root, or an honest unresolved.
+  repliedTo?: ResolvedReply;
+  /** @deprecated superseded by `repliedTo`; still populated for kind 'maria' during the soak. */
   repliedToText?: string;      // if the user tapped reply on an earlier Maria bubble, the text of that bubble
   // On a burst (2+ text messages this turn), the numbered messages so the model can tag each bubble
   // [[re:N]] with the one it answers. Undefined for a single message (no per-bubble tagging).
@@ -66,6 +71,13 @@ export interface ChatContext {
   // AFTER that one was typed — it queued behind the chat lock and now answers an older state of the
   // thread, so renderArrivalGap tells the model to check whether those sends already covered it.
   arrivals?: { receivedAt: number; sendsAfterArrival: number }[];
+}
+
+/** True when the user tapped reply on any earlier message this turn (any resolution kind, incl. the
+ *  deprecated repliedToText). Drives suppression of the order-read sections — an explicit target
+ *  always wins over the "landing on your latest run" heuristic. */
+export function hasTappedReply(ctx?: ChatContext): boolean {
+  return !!ctx?.repliedTo || !!ctx?.repliedToText;
 }
 
 export interface ImageInput { url: string; mimeType: string }
@@ -538,9 +550,30 @@ export function buildSystemPrompt(
     dyn.push(`## Incoming effect\nThe user sent a ${chatContext.incomingEffect.type} effect "${chatContext.incomingEffect.name}". Acknowledge if relevant.`);
   }
 
-  if (chatContext?.repliedToText) {
-    const snippet = chatContext.repliedToText.length > 200 ? `${chatContext.repliedToText.slice(0, 200)}…` : chatContext.repliedToText;
-    dyn.push(`## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nTheir message also carries an app-added \`[replying to your earlier text: "…"]\` tag marking this — that tag is metadata, not something they typed; never echo or mention it.\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.\nBut FIRST read what their reply IS — a tapped reply is a pointer, not automatically a request for more. If it asks something (a question, a "why", an imperative), answer that about the tapped bubble. If it asks NOTHING — an ack, a reaction, a shrug, a reason ("ok", "interesting", "just wondering", "lol") — that bubble is SETTLED ground: they read it, they're just talking. Do not re-state, re-explain, or re-angle anything the bubble already said; it's on their screen. Reply to their COMMENT like a person: one light beat, plus at most one NEW thing that builds forward from the settled point (what it opens up, a genuine question back) — or no words at all: a tapback on their message (send_reaction in tool_calls + "bubbles":[]) is a complete reply to a comment when any sentence would be filler.`);
+  // Tapped-reply context. `repliedTo` is the thread-aware resolution; the deprecated `repliedToText`
+  // (kind 'maria' only) is still honored so an in-flight turn during the soak keeps working.
+  const repliedTo: ResolvedReply | undefined = chatContext?.repliedTo
+    ?? (chatContext?.repliedToText ? { kind: 'maria', text: chatContext.repliedToText } : undefined);
+  // "Beyond recall": the tapped message was pulled from Linq live (it's older than the local index)
+  // AND predates the conversation Maria can see above. She knows the exact message (it's quoted) but
+  // not the discussion around it — so the section tells her to acknowledge it and ask, never invent.
+  const repliedToSentAt = repliedTo?.kind === 'maria' || repliedTo?.kind === 'own-thread' ? repliedTo.sentAtMs : undefined;
+  const beyondRecall = repliedToSentAt != null && (!history?.length || repliedToSentAt < (history[0].at ?? 0));
+  const recallNote = beyondRecall
+    ? `\nThis exchange is from ${timestampLabel(repliedToSentAt) || 'a while back'} — OLDER than the conversation you can see above. You know exactly which message they tapped (it's quoted here) but NOT the discussion around it, so don't pretend the surrounding context is in front of you. If their reply stands on its own, answer it about this message. If it leans on that lost context, say you want to be sure you're on the same page (e.g. "that was a bit back — the juniper one, right? what do you need on it?") and ask ONE short question to recover the specifics. Never reconstruct details from memory you don't have.`
+    : '';
+  if (repliedTo?.kind === 'maria') {
+    const snippet = repliedTo.text.length > 200 ? `${repliedTo.text.slice(0, 200)}…` : repliedTo.text;
+    dyn.push(`## They tapped reply on a SPECIFIC earlier bubble of yours\nThey tapped reply on THIS exact bubble you sent: "${snippet}"\nTheir message also carries an app-added \`[replying to your earlier text: "…"]\` tag marking this — that tag is metadata, not something they typed; never echo or mention it.\nThat bubble is the subject of their reply, even if it isn't your latest line. Answer about THAT, not whatever you said most recently. Make it clear which message you're addressing so they're never confused about it: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."), don't quote the whole bubble back. Never answer a different bubble than the one they tapped.\nBut FIRST read what their reply IS — a tapped reply is a pointer, not automatically a request for more. If it asks something (a question, a "why", an imperative), answer that about the tapped bubble. If it asks NOTHING — an ack, a reaction, a shrug, a reason ("ok", "interesting", "just wondering", "lol") — that bubble is SETTLED ground: they read it, they're just talking. Do not re-state, re-explain, or re-angle anything the bubble already said; it's on their screen. Reply to their COMMENT like a person: one light beat, plus at most one NEW thing that builds forward from the settled point (what it opens up, a genuine question back) — or no words at all: a tapback on their message (send_reaction in tool_calls + "bubbles":[]) is a complete reply to a comment when any sentence would be filler.${recallNote}`);
+  } else if (repliedTo?.kind === 'own-thread') {
+    const rootSnippet = repliedTo.rootText.length > 200 ? `${repliedTo.rootText.slice(0, 200)}…` : repliedTo.rootText;
+    const fromClause = chatContext?.isGroupChat && repliedTo.rootSenderHandle ? ` (from ${repliedTo.rootSenderHandle})` : '';
+    const bubbleList = repliedTo.mariaBubbles.length
+      ? `Your answer to it ran as ${repliedTo.mariaBubbles.length} bubble${repliedTo.mariaBubbles.length === 1 ? '' : 's'}: ${repliedTo.mariaBubbles.map(b => `"${b.length > 120 ? `${b.slice(0, 120)}…` : b}"`).join(' · ')}`
+      : `Your answer bubbles to it aren't on record anymore — rely on the conversation above for what you said in that exchange.`;
+    dyn.push(`## They tapped reply INSIDE one of your answer threads\nTheir reply targets the exchange that began with this earlier message of theirs${fromClause}. iMessage reports a tapped reply by the thread's FIRST message, so what they actually tapped is almost always one of YOUR answer bubbles in that thread — not this message itself:\n${dataTag('their_earlier_message', rootSnippet)}\n${bubbleList}\nAnswer in the context of THAT exchange — their message above plus your answer to it — never against whatever you sent most recently. Their message also carries an app-added \`[replying within the earlier exchange …]\` tag marking this — that tag is metadata, not something they typed; never echo or mention it.\nMake it clear which exchange you're addressing: if their reply alone is ambiguous, lightly name the subject in a few words (e.g. "on the option period -- yeah..."). And FIRST read what their reply IS — a tapped reply is a pointer, not automatically a request for more. A question or an imperative gets answered about that exchange; a bare ack, reaction, or comment ("ok", "interesting", "lol") means that ground is SETTLED — one light beat or a tapback (send_reaction + "bubbles":[]), never a re-explanation of what the thread already said.${recallNote}`);
+  } else if (repliedTo?.kind === 'unresolved') {
+    dyn.push(`## They tapped reply on a SPECIFIC earlier message you can't pull up\nThey replied to one specific earlier message in this thread, but it can't be retrieved right now (it's old and no longer on hand). Do NOT assume it's your latest bubbles — it usually isn't; that's exactly why they tapped reply instead of just texting. First try to infer the subject from their words plus the conversation above: if it's clear, answer THAT and lightly name the subject so they can see what you're addressing (e.g. "on the option period -- yeah..."). If you genuinely can't tell which message they mean, be honest and ask — acknowledge you can see they're replying to an earlier text but you can't pull it up, and ask in ONE short bubble what it was about (e.g. "i see you're replying to something earlier but i can't pull it up on my end — which one do you mean?"). Own the gap lightly; don't make it a big deal, and never guess: a confident answer aimed at the wrong message is the worst outcome here. Their message also carries an app-added \`[replying to a specific earlier message …]\` tag — metadata, not something they typed; never echo or mention it.`);
   }
 
   // Burst: hand the model the numbered incoming messages so it can quote the SPECIFIC one a bubble
@@ -584,10 +617,14 @@ export function buildSystemPrompt(
   // BACKWARD, so renderArrivalGap REPLACES the reply-order line (whose "arrived after your run" claim is
   // then inverted) and licenses standing down. Tapped replies skip both (their explicit target wins).
   if (history?.length && incomingText) {
-    const gapLine = renderArrivalGap(chatContext?.arrivals, !!chatContext?.repliedToText, chatContext?.service);
+    // A tapped reply of ANY kind — including unresolved — carries an explicit target, so it
+    // suppresses both order-read sections (their "landing on your latest run" claim is exactly the
+    // misattribution we're avoiding). The per-kind section above already told the model what to do.
+    const tapped = hasTappedReply(chatContext);
+    const gapLine = renderArrivalGap(chatContext?.arrivals, tapped, chatContext?.service);
     if (gapLine) dyn.push(gapLine);
     else {
-      const orderLine = renderReplyOrder(history, incomingText, !!chatContext?.repliedToText);
+      const orderLine = renderReplyOrder(history, incomingText, tapped);
       if (orderLine) dyn.push(orderLine);
     }
   }
@@ -615,6 +652,32 @@ export function annotateReply(text: string, repliedToText?: string): string {
   if (!repliedToText) return text;
   const snippet = repliedToText.length > 200 ? `${repliedToText.slice(0, 200)}…` : repliedToText;
   return `[replying to your earlier text: "${snippet}"]\n${text}`;
+}
+
+/**
+ * Thread-aware variant of annotateReply: folds the tapped-reply context into the user message text
+ * per resolution kind, so it rides into stored history and any Ops delegation (opsRequest derives
+ * from this text). 'maria' reuses annotateReply unchanged; 'own-thread' records that they replied
+ * inside an earlier exchange (most likely to one of Maria's answer bubbles in it); 'unresolved'
+ * records that a specific-but-unidentifiable earlier message was targeted — NOT necessarily the latest.
+ */
+export function annotateTappedReply(text: string, repliedTo?: ResolvedReply): string {
+  if (!repliedTo) return text;
+  // Label the quote with WHEN it was sent, but only for an OLD message (>24h, recovered live) — a
+  // recent reply needs no date and reads cleaner without one. This rides into durable history/Ops.
+  const sentAtMs = repliedTo.kind === 'maria' || repliedTo.kind === 'own-thread' ? repliedTo.sentAtMs : undefined;
+  const dateLabel = sentAtMs && Date.now() - sentAtMs > 24 * 60 * 60 * 1000 ? timestampLabel(sentAtMs) : '';
+  if (repliedTo.kind === 'maria') {
+    if (!dateLabel) return annotateReply(text, repliedTo.text); // unchanged for fresh replies
+    const snippet = repliedTo.text.length > 200 ? `${repliedTo.text.slice(0, 200)}…` : repliedTo.text;
+    return `[replying to your earlier text from ${dateLabel}: "${snippet}"]\n${text}`;
+  }
+  if (repliedTo.kind === 'own-thread') {
+    const root = repliedTo.rootText.length > 200 ? `${repliedTo.rootText.slice(0, 200)}…` : repliedTo.rootText;
+    const from = dateLabel ? ` from ${dateLabel}` : '';
+    return `[replying within the earlier exchange${from} that began with their message: "${root}" — most likely to one of your answer bubbles in that thread]\n${text}`;
+  }
+  return `[replying to a specific earlier message that could not be identified — not necessarily your latest bubbles]\n${text}`;
 }
 
 // Each turn carries its full date+clock label as the structured `timestamp` field (from the stored

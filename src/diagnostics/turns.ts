@@ -9,7 +9,7 @@
 // Judge, to a user handle ("handle:<phone>"). Late async work (Ops running after the
 // live reply went out) is routed back to the turn that DELEGATED it via taskId.
 
-import type { TraceEvent } from './trace.js';
+import type { TraceEvent, ReplyKind } from './trace.js';
 
 export type TurnSource = 'user' | 'email' | 'automation' | 'system';
 
@@ -25,6 +25,9 @@ export interface TurnMeta {
   eventCount: number;
   agents: string[];         // distinct labels/roles seen, in first-seen order
   open: boolean;            // false once a newer turn opened on the same key
+  // If this turn's user message tapped reply on an earlier one, how it resolved (from turn:reply).
+  // Lets the dashboard flag a tapped reply — and any misattribution — instead of it being invisible.
+  reply?: { targetId: string; kind: ReplyKind; snippet?: string };
 }
 
 export interface Turn extends TurnMeta {
@@ -101,6 +104,8 @@ function append(turn: Turn, ev: TraceEvent): void {
   if (!turn.chatId && ev.chatId) turn.chatId = ev.chatId;
   const agent = ev.label || ev.role || ev.type;
   if (agent && !turn.agents.includes(agent)) turn.agents.push(agent);
+  // Reply-resolution outcome for this turn (latest wins — a late-drain re-resolution overwrites).
+  if (ev.label === 'turn:reply' && ev.detail) turn.reply = ev.detail as TurnMeta['reply'];
   if (ev.type === 'delegation' && ev.taskId) {
     taskIndex.set(ev.taskId, turn);
     if (taskIndex.size > TASK_INDEX_CAP) {

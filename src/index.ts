@@ -25,7 +25,9 @@ import { mergeBurst, splitBurstBySender } from './state/burstMerge.js';
 import { resolveOutboundBubbles, resolveReactionTarget, stripReplyTag } from './state/replyThreading.js';
 import { noteSend, countSendsSince, lastSendAt } from './state/outboundLog.js';
 import { stripTimestampMarker } from './pipeline/chatTime.js';
-import { recordSentBubble, lookupSentBubble } from './db/repositories/sentMessages.js';
+import { recordSentBubble } from './db/repositories/sentMessages.js';
+import { recordInboundMessage } from './db/repositories/inboundMessages.js';
+import { resolveTappedReply, type ResolvedReply } from './state/replyResolution.js';
 import { createDiagnosticsRouter } from './diagnostics/dashboard.js';
 import { createAdminDashboardRouter } from './diagnostics/adminDashboard.js';
 import { beginTurn } from './diagnostics/trace.js';
@@ -411,9 +413,10 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
       isLast ? opts.effectForLast : undefined,
       replyTo,
     );
-    // Remember this bubble by its Linq id so a later inbound reply_to can be resolved
-    // back to what Maria said. Fire-and-forget; never blocks the send.
-    if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, text);
+    // Remember this bubble by its Linq id so a later inbound reply_to can be resolved back to what
+    // Maria said. `replyTo?.message_id` is the anchor this bubble was threaded to (an inbound id) —
+    // the join key when a later tapped reply collapses to that thread root. Fire-and-forget; never blocks.
+    if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, text, replyTo?.message_id);
     // Sending a message clears the recipient's typing dots. If MORE bubbles are coming, re-assert
     // them immediately so there's no dark gap — the user sees "bubble → dots again" = more coming.
     // After the last bubble we intentionally don't, so the dots clear (= done).
@@ -515,7 +518,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
 
   // Open a new diagnostics turn: everything recorded from here (classify, convo, delegation,
   // the async Ops→Composer tail via taskId) groups under this user message in /dashboard.
-  beginTurn(chatId, from, text);
+  beginTurn(chatId, from, text, incomingReplyTo?.message_id);
 
   // Track message count for this chat
   const count = (chatMessageCount.get(chatId) || 0) + 1;
@@ -575,10 +578,11 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[main] Responding to group media (skipping classifier)`);
   }
 
-  // If the user tapped reply on an earlier message, resolve which of Maria's bubbles they meant
-  // so the agent can answer in that context (null if it was their own message or older than TTL).
+  // If the user tapped reply on an earlier message, resolve WHAT they meant, thread-aware: one of
+  // Maria's own bubbles, the user's own thread root (iMessage collapses a tapped reply to the root —
+  // for a reply on an Ops answer that's the originating question), or an honest unresolved.
   // `let`: re-resolved if a late-drained message brings a different tapped-reply target.
-  let repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id, chatId)) ?? undefined : undefined;
+  let repliedTo: ResolvedReply | undefined = incomingReplyTo ? await resolveTappedReply(incomingReplyTo.message_id, chatId) : undefined;
 
   // Get agent's response (typing indicator shows while this runs)
   await waitForUserQuiet(chatId);
@@ -611,7 +615,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       const remerged = mergeBurst(lateArrivals.batch);
       if ((remerged.incomingReplyTo?.message_id ?? null) !== (incomingReplyTo?.message_id ?? null)) {
         incomingReplyTo = remerged.incomingReplyTo;
-        repliedToText = incomingReplyTo ? (await lookupSentBubble(incomingReplyTo.message_id, chatId)) ?? undefined : undefined;
+        repliedTo = incomingReplyTo ? await resolveTappedReply(incomingReplyTo.message_id, chatId) : undefined;
       }
       text = remerged.combinedText;
       messageId = remerged.lastMessageId;
@@ -642,7 +646,9 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     senderProfile,
     service,
     incomingMessageId: messageId,
-    repliedToText,
+    repliedTo,
+    // Deprecated alias kept for the soak — 'maria' only; every reader prefers `repliedTo`.
+    repliedToText: repliedTo?.kind === 'maria' ? repliedTo.text : undefined,
     // On a burst (2+ text-bearing messages), hand the model the numbered manifest so it can tag
     // each bubble [[re:N]] with the message it answers. Omitted for a single message (no tagging).
     burstManifest: manifest.length > 1 ? manifest : undefined,
@@ -742,11 +748,16 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
       const imageUrl = await agentClient.generateImage(generatedImage.prompt);
       if (imageUrl) {
         await new Promise(resolve => setTimeout(resolve, 300));
-        await sendMessage(chatId, '', effect ?? undefined, undefined, [{ url: imageUrl }]);
+        // Record a placeholder so a reply tapped on the image bubble resolves to something meaningful
+        // (this path bypasses sendBubbles, hence the explicit recordSentBubble).
+        const sentImg = await sendMessage(chatId, '', effect ?? undefined, undefined, [{ url: imageUrl }]);
+        if (sentImg?.message?.id) void recordSentBubble(chatId, sentImg.message.id, `[you sent a generated image: ${generatedImage.prompt.slice(0, 80)}]`);
         await addMessage(chatId, 'assistant', `[generated an image: ${generatedImage.prompt.substring(0, 50)}...]`);
         console.log(`[timing] generateImage + sendImage: ${Date.now() - start}ms`);
       } else {
-        await sendMessage(chatId, await voiceOutcome({ kind: 'failed', summary: "generating that image didn't work", nextStep: 'ask them to try again' }, chatId, from));
+        const line = await voiceOutcome({ kind: 'failed', summary: "generating that image didn't work", nextStep: 'ask them to try again' }, chatId, from);
+        const sentFail = await sendMessage(chatId, line);
+        if (sentFail?.message?.id) void recordSentBubble(chatId, sentFail.message.id, line);
         console.log(`[main] Image generation failed`);
       }
     }
@@ -761,7 +772,9 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
         await addMessage(chatId, 'assistant', `[set group chat icon]`);
         console.log(`[timing] generateIcon + setIcon: ${Date.now() - start}ms`);
       } else {
-        await sendMessage(chatId, await voiceOutcome({ kind: 'failed', summary: "setting the group chat icon didn't work", nextStep: 'ask them to try again' }, chatId, from));
+        const line = await voiceOutcome({ kind: 'failed', summary: "setting the group chat icon didn't work", nextStep: 'ask them to try again' }, chatId, from);
+        const sentFail = await sendMessage(chatId, line);
+        if (sentFail?.message?.id) void recordSentBubble(chatId, sentFail.message.id, line);
         console.log(`[main] Group icon generation failed`);
       }
     }
@@ -826,6 +839,12 @@ const createAgentWebhookHandler = (agentClient: AgentClient) => {
       pending.messages.push({
         from, text, messageId, media, incomingEffect, incomingReplyTo, service, receivedAt: Date.now()
       });
+
+      // Index this inbound message's id → text so a LATER tapped reply that iMessage collapses to
+      // the thread root (this user's own message) resolves to what they said. Fire-and-forget; the
+      // burst settle window guarantees the write lands well before any turn reads it. Media-only
+      // messages carry no resolvable text, so they're skipped.
+      if (text?.trim()) void recordInboundMessage(chatId, messageId, text, from);
 
       // Reset the rolling window from THIS message; its length grows with the burst size (5s, 6s, …).
       pending.lastActivityAt = Date.now();

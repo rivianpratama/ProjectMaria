@@ -166,6 +166,59 @@ export async function sendMessage(chatId: string, text: string, effect?: Message
   return data;
 }
 
+export interface FetchedMessage {
+  id: string;
+  chatId: string;
+  isFromMe: boolean;       // true when Maria sent it
+  senderHandle?: string;   // the sender's handle (for own-thread group attribution)
+  text: string;            // text parts joined; a placeholder when the message is media-only
+  replyTo?: ReplyTo;
+  sentAtMs: number;        // created_at as epoch ms (0 when unparseable)
+}
+
+/**
+ * Fetch a single message by its Linq id — the LIVE fallback for tapped-reply resolution once the
+ * local index (sent_messages / inbound_messages) has aged out. The message still lives on Linq's
+ * servers (a mirror of the phone thread), so a reply tapped on an old bubble can still be recovered.
+ * Returns null on ANY failure (no token, 404/other non-200, timeout, unparseable body) — never
+ * throws; the caller treats null as "couldn't pull it up". Short timeout: this sits ahead of an LLM call.
+ */
+export async function getMessage(messageId: string): Promise<FetchedMessage | null> {
+  if (!API_TOKEN || !messageId) return null;
+  try {
+    const response = await fetch(`${BASE_URL}/messages/${encodeURIComponent(messageId)}`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${API_TOKEN}` },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) return null;
+    const data = await response.json() as {
+      id?: string; chat_id?: string; is_from_me?: boolean;
+      from_handle?: { handle?: string } | null; from?: string;
+      parts?: Array<{ type?: string; value?: string }>;
+      reply_to?: ReplyTo | null; created_at?: string;
+    };
+    if (!data?.id || !data.chat_id) return null;
+    const text = (data.parts ?? [])
+      .filter(p => p.type === 'text' && typeof p.value === 'string')
+      .map(p => p.value as string)
+      .join('\n')
+      .trim();
+    const sentAtMs = data.created_at ? Date.parse(data.created_at) : NaN;
+    return {
+      id: data.id,
+      chatId: data.chat_id,
+      isFromMe: !!data.is_from_me,
+      senderHandle: data.from_handle?.handle ?? data.from ?? undefined,
+      text: text || '[a media attachment]',
+      replyTo: data.reply_to ?? undefined,
+      sentAtMs: Number.isFinite(sentAtMs) ? sentAtMs : 0,
+    };
+  } catch {
+    return null; // network error / timeout / bad JSON — degrade to "unresolved"
+  }
+}
+
 export async function renameGroupChat(chatId: string, displayName: string): Promise<void> {
   if (!API_TOKEN) {
     throw new Error('LINQ_API_TOKEN not configured');

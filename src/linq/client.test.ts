@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 // already set — a static hoisted import would capture it too early, and top-level await isn't
 // available under tsx's CJS transform). Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/linq/client.test.ts
 let getFreshAttachmentUrl: (attachmentId: string) => Promise<string | null>;
-before(async () => { ({ getFreshAttachmentUrl } = await import('./client.js')); });
+let getMessage: (messageId: string) => Promise<import('./client.js').FetchedMessage | null>;
+before(async () => { ({ getFreshAttachmentUrl, getMessage } = await import('./client.js')); });
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -67,5 +68,49 @@ test('a non-OK response → null', async () => {
 test('a thrown fetch → null (never throws)', async () => {
   const restore = stubFetch(() => { throw new Error('network down'); });
   assert.equal(await getFreshAttachmentUrl('att1'), null);
+  restore();
+});
+
+// ── getMessage (live tapped-reply fallback) ──────────────────────────────────
+
+test('getMessage maps a text message (parts joined, is_from_me, sender, sentAtMs, reply_to)', async () => {
+  const restore = stubFetch(() => jsonResp({
+    id: 'm1', chat_id: 'chat-a', is_from_me: false, from_handle: { handle: '+15551234' },
+    parts: [{ type: 'text', value: 'line one' }, { type: 'text', value: 'line two' }],
+    reply_to: { message_id: 'root-1', part_index: 0 }, created_at: '2026-07-01T10:00:00Z',
+  }));
+  const m = await getMessage('m1');
+  restore();
+  assert.deepEqual(m, {
+    id: 'm1', chatId: 'chat-a', isFromMe: false, senderHandle: '+15551234',
+    text: 'line one\nline two', replyTo: { message_id: 'root-1', part_index: 0 },
+    sentAtMs: Date.parse('2026-07-01T10:00:00Z'),
+  });
+});
+
+test('getMessage: a media-only message → placeholder text, undefined reply_to', async () => {
+  const restore = stubFetch(() => jsonResp({ id: 'm2', chat_id: 'chat-a', is_from_me: true, parts: [{ type: 'media' }], created_at: '2026-07-01T10:00:00Z' }));
+  const m = await getMessage('m2');
+  restore();
+  assert.equal(m?.text, '[a media attachment]');
+  assert.equal(m?.isFromMe, true);
+  assert.equal(m?.replyTo, undefined);
+});
+
+test('getMessage: a 404 → null', async () => {
+  const restore = stubFetch(() => ({ ok: false, status: 404, json: async () => ({ error: { code: 2002 } }), text: async () => '' }));
+  assert.equal(await getMessage('gone'), null);
+  restore();
+});
+
+test('getMessage: a body missing id/chat_id → null', async () => {
+  const restore = stubFetch(() => jsonResp({ parts: [{ type: 'text', value: 'orphan' }] }));
+  assert.equal(await getMessage('m3'), null);
+  restore();
+});
+
+test('getMessage: a thrown fetch / timeout → null (never throws)', async () => {
+  const restore = stubFetch(() => { throw new Error('timeout'); });
+  assert.equal(await getMessage('m4'), null);
   restore();
 });

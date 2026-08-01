@@ -5,7 +5,7 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderReplyOrder, renderArrivalGap, buildSystemPrompt, handleCancelResearch, renderActiveOps, type ChatContext } from './shared.js';
+import { renderReplyOrder, renderArrivalGap, buildSystemPrompt, hasTappedReply, handleCancelResearch, renderActiveOps, type ChatContext } from './shared.js';
 import { dateTimeInZone } from '../../pipeline/zonedTime.js';
 import { markOpsStart, markOpsDone, isOpsCancelled, getActiveOps, __resetOpsCoordination, type ActiveOps } from '../../state/opsCoordination.js';
 import type { StoredMessage } from '../../state/conversation.js';
@@ -128,6 +128,72 @@ test('non-gapped turn: the ordinary reply-order line shows, no Timing note', () 
   );
   assert.match(prompt, /## What their new message is landing on/);
   assert.ok(!prompt.includes('## Timing note'), 'no Timing note when nothing is stale');
+});
+
+// ── buildSystemPrompt: which tapped-reply section shows, and order-read suppression ──
+
+test('repliedTo "maria": the bubble section shows; legacy repliedToText still works too', () => {
+  const viaResolved = buildSystemPrompt(
+    ctxWith({ repliedTo: { kind: 'maria', text: 'net to seller on juniper is $439,650' } }),
+    false, false, '', [], undefined, undefined, mariaRun, 'breakdown?', undefined,
+  );
+  assert.match(viaResolved, /## They tapped reply on a SPECIFIC earlier bubble of yours/);
+  const viaLegacy = buildSystemPrompt(
+    ctxWith({ repliedToText: 'net to seller on juniper is $439,650' }),
+    false, false, '', [], undefined, undefined, mariaRun, 'breakdown?', undefined,
+  );
+  assert.match(viaLegacy, /## They tapped reply on a SPECIFIC earlier bubble of yours/);
+});
+
+test('repliedTo "own-thread": thread section shows; BOTH order-read sections suppressed even when stale', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({
+      repliedTo: { kind: 'own-thread', rootText: "What's the net to seller on Juniper?", mariaBubbles: ['net to seller on juniper is $439,650'] },
+      arrivals: gap(2), // stale — would normally trigger the Timing note
+    }),
+    false, false, '', [], undefined, undefined, mariaRun, 'can u do a breakdown', undefined,
+  );
+  assert.match(prompt, /## They tapped reply INSIDE one of your answer threads/);
+  assert.match(prompt, /net to seller on juniper is \$439,650/); // the answer bubble is quoted
+  assert.ok(!prompt.includes('## What their new message is landing on'), 'reply-order suppressed on a tapped reply');
+  assert.ok(!prompt.includes('## Timing note'), 'Timing note suppressed on a tapped reply, even when stale');
+});
+
+test('repliedTo "unresolved": acknowledge-and-ask section shows, both order-read sections suppressed', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({ repliedTo: { kind: 'unresolved' }, arrivals: gap(0) }),
+    false, false, '', [], undefined, undefined, mariaRun, 'wdym', undefined,
+  );
+  assert.match(prompt, /## They tapped reply on a SPECIFIC earlier message you can't pull up/);
+  assert.match(prompt, /can't pull it up/); // acknowledge-and-ask voice, not a silent guess
+  assert.ok(!prompt.includes('## What their new message is landing on'), 'reply-order suppressed when a target was tapped but unresolved');
+  assert.ok(!prompt.includes('## Timing note'));
+});
+
+test('repliedTo maria BEYOND recall: adds the "older than the conversation" acknowledge-and-ask note', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({ repliedTo: { kind: 'maria', text: 'net to seller on juniper is $439,650', sentAtMs: NOW - 60 * MIN, viaLiveFetch: true } }),
+    false, false, '', [], undefined, undefined, mariaRun, 'breakdown?', undefined,
+  );
+  assert.match(prompt, /## They tapped reply on a SPECIFIC earlier bubble of yours/);
+  assert.match(prompt, /OLDER than the conversation you can see above/);
+  assert.match(prompt, /ask ONE short question/);
+});
+
+test('repliedTo maria WITHIN recall: no beyond-recall note (the exchange is still visible)', () => {
+  const prompt = buildSystemPrompt(
+    ctxWith({ repliedTo: { kind: 'maria', text: 'net to seller on juniper is $439,650', sentAtMs: NOW - 1 * MIN, viaLiveFetch: true } }),
+    false, false, '', [], undefined, undefined, mariaRun, 'breakdown?', undefined,
+  );
+  assert.ok(!prompt.includes('OLDER than the conversation you can see above'), 'no beyond-recall note for a recent message');
+});
+
+test('hasTappedReply truth table (incl. legacy repliedToText and no-context)', () => {
+  assert.equal(hasTappedReply(undefined), false);
+  assert.equal(hasTappedReply(ctxWith({})), false);
+  assert.equal(hasTappedReply(ctxWith({ repliedToText: 'x' })), true);
+  assert.equal(hasTappedReply(ctxWith({ repliedTo: { kind: 'unresolved' } })), true);
+  assert.equal(hasTappedReply(ctxWith({ repliedTo: { kind: 'maria', text: 'x' } })), true);
 });
 
 // ── handleCancelResearch ─────────────────────────────────────────────────────

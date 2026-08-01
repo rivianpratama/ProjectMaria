@@ -21,7 +21,7 @@ import { getConversation, addMessage, clearConversation, clearUserProfile } from
 import { timestampLabel } from '../../pipeline/chatTime.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmMessage, LlmToolDef } from '../../llm/types.js';
-import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateReply } from './shared.js';
+import { buildSystemPrompt, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateTappedReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
 import { effectLabelFloor, helpText } from '../fallfirm/floor.js';
 import type { ChatContext, ChatResponse, Reaction } from './shared.js';
@@ -139,9 +139,11 @@ export async function chat(
   const attachNote = describeAttachments(media, { transcriptionFailed });
   if (attachNote) textToSend = textToSend ? `${textToSend}\n\n${attachNote}` : attachNote;
 
-  // If they tapped reply on an earlier Maria bubble, fold that quote into the message itself so
-  // it persists in history and reaches the API — not just this turn's system prompt.
-  if (textToSend) textToSend = annotateReply(textToSend, chatContext?.repliedToText);
+  // If they tapped reply on an earlier message, fold that context into the message itself so it
+  // persists in history and reaches the API — not just this turn's system prompt. Thread-aware:
+  // a Maria bubble, the user's own thread root, or an honest unresolved marker.
+  const repliedTo = chatContext?.repliedTo ?? (chatContext?.repliedToText ? { kind: 'maria' as const, text: chatContext.repliedToText } : undefined);
+  if (textToSend) textToSend = annotateTappedReply(textToSend, repliedTo);
 
   if (textToSend) await addMessage(chatId, 'user', textToSend, chatContext?.senderHandle);
 
