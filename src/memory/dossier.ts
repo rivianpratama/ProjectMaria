@@ -14,6 +14,7 @@ import { PENDING_EMAIL_TTL_MS } from './shortTerm.js';
 import { renderUserMemory } from './wrappers.js';
 import { scopeHistoryToUser } from './transcript.js';
 import { isGroupHandle } from './identity.js';
+import { describeDateVsToday } from '../pipeline/dateAge.js';
 import type { StoredMessage, UserProfile } from '../db/types.js';
 
 // stripScopeSections now lives in userContext.ts (so the shared renderer can reuse it without a
@@ -103,12 +104,20 @@ export async function buildContextBlock(handle: string): Promise<string> {
   const tenure = renderTenure(profile);
   if (tenure) parts.push(tenure);
 
-  // Active-deals snapshot so Maria has cross-deal awareness without always delegating.
+  // Active-deals snapshot so Maria has cross-deal awareness without always delegating. A closing
+  // date already in the PAST while the deal still reads active is flagged inline (e.g. "closing
+  // 2026-07-07 — 25d past") so Maria can notice an obsolete-looking status and offer to fix it.
   if (deals.length) {
+    const now = Date.now();
+    const dealTz = (prefs.agent_tz as string | undefined) || undefined;
     const active = deals
       .filter(d => d.status !== 'closed' && d.status !== 'dead')
       .slice(0, 8)
-      .map(d => `- ${d.addressLine1}${d.nickname ? ` ("${d.nickname}")` : ''}, ${d.status}${d.closingDate ? `, closing ${d.closingDate}` : ''}`);
+      .map(d => {
+        const rel = d.closingDate ? describeDateVsToday(d.closingDate, now, dealTz) : null;
+        const flag = rel && rel.endsWith('past') ? ` — ${rel}` : '';
+        return `- ${d.addressLine1}${d.nickname ? ` ("${d.nickname}")` : ''}, ${d.status}${d.closingDate ? `, closing ${d.closingDate}${flag}` : ''}`;
+      });
     if (active.length) parts.push(`## Their active deals\n${active.join('\n')}`);
   }
   if (upcoming.length) {

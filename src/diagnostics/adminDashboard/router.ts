@@ -7,6 +7,7 @@ import { registerOverviewRoutes } from './api/overview.js';
 import { registerAnalyticsRoutes } from './api/analytics.js';
 import { registerMemoryRoutes } from './api/memory.js';
 import { registerUserRoutes } from './api/users.js';
+import { registerDealRoutes } from './api/deals.js';
 
 // ---------------------------------------------------------------------------
 // /dashboard — password-gated admin GUI. Views: system-health Overview, the
@@ -39,6 +40,7 @@ export function createAdminDashboardRouter(): Router {
   registerAnalyticsRoutes(router);
   registerMemoryRoutes(router);
   registerUserRoutes(router);
+  registerDealRoutes(router);
 
   // Assembled once at boot — the page is static; all data flows through the API.
   const APP_PAGE = buildAppPage();

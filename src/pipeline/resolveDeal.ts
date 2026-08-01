@@ -15,6 +15,42 @@ export async function resolveDeal(agentHandle: string, query: string): Promise<D
   return { status: 'ambiguous', candidates: matches };
 }
 
+// Street-type suffixes carry no identifying signal — "Maple Street" and "Elm Street" share "street"
+// but are different deals. Excluded when checking a WRITE-path match so a lone shared suffix token
+// can't single-match the wrong deal.
+const STREET_TYPES = new Set([
+  'st', 'street', 'ave', 'avenue', 'blvd', 'boulevard', 'rd', 'road', 'ln', 'lane', 'dr', 'drive',
+  'ct', 'court', 'pl', 'place', 'way', 'cir', 'circle', 'ter', 'terrace', 'hwy', 'highway', 'pkwy',
+  'parkway', 'trl', 'trail', 'loop', 'pike', 'row', 'the', 'deal', 'place',
+]);
+function meaningfulTokens(norm: string): string[] {
+  return norm.split(' ').filter(t => t.length > 2 && !STREET_TYPES.has(t) && !/^\d+$/.test(t));
+}
+
+/**
+ * STRICT resolve for the WRITE path (update_deal_status). searchDealsByAddress is deliberately fuzzy
+ * (any token >2 chars) for read queries, but as a write matcher it flips the WRONG deal: "mark 999
+ * Oak closed" with only "456 Oak Avenue" on file single-matches on "oak", and "the Maple Street place"
+ * single-matches "123 Elm Street" on the shared "street" suffix. So here a candidate counts only if it
+ * shares a real (non-suffix, non-number) name token with the query AND — when the query names a street
+ * number — that number agrees. 0/1/many strict matches → none/found/ambiguous.
+ */
+export async function resolveDealForWrite(agentHandle: string, query: string): Promise<DealResolution> {
+  const qNorm = normalizeAddress(query);
+  const qTokens = new Set(meaningfulTokens(qNorm));
+  const qNum = streetNumber(qNorm);
+  const strict = (await searchDealsByAddress(agentHandle, query)).filter(d => {
+    const shareName = meaningfulTokens(d.addressNorm).some(t => qTokens.has(t))
+      || (d.nickname ? meaningfulTokens(normalizeAddress(d.nickname)).some(t => qTokens.has(t)) : false);
+    if (!shareName) return false;
+    const dNum = streetNumber(d.addressNorm);
+    return qNum && dNum ? qNum === dNum : true; // if the user gave a number, it must match
+  });
+  if (strict.length === 0) return { status: 'none' };
+  if (strict.length === 1) return { status: 'found', deal: strict[0] };
+  return { status: 'ambiguous', candidates: strict };
+}
+
 /** Leading street number of a normalized address, or null ("123 main street" → "123"). */
 function streetNumber(norm: string): string | null {
   const m = norm.match(/^(\d+)\b/);

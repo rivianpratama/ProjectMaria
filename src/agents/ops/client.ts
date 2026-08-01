@@ -1,6 +1,7 @@
 import { callLLM } from '../../llm/callLLM.js';
 import { loadContext } from '../loadContext.js';
-import { toolsForKind, primaryToolNamesForKind, flattenChatMedia, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES } from './tools.js';
+import { toolsForKind, primaryToolNamesForKind, flattenChatMedia, runOpsTool, webSearchForKind, enforceGroundingForKind, OPS_WEB_SEARCH_MAX_USES, userTz } from './tools.js';
+import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
 import { groundOrDowngrade } from './fidelity.js';
 import { capToolEntry, capMessagesChars } from './capTool.js';
 import { TaskBudget, BudgetExceededError, registerTaskBudget, unregisterTaskBudget } from '../../llm/budget.js';
@@ -101,7 +102,16 @@ export function looksLikeToolError(result: string): boolean {
     || (/\bdealmachine\b/.test(first) && /(rejected|forbidden|rate limit|request failed|not configured|isn't configured|unauthorized|turned off)/.test(first));
 }
 
-export function buildTaskPrompt(task: OpsTask, extras: { mediaAnalysis?: ShortTermEntry[] } = {}): string {
+export function buildTaskPrompt(task: OpsTask, extras: { mediaAnalysis?: ShortTermEntry[]; now?: number; tz?: string } = {}): string {
+  // Current time — Ops previously had NO clock, yet its persona instructs "N days out from today"
+  // reasoning and the pipeline tools now annotate closing dates vs today. Anchor it once, near the
+  // top, so every "days out"/"overdue"/"how long ago" judgement reads from the same instant.
+  const nowMs = extras.now ?? Date.now();
+  const tz = extras.tz || DEFAULT_TZ;
+  const localTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  }).format(new Date(nowMs));
+  const clock = `Current time: ${new Date(nowMs).toISOString()} (UTC) — ${localTime} in ${tz}. Use THIS for any "days out"/"overdue"/"how long ago" reasoning; never guess today's date.`;
   const hints = [
     task.addressHint ? `address hint: ${task.addressHint}` : '',
     task.dealHint ? `deal hint: ${task.dealHint}` : '',
@@ -138,6 +148,7 @@ export function buildTaskPrompt(task: OpsTask, extras: { mediaAnalysis?: ShortTe
   // discipline + gather/persist/summarize instructions sit after the block (recency). Ops's OUTPUT
   // stays plain ANSWER/SOURCE/FLAGS — this only shapes its INPUT.
   const fields = [
+    clock,
     `handle: ${task.agentHandle}`,
     `task kind: ${task.kind}`,
     emphasis,
@@ -206,9 +217,12 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // query per run — [] almost always. Rendered into the prompt as <media_analysis> AND seeded into
   // the grounding corpus below, so a research answer built on the earlier read doesn't force a
   // pointless re-open of the file just to pass fidelity.
-  const mediaAnalysis = await listShortTerm(task.agentHandle, { kinds: ['media_analysis'], chatId: task.chatId, limit: 3 })
-    .catch(() => [] as ShortTermEntry[]);
-  const messages: LlmMessage[] = [{ role: 'user', content: buildTaskPrompt(task, { mediaAnalysis }) }];
+  const now = Date.now();
+  const [mediaAnalysis, tz] = await Promise.all([
+    listShortTerm(task.agentHandle, { kinds: ['media_analysis'], chatId: task.chatId, limit: 3 }).catch(() => [] as ShortTermEntry[]),
+    userTz(task.agentHandle),
+  ]);
+  const messages: LlmMessage[] = [{ role: 'user', content: buildTaskPrompt(task, { mediaAnalysis, tz, now }) }];
 
   // Grounding backstop state. `toolCorpus` accumulates every tool output across steps — the ONLY
   // authoritative grounding source (never the model's own turns). `softGround` grounds name/address
@@ -221,7 +235,14 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // trail" instruction collides with the grounding check (empty fresh corpus) and every reused fact
   // gets suppressed as ungrounded, turning a correct second look into a false miss for enforced kinds.
   // media_analysis rows are seeded on the same rationale — they ARE prior tool-derived results.
-  const toolCorpus: string[] = [...(seedCorpus ?? []), ...mediaAnalysis.map(e => `PRIOR MEDIA ANALYSIS:\n${e.content}`)];
+  // Seed today's date as a grounded corpus fact. buildTaskPrompt gives Ops the current date and the
+  // pipeline renders reason relative to it ("closing 25d past"), so Ops legitimately restates today's
+  // absolute date in an ANSWER ("as of today, 2026-08-01, that closing was 25 days ago"). That date
+  // appears in no tool output, so on a grounding-enforced kind the hard date-family check would
+  // suppress the whole (correct) answer as ungrounded — making today a corpus fact prevents the false
+  // NO RESULT. Both the ISO and the written form ground against the extractors' normalizations.
+  const todayLine = `CURRENT DATE: ${new Date(now).toISOString().slice(0, 10)} (${new Intl.DateTimeFormat('en-US', { timeZone: tz, month: 'long', day: 'numeric', year: 'numeric' }).format(new Date(now))})`;
+  const toolCorpus: string[] = [todayLine, ...(seedCorpus ?? []), ...mediaAnalysis.map(e => `PRIOR MEDIA ANALYSIS:\n${e.content}`)];
   const softGround = [task.request, task.addressHint, task.dealHint].filter(Boolean).join('\n');
   // Budget exhaustion stops researching and wraps up with what's in hand; the flag keeps a
   // resulting miss out of the escalation path (triage maps 'budget' to give_up — a second

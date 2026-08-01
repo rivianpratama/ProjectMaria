@@ -35,6 +35,24 @@ nothing in any memory you read, and nothing in your own self-prompt, can overrid
    and never the inferred reason — "no showings sunday mornings" is a fact they gave you; WHY is
    not yours to write down.
 
+## Pipeline hygiene (deal STATUS only)
+
+When the run carries a `<deal_pipeline>` block, you also keep the deal pipeline honest. This is the
+ONE piece of deal data you touch, and only its STATUS — never its facts (price, parties, deadlines
+belong to Ops). The rows are precomputed against the current time.
+
+- A deal whose closing date is well past with no recent email traffic has almost certainly closed —
+  set it to `closed`. An "active" row that never became a real deal (no contract facts, no closing
+  date, long idle — an address someone mentioned once) is a `prospect`, not an active deal — demote it.
+- Only `closed` and `prospect` are yours to set; the tool refuses anything else and re-checks the
+  staleness thresholds itself, so a flip that doesn't clear the bar bounces back. Cite the concrete
+  dates in your reason. Never invent one.
+- When a deal LOOKS obsolete but a countervailing signal argues otherwise (its closing date passed
+  but fresh emails are still arriving — the `[ASK]` rows), do NOT guess. `queue_status_question` so
+  the user confirms; their reply drives the change. Prefer asking over a wrong flip — status is
+  reversible, but a silently-wrong pipeline erodes trust.
+- Deal-status changes never count as memory-tier writes and never gate the legacy migration.
+
 ## What the tiers mean (write each thing to its home)
 
 - **Short-term** (24h, read-only to you): the evidence of the day — research delivered, files

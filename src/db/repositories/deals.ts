@@ -105,6 +105,27 @@ export async function findDealsByAgent(handle: string, status?: DealStatus): Pro
   return [...mem.deals.values()].filter(d => d.agentHandle === handle && (!status || d.status === status));
 }
 
+/** Admin/dashboard only: EVERY deal across ALL handles (read-only; the caller is password-gated).
+ *  Paginated past the supabase-js 1000-row cap so a large book isn't silently truncated. */
+export async function listDealsAllHandles(): Promise<Deal[]> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const out: Deal[] = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase.from('deals').select('*')
+          .order('closing_date', { ascending: true, nullsFirst: false }).range(from, from + 999);
+        if (error) throw error;
+        out.push(...(data ?? []).map(rowToDeal));
+        if (!data || data.length < 1000) return out;
+      }
+    } catch (error) {
+      logDbError('listDealsAllHandles', error);
+    }
+  }
+  return [...mem.deals.values()];
+}
+
 /** Resolve free-text like "Oak Ave" / "the Johnson deal" to candidate deals. */
 export async function searchDealsByAddress(handle: string, query: string): Promise<Deal[]> {
   const norm = normalizeAddress(query);
@@ -114,6 +135,32 @@ export async function searchDealsByAddress(handle: string, query: string): Promi
     const hay = `${d.addressNorm} ${d.nickname ?? ''}`.toLowerCase();
     return hay.includes(norm) || tokens.some(t => t.length > 2 && hay.includes(t));
   });
+}
+
+// Per-deal write serialization for status changes. Both status writers (the user-driven Ops tool
+// and the autonomous Reflexion sweep) do a read-modify-write on `notes` (append an audit line), and
+// updateDeal is a full-column overwrite with no CAS — so without this a cron flip and a user request
+// landing on the same deal within a round-trip would clobber each other (last-write-wins drops an
+// audit line and a status change). Single-VM deployment → an in-process chain is authoritative.
+const dealStatusLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * Set a deal's status and append an audit line to its notes, serialized per deal id. The notes are
+ * re-read INSIDE the lock so no writer works from a stale snapshot. Returns the prior status (read
+ * inside the lock) so the caller can report the true from→to, or null if the deal vanished.
+ */
+export async function updateDealStatus(id: string, newStatus: DealStatus, auditLineFor: (prev: DealStatus) => string): Promise<DealStatus | null> {
+  const prev = dealStatusLocks.get(id) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async (): Promise<DealStatus | null> => {
+    const deal = await getDeal(id);
+    if (!deal) return null;
+    const auditLine = auditLineFor(deal.status);
+    await updateDeal(id, { status: newStatus, notes: deal.notes ? `${deal.notes}\n${auditLine}` : auditLine });
+    return deal.status;
+  });
+  dealStatusLocks.set(id, next);
+  void next.catch(() => {}).finally(() => { if (dealStatusLocks.get(id) === next) dealStatusLocks.delete(id); });
+  return next;
 }
 
 export async function updateDeal(id: string, patch: Partial<Deal>): Promise<void> {

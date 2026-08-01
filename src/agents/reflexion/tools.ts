@@ -13,6 +13,11 @@ import { getLongDoc, saveLongDoc, listLongRevisions } from '../../db/repositorie
 import { getMemory, setPreference } from '../../db/repositories/memory.js';
 import { saveSelfPrompt, SELF_PROMPT_MAX_CHARS } from '../../db/repositories/reflexionState.js';
 import { createAutomation, countWakesToday, deriveDedupeKey, listAutomations } from '../../db/repositories/automations.js';
+import { findDealsByAgent, updateDealStatus } from '../../db/repositories/deals.js';
+import { getContractFactsForDeals } from '../../db/repositories/contractFacts.js';
+import {
+  evaluateDeal, DEAL_HYGIENE_ENABLED, CLOSE_MIN_DAYS, STALE_DAYS, DEMOTE_DAYS, DEAL_FLIP_CAP, DEAL_ASK_CAP,
+} from './pipelineHygiene.js';
 import { looksUnsafe } from '../../memory/preferences.js';
 import { FACT_KEYS } from '../../memory/mediumTerm.js';
 import { scopeHistoryToUser } from '../../memory/transcript.js';
@@ -33,6 +38,10 @@ export interface ReflexionRunCtx {
   tz: string;
   writes: number;
   wakes: number;
+  // Pipeline-hygiene bookkeeping — deliberately SEPARATE from `writes` (which gates the migration
+  // marker): a deal-only run must not falsely mark a legacy memory migration complete.
+  dealWrites: number;
+  dealAsks: number;
 }
 
 // ── Tool definitions ─────────────────────────────────────────────────────────
@@ -150,6 +159,31 @@ export const REFLEXION_TOOLS: LlmToolDef[] = [
         reason: { type: 'string', description: 'What this wake must reconcile — it becomes your focus brief when it fires.' },
       },
       required: ['fire_at', 'reason'],
+    },
+  },
+  {
+    name: 'update_deal_status',
+    description: 'Pipeline hygiene: mark a deal CLOSED, or demote a dead-lead row to PROSPECT, when its status is clearly obsolete per the <deal_pipeline> block. Only "closed" and "prospect" are permitted here, and only when the deal passes the staleness thresholds (the tool re-checks and refuses otherwise). Pass the deal id from <deal_pipeline>, the new_status, and a one-line reason citing the concrete dates. Anything ambiguous → queue_status_question instead. Never invent a date.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deal_id: { type: 'string', description: 'The id from the <deal_pipeline> block.' },
+        new_status: { type: 'string', enum: ['closed', 'prospect'], description: 'Only these two are permitted autonomously.' },
+        reason: { type: 'string', description: 'One line citing the evidence, e.g. "closing 2026-07-07 was 25d ago, no email traffic for 31d".' },
+      },
+      required: ['deal_id', 'new_status', 'reason'],
+    },
+  },
+  {
+    name: 'queue_status_question',
+    description: 'When a deal LOOKS obsolete but you are not certain (e.g. its closing date has passed but there is still fresh email traffic — the [ASK] rows), queue a one-time question so the user can confirm, instead of flipping the status yourself. Maria asks them at a good time; their reply drives the change. Pass the deal id and a short, specific question. Capped per run and de-duplicated per deal so the same deal is never asked twice.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deal_id: { type: 'string', description: 'The id from the <deal_pipeline> block.' },
+        question: { type: 'string', description: 'Short and specific — e.g. "looks like 456 Oak closed on Jul 7 — want me to mark it closed?"' },
+      },
+      required: ['deal_id', 'question'],
     },
   },
   {
@@ -363,6 +397,65 @@ export async function dispatchReflexionTool(
         ctx.wakes++;
         record({ type: 'event', chatId: ctx.task.chatId, handle, taskId: ctx.task.id, label: 'reflexion:wake_scheduled', detail: { fireAt: created.nextRunAt, reason } });
         return `wake scheduled for ${created.nextRunAt} (${used + 1}/${REFLEXION_WAKE_CAP} today)`;
+      }
+
+      case 'update_deal_status': {
+        if (!DEAL_HYGIENE_ENABLED) return 'update_deal_status: pipeline hygiene is disabled';
+        const dealId = String(input.deal_id ?? '').trim();
+        const newStatus = String(input.new_status ?? '').trim();
+        const reason = String(input.reason ?? '').trim();
+        if (newStatus !== 'closed' && newStatus !== 'prospect') {
+          return `update_deal_status: only "closed" or "prospect" may be set autonomously — "${newStatus}" refused (the user sets any other status directly)`;
+        }
+        if (!reason) return 'update_deal_status: a one-line reason citing the evidence (dates) is required';
+        if (ctx.dealWrites >= DEAL_FLIP_CAP) return `update_deal_status: per-run flip cap reached (${DEAL_FLIP_CAP}) — leave the rest for the next daily pass`;
+        // Ownership backstop: the deal MUST belong to THIS handle — drop, never redirect (the
+        // remember_user cross-user discipline; updateDeal itself has no handle guard).
+        const deals = await findDealsByAgent(handle);
+        const deal = deals.find(d => d.id === dealId);
+        if (!deal) return `update_deal_status: no deal ${dealId} belongs to this user — refused`;
+        if (deal.status === newStatus) return `update_deal_status: ${deal.addressLine1} is already ${newStatus} — no change`;
+        // Threshold backstop (charter §10.1): re-verify the evidence in code; the model's judgement
+        // alone never authorizes the flip.
+        const facts = await getContractFactsForDeals([deal.id]);
+        const view = evaluateDeal(deal, facts.length > 0, Date.now());
+        if (newStatus === 'closed' && !view.suggestClosed) {
+          return `update_deal_status: ${deal.addressLine1} doesn't meet the closed thresholds (closing ≥${CLOSE_MIN_DAYS}d past AND no activity ≥${STALE_DAYS}d). If it looks stale but has fresh traffic, use queue_status_question.`;
+        }
+        if (newStatus === 'prospect' && !view.suggestProspect) {
+          return `update_deal_status: ${deal.addressLine1} doesn't meet the prospect-demotion thresholds (no contract facts, no closing date, idle ≥${DEMOTE_DAYS}d) — refused`;
+        }
+        const stamp = new Date().toISOString().slice(0, 10);
+        const prev = await updateDealStatus(deal.id, newStatus, p => `[status ${stamp}] ${p}→${newStatus} — reflexion: ${reason}`);
+        if (prev == null) return `update_deal_status: ${deal.addressLine1} vanished before the write — skipped`;
+        ctx.dealWrites++;
+        record({ type: 'event', chatId: ctx.task.chatId, handle, taskId: ctx.task.id, label: 'reflexion:deal_status_changed', detail: { dealId: deal.id, address: deal.addressLine1, from: prev, to: newStatus, reason } });
+        return `${deal.addressLine1}: ${prev} → ${newStatus} (updated; prior status audited in notes)`;
+      }
+
+      case 'queue_status_question': {
+        if (!DEAL_HYGIENE_ENABLED) return 'queue_status_question: pipeline hygiene is disabled';
+        const dealId = String(input.deal_id ?? '').trim();
+        const question = String(input.question ?? '').trim();
+        if (!question) return 'queue_status_question: a short question is required';
+        if (ctx.dealAsks >= DEAL_ASK_CAP) return `queue_status_question: per-run ask cap reached (${DEAL_ASK_CAP}) — leave the rest for the next daily pass`;
+        const deals = await findDealsByAgent(handle);
+        const deal = deals.find(d => d.id === dealId);
+        if (!deal) return `queue_status_question: no deal ${dealId} belongs to this user — refused`;
+        // A user-facing nudge Autonome voices at a good time (respect quiet hours). dedupeKey is
+        // per-deal so the same deal is never asked twice — even after the row fires (done) it blocks.
+        const created = await createAutomation({
+          agentHandle: handle, chatId: ctx.task.chatId, source: 'ops',
+          title: 'deal status check',
+          instruction: `${deal.addressLine1} may have wrapped up — ${question}`,
+          scheduleKind: 'once', nextRunAt: new Date(Date.now() + 60_000).toISOString(),
+          respectQuietHours: true, needsOps: false,
+          dedupeKey: `deal-status-confirm:${deal.id}`,
+        });
+        if (!created) return 'queue_status_question: the scheduler write failed — the next daily pass can retry';
+        ctx.dealAsks++;
+        record({ type: 'event', chatId: ctx.task.chatId, handle, taskId: ctx.task.id, label: 'reflexion:deal_status_question', detail: { dealId: deal.id, address: deal.addressLine1, question } });
+        return `queued a one-time status question for ${deal.addressLine1} (Maria will ask at a good time)`;
       }
 
       case 'update_self_prompt': {

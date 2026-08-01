@@ -20,7 +20,7 @@ import { clientHistory } from '../../services/clientHistory.js';
 import { draftEmail, DraftType } from '../../services/drafting.js';
 import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
 import { GmailReauthRequired } from '../../oauth/google.js';
-import { resolveDeal, resolveOrCreateDeal } from '../../pipeline/resolveDeal.js';
+import { resolveDeal, resolveOrCreateDeal, resolveDealForWrite } from '../../pipeline/resolveDeal.js';
 import { createAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
@@ -28,6 +28,9 @@ import {
   deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck, listDeals,
   financialSummary, type FinancialSummary,
 } from '../../pipeline/queries.js';
+import { describeDateVsToday, describeAgeDays, overdueDays } from '../../pipeline/dateAge.js';
+import { updateDealStatus } from '../../db/repositories/deals.js';
+import type { DealStatus } from '../../db/types.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   lookup_property: {
@@ -203,6 +206,19 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: 'List deals with no email activity for over N days (default 7).',
     inputSchema: { type: 'object', properties: { idle_days: { type: 'number' } } },
   },
+  update_deal_status: {
+    name: 'update_deal_status',
+    description: "Change a deal's PIPELINE STATUS (prospect | active | under_contract | pending | closed | dead) — use this ONLY when the user explicitly asked you to set or correct it (the brief will say so, e.g. \"mark 456 Oak closed\", \"that deal fell through\"). NEVER change status on your own judgement while researching. Provide deal_ref (address or nickname) and new_status; include a short reason when the user gave one (it's saved to the deal's notes). If several deals match the reference the tool returns the candidates — relay them and ask which, don't guess.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deal_ref: { type: 'string', description: 'Address or nickname of the deal to update.' },
+        new_status: { type: 'string', enum: ['prospect', 'active', 'under_contract', 'pending', 'closed', 'dead'], description: 'The pipeline status to set.' },
+        reason: { type: 'string', description: "The user's stated reason for the change, if any." },
+      },
+      required: ['deal_ref', 'new_status'],
+    },
+  },
   schedule_followup: {
     name: 'schedule_followup',
     description: [
@@ -235,7 +251,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
   contract_intel: ['search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'pipeline_financial_summary', 'schedule_followup'],
-  pipeline_view: ['list_all_deals', 'pipeline_financial_summary', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'schedule_followup'],
+  pipeline_view: ['list_all_deals', 'pipeline_financial_summary', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'update_deal_status', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs'],
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
   email_draft: ['draft_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'get_deal_facts'],
@@ -435,7 +451,7 @@ const MAX_GAP_LIST = 20; // cap the "no earnest on file" address list so 100-dea
  * spelled out verbatim so the fidelity Layer-1 currency check grounds the model's quoted total
  * (a total the model computes on its own would not appear in any tool corpus). Exported for tests.
  */
-export function renderFinancialSummary(s: FinancialSummary): string {
+export function renderFinancialSummary(s: FinancialSummary, nowMs: number = Date.now(), tz?: string): string {
   const scope = s.activeOnly
     ? 'active/under-contract/pending only — pass active_only:false for all'
     : 'all deals, any status';
@@ -447,7 +463,10 @@ export function renderFinancialSummary(s: FinancialSummary): string {
     if (l.earnest != null) bits.push(`earnest: ${money(l.earnest)}${l.earnestDocKind ? ` (${l.earnestDocKind})` : ''}`);
     else bits.push('no earnest money on file');
     if (l.price != null) bits.push(`price: ${money(l.price)}`);
-    if (l.closingDate) bits.push(`closing ${l.closingDate.slice(0, 10)}`);
+    if (l.closingDate) {
+      const rel = describeDateVsToday(l.closingDate, nowMs, tz);
+      bits.push(`closing ${l.closingDate.slice(0, 10)}${rel ? ` (${rel})` : ''}`);
+    }
     lines.push(bits.join(' | '));
     if (l.earnestConflicts.length) {
       lines.push(`  CONFLICT: another extracted document shows earnest ${l.earnestConflicts.map(money).join(', ')} — verify which document is operative`);
@@ -469,7 +488,7 @@ export function renderFinancialSummary(s: FinancialSummary): string {
 }
 
 /** Resolve the user's IANA timezone for date compilation (falls back to the app default). */
-async function userTz(handle: string): Promise<string> {
+export async function userTz(handle: string): Promise<string> {
   try {
     const m = await getMemory(handle);
     return (m?.prefs?.agent_tz as string | undefined) || DEFAULT_TZ;
@@ -702,13 +721,25 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       case 'list_all_deals': {
         const deals = await listDeals(task.agentHandle, { activeOnly: input.active_only === true });
         if (!deals.length) return { result: 'no deals on record yet' };
-        return { result: deals.map(d =>
-          `${d.address} | side: ${d.side ?? 'unknown'} | status: ${d.status}${d.closingDate ? ` | closing ${d.closingDate.slice(0, 10)}` : ''}`
-        ).join('\n') };
+        const now = Date.now();
+        const tz = await userTz(task.agentHandle);
+        return { result: deals.map(d => {
+          const bits = [d.address, `side: ${d.side ?? 'unknown'}`, `status: ${d.status}`];
+          if (d.closingDate) {
+            const rel = describeDateVsToday(d.closingDate, now, tz);
+            bits.push(`closing ${d.closingDate.slice(0, 10)}${rel ? ` (${rel})` : ''}`);
+          }
+          const age = describeAgeDays(d.lastActivity, now);
+          if (age) bits.push(`last activity ${age}`);
+          return bits.join(' | ');
+        }).join('\n') };
       }
       case 'pipeline_financial_summary': {
-        const s = await financialSummary(task.agentHandle, { activeOnly: input.active_only !== false });
-        return { result: renderFinancialSummary(s) };
+        const [s, tz] = await Promise.all([
+          financialSummary(task.agentHandle, { activeOnly: input.active_only !== false }),
+          userTz(task.agentHandle),
+        ]);
+        return { result: renderFinancialSummary(s, Date.now(), tz) };
       }
       case 'pipeline_deadline_sweep': {
         const items = await deadlineSweep(task.agentHandle, input.within_hours ? Number(input.within_hours) : 72);
@@ -720,22 +751,70 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
       }
       case 'pipeline_open_contingencies': {
         const items = await openContingencies(task.agentHandle);
-        return { result: items.length ? items.map(i => `${i.deal.addressLine1}: ${i.deadline.kind} due ${i.deadline.dueAt.slice(0, 10)}`).join('\n') : 'no open contingencies' };
+        if (!items.length) return { result: 'no open contingencies' };
+        const now = Date.now();
+        return { result: items.map(i => {
+          const od = overdueDays(i.deadline.dueAt, now);
+          return `${i.deal.addressLine1}: ${i.deadline.kind} due ${i.deadline.dueAt.slice(0, 10)}${od ? ` (OVERDUE by ${od}d)` : ''}`;
+        }).join('\n') };
       }
       case 'pipeline_deal_status': {
         const s = await dealStatus(task.agentHandle, String(input.deal_ref));
         if (s.status === 'none') return { result: 'no deal matches that reference' };
         if (s.status === 'ambiguous') return { result: `multiple deals match: ${s.candidates!.map(c => c.addressLine1).join(' / ')}` };
-        const dls = (s.openDeadlines ?? []).map(d => `${d.kind} due ${d.dueAt.slice(0, 10)}`).join(', ') || 'none';
-        return { result: `${s.deal!.addressLine1} | status ${s.deal!.status} | open deadlines: ${dls}` };
+        const now = Date.now();
+        const tz = await userTz(task.agentHandle);
+        const deal = s.deal!;
+        const dls = (s.openDeadlines ?? []).map(d => {
+          const od = overdueDays(d.dueAt, now);
+          return `${d.kind} due ${d.dueAt.slice(0, 10)}${od ? ` (OVERDUE by ${od}d)` : ''}`;
+        }).join(', ') || 'none';
+        const rel = describeDateVsToday(deal.closingDate, now, tz);
+        const closing = deal.closingDate ? ` | closing ${deal.closingDate.slice(0, 10)}${rel ? ` (${rel})` : ''}` : '';
+        const age = describeAgeDays(deal.lastGmailActivityAt, now);
+        const activity = age ? ` | last activity ${age}` : '';
+        return { result: `${deal.addressLine1} | status ${deal.status}${closing}${activity} | open deadlines: ${dls}` };
       }
       case 'pipeline_weekly_check': {
         const c = await weeklySanityCheck(task.agentHandle);
         return { result: `upcoming(7d): ${c.upcoming.map(d => `${d.dealAddress} ${d.kind} ${d.dueAt.slice(0, 10)}`).join('; ') || 'none'}\nclosings: ${c.closings.map(d => `${d.addressLine1} ${d.closingDate}`).join('; ') || 'none'}\nstalled: ${c.stalled.map(d => d.addressLine1).join('; ') || 'none'}` };
       }
       case 'pipeline_stalled': {
-        const deals = await stalledDeals(task.agentHandle, input.idle_days ? Number(input.idle_days) : 7);
-        return { result: deals.length ? deals.map(d => d.addressLine1).join('\n') : 'nothing stalled' };
+        const idleDays = input.idle_days ? Number(input.idle_days) : 7;
+        const deals = await stalledDeals(task.agentHandle, idleDays);
+        if (!deals.length) return { result: `nothing stalled (no active deal idle over ${idleDays}d)` };
+        const now = Date.now();
+        const tz = await userTz(task.agentHandle);
+        const rows = deals.map(d => {
+          const age = describeAgeDays(d.lastGmailActivityAt, now) ?? 'no email activity on record';
+          const rel = describeDateVsToday(d.closingDate, now, tz);
+          const closing = d.closingDate ? ` | closing ${d.closingDate.slice(0, 10)}${rel ? ` (${rel})` : ''}` : '';
+          return `${d.addressLine1} | status ${d.status} | last activity ${age}${closing}`;
+        });
+        return { result: `${rows.join('\n')}\n(threshold: idle > ${idleDays}d)` };
+      }
+      case 'update_deal_status': {
+        const ref = String(input.deal_ref ?? '').trim();
+        const newStatus = String(input.new_status ?? '').trim() as DealStatus;
+        const VALID: DealStatus[] = ['prospect', 'active', 'under_contract', 'pending', 'closed', 'dead'];
+        if (!ref) return { result: 'update_deal_status needs a deal_ref (address or nickname)' };
+        if (!VALID.includes(newStatus)) return { result: `"${input.new_status}" is not a valid status — use one of: ${VALID.join(', ')}` };
+        // STRICT write-path resolve (agent-scoped): the fuzzy read resolver would flip the WRONG deal
+        // when the named address is absent but an existing one shares a token ("999 Oak" → "456 Oak",
+        // "the Maple St place" → the only "Elm St" deal). resolveDealForWrite requires a real name-token
+        // + street-number match; ambiguity returns the candidates rather than guessing.
+        const r = await resolveDealForWrite(task.agentHandle, ref);
+        if (r.status === 'ambiguous') return { result: `multiple deals match "${ref}"; ask the user which one before changing status: ${r.candidates!.map(c => c.addressLine1).join(' / ')}` };
+        if (r.status !== 'found' || !r.deal) return { result: `no deal found for "${ref}"` };
+        const deal = r.deal;
+        if (deal.status === newStatus) return { result: `${deal.addressLine1} is already ${newStatus} — no change made.` };
+        const reason = String(input.reason ?? '').trim();
+        const stamp = new Date().toISOString().slice(0, 10);
+        // Locked, audited status write: serialized per deal so a concurrent Reflexion flip can't clobber
+        // the notes, and the audit line records the prior status + who/why for reversibility.
+        const prev = await updateDealStatus(deal.id, newStatus, p => `[status ${stamp}] ${p}→${newStatus} — user request${reason ? `: ${reason}` : ''}`);
+        if (prev == null) return { result: `${deal.addressLine1} could not be updated (it may have just been removed).` };
+        return { result: `${deal.addressLine1} status updated: ${prev} → ${newStatus}.` };
       }
       case 'schedule_followup': {
         const instruction = String(input.instruction ?? '').trim();
