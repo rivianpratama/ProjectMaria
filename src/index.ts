@@ -21,6 +21,7 @@ import { withChatLock } from './state/sendQueue.js';
 import { createMouth, type SpeakContent, type SpeakOpts, type SpeakResult } from './state/mouth.js';
 import { registerPendingInboundProvider } from './state/inboundGlance.js';
 import { isTypingFresh as isTypingFreshAt, shouldFlush, effectiveSettleMs } from './state/batchTiming.js';
+import { typingDelayMs as pacedTypingDelayMs, holdLoop, type PacingConfig } from './state/pacing.js';
 import { mergeBurst, splitBurstBySender } from './state/burstMerge.js';
 import { resolveOutboundBubbles, resolveReactionTarget, stripReplyTag } from './state/replyThreading.js';
 import { noteSend, countSendsSince, lastSendAt } from './state/outboundLog.js';
@@ -161,7 +162,9 @@ const typingState = new Map<string, { isTyping: boolean; at: number }>();
 
 // Reply pacing / latency. All env-overridable. Before every bubble we hold a LIVE typing
 // indicator for a simulated-typing beat (based on character count), refreshed so it never
-// lapses into dead air, and capped so a very long bubble never waits past ~10s.
+// lapses into dead air. "Fast but human": the FIRST bubble gets only a short beat (the user
+// already waited through batching + the LLM call with dots showing); later bubbles pace at a
+// fast-texter speed with a floor, a cap, and slight jitter. Pure math in state/pacing.ts.
 // Burst batching: a ROLLING window (message-driven; the user typing indicator is unreliable so we
 // don't use it). We wait for quiet after the LAST message, and every new message RESETS that window
 // — so a whole burst is compiled and answered once. The window GROWS with the burst: the base is
@@ -177,9 +180,13 @@ function burstSettleMs(pending: PendingChat): number {
   return effectiveSettleMs(pending.messages.length, BATCH_SETTLE_MS, BATCH_SETTLE_INCREMENT_MS, BATCH_MAX_SETTLE_MS);
 }
 const USER_QUIET_WAIT_MS = Number(process.env.USER_QUIET_WAIT_MS || 600);      // quiet required after the user stops typing before we send (only when PAUSE_WHILE_TYPING)
-const TYPING_CPM = Number(process.env.TYPING_CPM || 190);                      // chars/min for 2nd+ bubbles; 190 ≈ 38 WPM, the avg two-thumb phone typing speed (Aalto 37k-user study)
-const TYPING_DELAY_MAX_MS = Number(process.env.TYPING_DELAY_MAX_MS || 10000);  // hard cap: after this, stop simulating and just send the bubble
+const TYPING_CPM = Number(process.env.TYPING_CPM || 800);                      // chars/min; ≈160 WPM "fast texter" (190 ≈ avg two-thumb speed proved way too slow: every bubble hit the cap)
+const TYPING_DELAY_MAX_MS = Number(process.env.TYPING_DELAY_MAX_MS || 3000);   // hard cap: after this, stop simulating and just send the bubble
+const TYPING_DELAY_MIN_MS = Number(process.env.TYPING_DELAY_MIN_MS || 600);    // floor: even a 5-char bubble still reads as typed, not machine-gunned
+const TYPING_FIRST_BUBBLE_MAX_MS = Number(process.env.TYPING_FIRST_BUBBLE_MAX_MS || 800); // bubble 1 only: dots were already up all through the LLM call
+const TYPING_JITTER_PCT = Number(process.env.TYPING_JITTER_PCT || 15);         // ±% humanizing wobble on the hold; 0 disables
 const TYPING_REFRESH_MS = Number(process.env.TYPING_REFRESH_MS || 2000);       // re-ping the typing indicator this often so it stays visible (no dead air)
+const PACING: PacingConfig = { cpm: TYPING_CPM, minMs: TYPING_DELAY_MIN_MS, maxMs: TYPING_DELAY_MAX_MS, firstBubbleMaxMs: TYPING_FIRST_BUBBLE_MAX_MS, jitterPct: TYPING_JITTER_PCT };
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -320,26 +327,24 @@ interface SendBubbleOpts {
   paced?: boolean;                // simulate typing between bubbles (default true). false = send now (critical alerts)
 }
 
-// Simulated typing time for a bubble, from its character count at a configurable
-// chars-per-minute speed, capped so a very long bubble never waits past the cap.
-function typingDelayMs(text: string): number {
-  const chars = text.trim().length || 1;
-  return Math.min((chars / TYPING_CPM) * 60000, TYPING_DELAY_MAX_MS);
+// Simulated typing time for a bubble — pure math in state/pacing.ts (floor/cap/jitter, plus the
+// tighter first-bubble cap: the user already waited through batching + the LLM call with dots up).
+function typingDelayMs(text: string, isFirstBubble: boolean): number {
+  return pacedTypingDelayMs(text, PACING, isFirstBubble);
 }
 
 // Hold the typing indicator visible for `totalMs`, re-pinging it every TYPING_REFRESH_MS so it
-// never auto-expires into dead air, INCLUDING one final ping right before we return — so the dots
-// are guaranteed fresh at the exact moment the bubble is sent (no "dots vanish a couple seconds
-// before the message" gap).
-async function holdTyping(chatId: string, totalMs: number): Promise<void> {
-  let waited = 0;
-  await startTyping(chatId);
-  while (waited < totalMs) {
-    const chunk = Math.min(TYPING_REFRESH_MS, totalMs - waited);
-    await sleep(chunk);
-    waited += chunk;
-    await startTyping(chatId);   // always re-ping, including on the final iteration before send
-  }
+// never auto-expires into dead air. Pings are fire-and-forget (startTyping swallows its own
+// errors) so their HTTP round trips no longer stack on top of the sleep budget. `finalPing`
+// re-asserts the dots right before we return so they're fresh at the exact send moment — the
+// caller passes false before the LAST bubble, where a ping racing past the final send would
+// re-show dots after the reply completed.
+async function holdTyping(chatId: string, totalMs: number, finalPing: boolean): Promise<void> {
+  await holdLoop(totalMs, TYPING_REFRESH_MS, finalPing, {
+    sleep,
+    ping: () => { void startTyping(chatId); },
+    now: Date.now,
+  });
 }
 
 // Keep the typing indicator alive for the duration of an async task (chiefly the LLM
@@ -359,10 +364,12 @@ async function withTypingKeptAlive<T>(chatId: string, work: Promise<T>): Promise
 }
 
 /**
- * Send pre-split bubbles with a live typing indicator. Before EVERY bubble (the first
- * included) we hold the typing indicator for a simulated-typing beat (based on character
- * count, capped), refreshing it so it never lapses into dead air, then send. That makes
- * each bubble read as typed out. waitForUserQuiet keeps us from talking over the user.
+ * Send pre-split bubbles with a live typing indicator. Before every bubble we hold the
+ * typing indicator for a simulated-typing beat (character count at a fast-texter speed,
+ * floored/capped/jittered — and only a SHORT beat before the first bubble, since the user
+ * already waited through the LLM call), refreshing it so it never lapses into dead air, then
+ * send. That makes each bubble read as typed out. waitForUserQuiet keeps us from talking over
+ * the user.
  * Single send path for the live reply and out-of-band follow-ups (Ops, sweeper, email,
  * post-OAuth).
  */
@@ -399,14 +406,16 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
   const paced = opts.paced !== false;
   for (let i = 0; i < prepared.length; i++) {
     const { text, replyTo } = prepared[i];
+    const isLast = i === prepared.length - 1;
     if (paced) {
       await waitForUserQuiet(chatId);
-      // Hold a LIVE typing indicator for a simulated-typing beat before every bubble
-      // (the first included), refreshed so it never lapses into dead air, then send.
-      await holdTyping(chatId, typingDelayMs(text));
+      // Hold a LIVE typing indicator for a simulated-typing beat before every bubble (the
+      // first gets only a short beat — the user already waited through the LLM call), then
+      // send. No freshness ping before the last bubble: it could race past the send and
+      // re-show dots after the reply is done.
+      await holdTyping(chatId, typingDelayMs(text, i === 0), !isLast);
       await waitForUserQuiet(chatId);
     }
-    const isLast = i === prepared.length - 1;
     const sent = await sendMessage(
       chatId,
       text,
@@ -419,8 +428,9 @@ async function sendBubbles(chatId: string, rawBubbles: string[], opts: SendBubbl
     if (sent?.message?.id) void recordSentBubble(chatId, sent.message.id, text, replyTo?.message_id);
     // Sending a message clears the recipient's typing dots. If MORE bubbles are coming, re-assert
     // them immediately so there's no dark gap — the user sees "bubble → dots again" = more coming.
-    // After the last bubble we intentionally don't, so the dots clear (= done).
-    if (paced && !isLast) await startTyping(chatId);
+    // After the last bubble we intentionally don't, so the dots clear (= done). Fire-and-forget:
+    // startTyping swallows its own errors, and the next bubble's hold re-pings anyway.
+    if (paced && !isLast) void startTyping(chatId);
   }
   // Log this send (ONE entry per delivery ≈ one assistant history row): so a later message answered
   // after these bubbles is treated as "gapped" and gets a quote, and so a queued message that predates

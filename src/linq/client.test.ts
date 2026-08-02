@@ -10,7 +10,9 @@ import assert from 'node:assert/strict';
 // available under tsx's CJS transform). Run on Windows via:  $env:TZ='UTC'; npx tsx --test src/linq/client.test.ts
 let getFreshAttachmentUrl: (attachmentId: string) => Promise<string | null>;
 let getMessage: (messageId: string) => Promise<import('./client.js').FetchedMessage | null>;
-before(async () => { ({ getFreshAttachmentUrl, getMessage } = await import('./client.js')); });
+let sendMessage: typeof import('./client.js').sendMessage;
+let startTyping: typeof import('./client.js').startTyping;
+before(async () => { ({ getFreshAttachmentUrl, getMessage, sendMessage, startTyping } = await import('./client.js')); });
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -113,4 +115,37 @@ test('getMessage: a thrown fetch / timeout → null (never throws)', async () =>
   const restore = stubFetch(() => { throw new Error('timeout'); });
   assert.equal(await getMessage('m4'), null);
   restore();
+});
+
+// ── Outbound timeouts (send lock protection) ─────────────────────────────────
+// sendMessage/sendReaction run inside the per-chat send lock: a hung POST used to wedge that
+// chat's queue forever. Every outbound call must now carry an AbortSignal.
+
+function stubFetchCapture(impl: () => unknown) {
+  const orig = globalThis.fetch;
+  const captured: { init?: Any } = {};
+  (globalThis as Any).fetch = async (_url: string, init: Any) => { captured.init = init; return impl(); };
+  return { captured, restore: () => { globalThis.fetch = orig; } };
+}
+const sentResp = () => jsonResp({ chat_id: 'chat-a', message: { id: 'sent-1', parts: [], sent_at: '', delivery_status: 'sent', is_read: false } });
+
+test('sendMessage passes an AbortSignal (timeout guard)', async () => {
+  const { captured, restore } = stubFetchCapture(sentResp);
+  const res = await sendMessage('chat-a', 'hello');
+  restore();
+  assert.ok(captured.init?.signal instanceof AbortSignal);
+  assert.equal(res.message.id, 'sent-1');
+});
+
+test('sendMessage: an aborted/hung fetch propagates as a throw (turn errors, queue survives)', async () => {
+  const { restore } = stubFetchCapture(() => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); });
+  await assert.rejects(() => sendMessage('chat-a', 'hello'), /timeout/i);
+  restore();
+});
+
+test('startTyping passes an AbortSignal and swallows an abort (cosmetic, non-fatal)', async () => {
+  const { captured, restore } = stubFetchCapture(() => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); });
+  await assert.doesNotReject(() => startTyping('chat-a'));
+  restore();
+  assert.ok(captured.init?.signal instanceof AbortSignal);
 });

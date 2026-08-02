@@ -3,6 +3,13 @@
 
 const BASE_URL = process.env.LINQ_API_BASE_URL || 'https://api.linqapp.com/api/partner/v3';
 const API_TOKEN = process.env.LINQ_API_TOKEN;
+// Outbound POSTs get AbortSignal timeouts: sendMessage/sendReaction run inside the per-chat send
+// lock, so a single hung socket used to wedge that chat's queue forever. NOTE: a timed-out send is
+// NOT retried — the POST isn't idempotent, and a duplicate visible bubble is worse than an errored
+// turn (the rejection-safe sendQueue keeps the chat usable).
+const SEND_TIMEOUT_MS = Number(process.env.LINQ_SEND_TIMEOUT_MS || 15000);
+const TYPING_TIMEOUT_MS = 5000;    // typing pings are cosmetic + fire-and-forget; fail fast, never accumulate hung sockets
+const REACTION_TIMEOUT_MS = 10000;
 
 // Truncate error messages (especially HTML error pages)
 function truncateError(text: string, maxLen = 100): string {
@@ -152,6 +159,7 @@ export async function sendMessage(chatId: string, text: string, effect?: Message
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -372,6 +380,7 @@ export async function startTyping(chatId: string): Promise<void> {
       headers: {
         'Authorization': `Bearer ${API_TOKEN}`,
       },
+      signal: AbortSignal.timeout(TYPING_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -402,6 +411,7 @@ export async function stopTyping(chatId: string): Promise<void> {
       headers: {
         'Authorization': `Bearer ${API_TOKEN}`,
       },
+      signal: AbortSignal.timeout(TYPING_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -493,6 +503,7 @@ export async function sendReaction(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REACTION_TIMEOUT_MS),
   });
 
   if (!response.ok) {
