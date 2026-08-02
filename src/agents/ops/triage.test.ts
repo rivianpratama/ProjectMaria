@@ -57,15 +57,31 @@ test('detectCause: llm_error from error status; empty_miss from clean-but-empty;
 
 // ── decide (deterministic matrix) ─────────────────────────────────────────────
 
-test('decide: researchable causes escalate on a normal first-look task', () => {
-  for (const cause of ['timeout', 'llm_error', 'rate_limited', 'tool_errors', 'fidelity_suppressed'] as const) {
+test('decide: stronger-model causes escalate on a normal first-look task', () => {
+  for (const cause of ['timeout', 'tool_errors', 'fidelity_suppressed'] as const) {
     assert.equal(decide(cause, mkTask()).action, 'escalate', `${cause} should escalate`);
   }
 });
 
-test('decide: escalationOf set → never escalates again (one per attempt)', () => {
+test('decide: transient lane causes take the cheap retry, not the expensive escalation', () => {
+  // OPS_RETRY_ENABLED defaults true in the test env, so llm_error/rate_limited prefer the cheap
+  // same-role retry over a stronger-model escalation (which can't fix an infrastructure blip).
+  for (const cause of ['llm_error', 'rate_limited'] as const) {
+    assert.equal(decide(cause, mkTask()).action, 'retry', `${cause} should retry`);
+  }
+});
+
+test('decide: a retry leg (retryOf set) never spawns another second leg', () => {
+  // The one-second-leg guard: a retry that itself fails a transient/researchable cause degrades to
+  // today's behavior — it can neither retry nor escalate again.
+  assert.equal(decide('llm_error', mkTask({ retryOf: 't1' })).action, 'none');
+  assert.equal(decide('timeout', mkTask({ retryOf: 't1' })).action, 'none');
+});
+
+test('decide: escalationOf set → never escalates OR retries again (one per attempt)', () => {
   assert.equal(decide('fidelity_suppressed', mkTask({ escalationOf: 't1' })).action, 'none');
   assert.equal(decide('timeout', mkTask({ escalationOf: 't1' })).action, 'none');
+  assert.equal(decide('llm_error', mkTask({ escalationOf: 't1' })).action, 'none');
 });
 
 test('decide: needs_auth and cancelled do nothing', () => {
@@ -166,6 +182,51 @@ test('buildEscalationMetaPrompt: a huge corpus is bounded (middle dropped)', () 
   // The first and last entries (framing + most refined attempt) survive.
   assert.match(prompt, /TOOL t0 RESULT/);
   assert.match(prompt, /TOOL t19 RESULT/);
+});
+
+test('buildEscalationMetaPrompt: a timeout gets a concrete "continue from here" directive', () => {
+  const result = mkResult({
+    debrief: mkDebrief({
+      steps: 5,
+      toolsRun: [
+        { name: 'search_deal_emails', argsSummary: '{"address":"maple"}', ok: true, resultPreview: 'found 3 threads' },
+        { name: 'read_email', argsSummary: '{"id":"abc"}', ok: true, resultPreview: 'the closing addendum ...' },
+      ],
+      corpus: ['TOOL read_email RESULT:\nthe closing addendum ...'],
+    }),
+  });
+  const prompt = buildEscalationMetaPrompt(mkTask({ kind: 'contract_intel' }), result, { cause: 'timeout', action: 'escalate', deterministic: true });
+  assert.match(prompt, /5 steps/);            // names how far it got
+  assert.match(prompt, /read_email/);          // names the last tool it was on
+  assert.match(prompt, /do NOT restart/i);     // the "continue, don't start over" steer
+});
+
+test('buildEscalationMetaPrompt: tool_errors names the failed routes AND the untried ones', () => {
+  const result = mkResult({
+    summary: 'no result',
+    debrief: mkDebrief({
+      steps: 2,
+      toolsRun: [{ name: 'search_deal_emails', argsSummary: '{"q":"earnest"}', ok: false, resultPreview: 'error: gmail timeout' }],
+      corpus: ['TOOL search_deal_emails RESULT:\nerror: gmail timeout'],
+      failure: { cause: 'tool_errors' },
+    }),
+  });
+  const prompt = buildEscalationMetaPrompt(mkTask({ kind: 'contract_intel' }), result, { cause: 'tool_errors', action: 'escalate', deterministic: true });
+  assert.match(prompt, /routes failed on the first pass: search_deal_emails/);
+  assert.match(prompt, /Untried routes/);
+  // A contract_intel tool that was never called shows up as a lead (e.g. the deal-facts DB route).
+  assert.match(prompt, /get_deal_facts/);
+});
+
+test('buildEscalationMetaPrompt: an empty trail drops the tool blocks entirely (lean brief)', () => {
+  // A fast failure that died before any tool returned: no ledger, no corpus. The tagged tool blocks
+  // must NOT render (no "(no tools ran)" scaffolding) — just a one-line note.
+  const result = mkResult({ status: 'error', summary: 'ran into a problem completing that', debrief: mkDebrief({ steps: 1 }) });
+  const prompt = buildEscalationMetaPrompt(mkTask({ kind: 'contract_intel' }), result, { cause: 'timeout', action: 'escalate', deterministic: true });
+  assert.doesNotMatch(prompt, /first_pass_tool_log/);
+  assert.doesNotMatch(prompt, /first_pass_tool_output/);
+  assert.match(prompt, /no tool trail/i);
+  assert.match(prompt, /what the user asked/); // the ask + directive still render
 });
 
 // ── looksLikeToolError (debrief tagging heuristic) ────────────────────────────

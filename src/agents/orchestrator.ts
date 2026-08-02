@@ -7,7 +7,7 @@ import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { addShortTerm } from '../db/repositories/memoryShort.js';
 import { buildUserMemory } from '../memory/wrappers.js';
-import { markOpsDone, isOpsCancelled, noteOpsProgress, markOpsEscalated, getOpsEtaStatus } from '../state/opsCoordination.js';
+import { markOpsDone, isOpsCancelled, noteOpsProgress, markOpsEscalated, markOpsRetry, getOpsEtaStatus } from '../state/opsCoordination.js';
 import { detectCause, decide, splitMiss, buildEscalationMetaPrompt, type TriageDecision } from './ops/triage.js';
 import { OPS_ESCALATION_ENABLED, OPS_ESCALATION_TIMEOUT_MS, PROVIDERS, MODELS } from '../llm/models.js';
 import { selectInterveningUserMessages } from './interveningMessages.js';
@@ -523,6 +523,48 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:triage',
         detail: { cause: triage.cause, action: triage.action, missingFields: triage.missingFields, directive: triage.researchDirective, deterministic: triage.deterministic, attempt: task.attempt ?? 1 },
       });
+
+      if (triage.action === 'retry' && !isOpsCancelled(task.chatId, task.id)) {
+        // Cheap same-role retry for a transient lane blip: re-run the ORIGINAL brief on the same `ops`
+        // model (callLLM re-tries both providers per call), NOT the stronger escalation model. A fresh
+        // attempt clears a since-recovered blip at a fraction of the escalation cost. One leg only —
+        // triage returns 'retry' XOR 'escalate', so the escalate block below can't also fire.
+        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:retry', detail: { cause: triage.cause, attempt: task.attempt ?? 1 } });
+        // Keep the in-flight clock fresh so dedupe + "still on it" stay truthful if the primary's
+        // llm_error landed late (see markOpsRetry). No ETA extension — a retry is meant to be quick.
+        markOpsRetry(task.chatId, task.id);
+
+        // NORMAL quiet window (not makePings(0) like escalation): a retry gets no "taking a harder
+        // look" announcement — a fast one stays silent; only a slow one heartbeats.
+        const retry = makePings(PROGRESS_QUIET_MS);
+        pingStops.push(() => retry.gate.stop());
+        const retryHeartbeat = setTimeout(() => { void retry.voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
+        (retryHeartbeat as { unref?: () => void }).unref?.();
+        pingStops.push(() => clearTimeout(retryHeartbeat));
+
+        // Same task.id + user signal keep cancel/dedupe/trace-continuity/markOpsDone working; retryOf
+        // keeps the role on `ops` and is the never-second-leg-again guard. Seed the grounding corpus
+        // with the first pass's tool outputs (usually empty on an llm_error) so a reused fact grounds
+        // without a redundant re-fetch — same rationale as the escalation leg.
+        const retryTask: OpsTask = { ...task, retryOf: task.id };
+        const priorCorpus = result.debrief?.corpus ?? [];
+        const t0 = Date.now();
+        const retryAbort = new AbortController();
+        const retryRun = runTask(retryTask, milestoneKey => { noteOpsProgress(retryTask.chatId, retryTask.id, milestoneKey); void retry.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, retryAbort.signal), undefined, priorCorpus);
+        try {
+          result = await withDeadline(retryRun, OPS_TASK_TIMEOUT_MS, `ops retry ${task.id}`);
+        } catch (err) {
+          // Retry died too (deadline or throw) — keep the FIRST result and its classification.
+          console.warn('[orchestrator] retry run failed; keeping first result', err);
+          if (err instanceof DeadlineError) {
+            retryAbort.abort();
+            await Promise.race([retryRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
+          }
+        }
+        retry.gate.stop(); clearTimeout(retryHeartbeat);
+        moment = classifyResult(result);
+        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:retry-result', detail: { status: result.status, moment, ms: Date.now() - t0 } });
+      }
 
       if (triage.action === 'escalate' && !isOpsCancelled(task.chatId, task.id)) {
         const escProvider = PROVIDERS.ops_escalation;

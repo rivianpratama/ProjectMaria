@@ -33,6 +33,14 @@ export interface OpsTask {
   // LLM role to `ops_escalation` and prefixes trace labels `ops-esc:`. A two-strike refinement
   // (attempt≥2) is a fresh task WITHOUT this field, so it can earn its own single escalation.
   escalationOf?: string;
+  // Set ONLY by the orchestrator's cheap-retry leg — the id of the ORIGINAL task this is a same-role
+  // second attempt at, for a TRANSIENT lane failure (llm_error/rate_limited). Unlike escalationOf it
+  // does NOT flip the LLM role (the retry runs on the same `ops` model/effort, the cheap lane — callLLM
+  // already tries both providers per call, so a since-cleared blip is recovered without buying the
+  // stronger escalation model). Its presence is a hard "no more second legs" guard: a retry never
+  // retries or escalates again. runTask prefixes its trace labels `ops-retry:`. Mutually exclusive with
+  // escalationOf (triage returns exactly one of retry/escalate).
+  retryOf?: string;
   // Which attempt this is for the same underlying ask. 1 = first look; 2+ = a re-run after the
   // agent answered a steering question. Drives the composer's two-strike miss behavior (first
   // miss = invisible re-aim; second miss = soft "couldn't find it" + an adjacent offer).

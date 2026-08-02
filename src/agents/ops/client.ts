@@ -262,8 +262,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // a failed first pass (task.escalationOf carries the original id). It flips the LLM role — which
   // selects the ops_escalation model/provider/tuning — and prefixes trace labels so the dashboard
   // can tell the two legs apart. Everything else (toolset, grounding, loop) is identical.
+  // Retry leg (task.retryOf): a cheap same-role second attempt after a TRANSIENT lane blip. It does
+  // NOT flip the role (stays on the cheap `ops` model), only the trace prefix, so the dashboard can
+  // distinguish a retry from an escalation and from the primary.
   const role: LlmRole = task.escalationOf ? 'ops_escalation' : 'ops';
-  const tracePrefix = task.escalationOf ? 'ops-esc' : 'ops';
+  const tracePrefix = task.escalationOf ? 'ops-esc' : task.retryOf ? 'ops-retry' : 'ops';
 
   // Latency accounting for the <60s target. llmMsTotal = summed wall time of the serialized step
   // LLM calls (the dominant term); toolMsTotal = summed tool execution (previously invisible — the

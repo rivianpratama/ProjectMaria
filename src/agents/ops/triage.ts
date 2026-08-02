@@ -11,15 +11,18 @@
 
 import { callLLM } from '../../llm/callLLM.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { OPS_ESCALATION_ENABLED } from '../../llm/models.js';
+import { OPS_ESCALATION_ENABLED, OPS_RETRY_ENABLED } from '../../llm/models.js';
+import { primaryToolNamesForKind } from './tools.js';
 import type { OpsResult, OpsTask, OpsFailureCause } from '../types.js';
 
 // What triage decides to do with a failed run:
-//   escalate  → run a second look on the ops_escalation model with an enriched brief
+//   escalate  → run a second look on the stronger ops_escalation model with an enriched brief
+//   retry     → cheap same-role second pass for a TRANSIENT lane blip (llm_error/rate_limited); no
+//               stronger model, just a fresh attempt — callLLM re-tries both providers per call
 //   ask_user  → the composer asks the user for a specific missing detail (the two-strike path)
 //   give_up   → soft "couldn't get that" + adjacent offer; don't re-interrogate (no productive retry)
 //   none      → today's behavior (the classifyResult moment stands: miss steering / transient snag)
-export type TriageAction = 'escalate' | 'ask_user' | 'give_up' | 'none';
+export type TriageAction = 'escalate' | 'retry' | 'ask_user' | 'give_up' | 'none';
 
 export interface TriageDecision {
   cause: OpsFailureCause;
@@ -29,10 +32,21 @@ export interface TriageDecision {
   deterministic: boolean;      // false when the empty-miss splitter (an LLM call) decided
 }
 
-/** One escalation per attempt: the escalation leg (escalationOf set) can never escalate again; a
- *  two-strike refinement is a fresh task and earns its own. */
+/** A second leg has already run for this attempt — either the stronger escalation OR the cheap
+ *  retry. Either marker blocks a further second leg, so a run gets at most ONE of retry/escalate. */
+export function isSecondLeg(task: OpsTask): boolean {
+  return !!task.escalationOf || !!task.retryOf;
+}
+
+/** One escalation per attempt: no second leg (escalation or retry) can escalate again; a two-strike
+ *  refinement is a fresh task and earns its own. */
 export function canEscalate(task: OpsTask): boolean {
-  return OPS_ESCALATION_ENABLED && !task.escalationOf;
+  return OPS_ESCALATION_ENABLED && !isSecondLeg(task);
+}
+
+/** One cheap retry per attempt, for a transient lane blip. Same one-second-leg guard as canEscalate. */
+export function canRetry(task: OpsTask): boolean {
+  return OPS_RETRY_ENABLED && !isSecondLeg(task);
 }
 
 /**
@@ -69,13 +83,19 @@ export function decide(cause: OpsFailureCause, task: OpsTask): TriageDecision {
       // Token budget exhausted. Escalating would run a SECOND full loop on the max-effort model —
       // the kill switch lighting a bigger fire. Soft "couldn't get that", no retry.
       return d('give_up');
-    case 'timeout':
     case 'llm_error':
     case 'rate_limited':
+      // Transient LANE failures — the research PLAN was fine; the model lane hiccuped and callLLM's own
+      // per-call cross-provider fallback didn't recover it. A stronger model can't fix an infrastructure
+      // blip, so prefer ONE cheap same-role retry (a fresh attempt, on the same cheap model, often
+      // clears it) over the expensive escalation. If retry is off/spent, fall back to escalation, then
+      // to today's behavior.
+      return canRetry(task) ? d('retry') : escalate ? d('escalate') : d('none');
+    case 'timeout':
     case 'tool_errors':
     case 'fidelity_suppressed':
-      // Researchable failures — a different model/route is the fix. If escalation is off/spent, fall
-      // back to today's behavior (transient snag or miss steering).
+      // Researchable failures — a stronger model / different route is the fix. If escalation is
+      // off/spent, fall back to today's behavior (transient snag or miss steering).
       return escalate ? d('escalate') : d('none');
     default:
       return d('none');
@@ -245,11 +265,53 @@ function whyItFailed(result: OpsResult, decision: TriageDecision): string {
   }
 }
 
+/** The kind's tools the first pass never called — the alternative routes the second look should reach
+ *  for. Empty for 'general' (no discrete primary toolset) or when every route was already tried. */
+function untriedTools(task: OpsTask, result: OpsResult): string[] {
+  const all = primaryToolNamesForKind(task.kind);
+  if (!all.length) return [];
+  const tried = new Set((result.debrief?.toolsRun ?? []).map(t => t.name));
+  return all.filter(n => !tried.has(n));
+}
+
+/**
+ * A concrete, cause-specific research directive built from the debrief, so a DETERMINISTIC-cause
+ * escalation gets a real plan (which step it died on, which routes failed, which facts to re-verify,
+ * which tools it never tried) instead of the generic "take it apart again". For an empty_miss /
+ * research_gap the LLM splitter already supplied decision.researchDirective, which always wins.
+ */
+function concreteJob(task: OpsTask, result: OpsResult, decision: TriageDecision): string {
+  if (decision.researchDirective) return decision.researchDirective;
+  const toolsRun = result.debrief?.toolsRun ?? [];
+  const untried = untriedTools(task, result);
+  const untriedLine = untried.length ? ` Untried routes for this task: ${untried.join(', ')} — use them.` : '';
+  switch (decision.cause) {
+    case 'timeout': {
+      const last = toolsRun[toolsRun.length - 1];
+      const where = last ? `during/after \`${last.name}(${last.argsSummary})\`` : 'before any tool finished';
+      return `the first pass ran ${result.debrief?.steps ?? 0} steps and ran out of time ${where} — do NOT restart from scratch, continue from the trail above and go straight at the answer.${untriedLine}`;
+    }
+    case 'tool_errors': {
+      const failed = toolsRun.filter(t => !t.ok).map(t => t.name);
+      return `these routes failed on the first pass: ${failed.join(', ') || '(some tools)'}. Reach the same facts a different way.${untriedLine}`;
+    }
+    case 'fidelity_suppressed': {
+      const ung = result.debrief?.failure?.ungrounded ?? [];
+      const checklist = ung.length ? ung.map((u, i) => `${i + 1}) ${u}`).join('  ') : '(the unconfirmed facts named above)';
+      return `verify or CORRECT each of these facts with a fresh tool call before relaying it — ${checklist}. Only state what a primary source confirms.${untriedLine}`;
+    }
+    default:
+      return `take the ask apart again from the trail above and answer it properly.${untriedLine}`;
+  }
+}
+
 /**
  * Build the enriched brief the escalation leg runs on. Rides as escTask.metaPrompt, which
  * buildTaskPrompt (ops/client.ts) treats as the trusted front-line instruction. Carries: the ask,
- * the original brief, the full tool ledger, a capped digest of what the tools returned, why the first
- * pass failed, the user's clarification if this ask was already refined (attempt≥2), and the directive.
+ * the original brief, the tool ledger + a capped digest of what the tools returned (both DROPPED when
+ * the first pass never researched — e.g. an instant llm_error — so the brief stays lean), why the
+ * first pass failed, the user's clarification if this ask was already refined (attempt≥2), and a
+ * concrete cause-specific directive (which routes failed, which to re-verify, which were never tried).
  */
 export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, decision: TriageDecision): string {
   const toolsRun = result.debrief?.toolsRun ?? [];
@@ -260,8 +322,21 @@ export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, deci
   const refined = (task.attempt ?? 1) >= 2
     ? 'the user has ALREADY answered a clarifying question since the first thin look — the ask above is the refined version. do NOT ask for more clarification; answer it.'
     : '';
-  const job = decision.researchDirective || 'take the ask apart again from the trail above and answer it properly.';
+  const job = concreteJob(task, result, decision);
   const withheld = decision.cause === 'fidelity_suppressed' ? (result.debrief?.failure?.withheldSummary ?? '') : '';
+
+  // Drop the tool-trail blocks entirely when the first pass produced nothing to reuse (a fast
+  // llm_error/rate_limited that died before any tool returned). Shipping "(no tools ran)" / "(nothing
+  // was captured)" scaffolding just spends tokens and distracts — collapse to a one-line note instead.
+  const hasTrail = toolsRun.length > 0 || digest.length > 0;
+  const trail = hasTrail
+    ? [
+        `what the first pass already did (${result.debrief?.steps ?? 0} steps, ${toolsRun.length} tool calls):\n${dataTag('first_pass_tool_log', ledger)}`,
+        '',
+        `what those tools returned (raw, may be partial — reuse it, but re-verify anything you relay):\n${dataTag('first_pass_tool_output', digest || '(nothing was captured)')}`,
+        '',
+      ]
+    : ['the first pass produced no tool trail (it failed before researching) — do the research yourself.', ''];
 
   // Trust boundary: the framing + instructions are TRUSTED prose (this brief rides buildTaskPrompt's
   // "front-line brief" slot, which is bare/trusted). But the tool log, the raw tool-output digest, the
@@ -276,10 +351,7 @@ export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, deci
     '',
     `the original brief from the front-line assistant:\n${task.metaPrompt ?? '(none — the request above is the whole brief)'}`,
     '',
-    `what the first pass already did (${result.debrief?.steps ?? 0} steps, ${toolsRun.length} tool calls):\n${dataTag('first_pass_tool_log', ledger)}`,
-    '',
-    `what those tools returned (raw, may be partial — reuse it, but re-verify anything you relay):\n${dataTag('first_pass_tool_output', digest || '(nothing was captured)')}`,
-    '',
+    ...trail,
     withheld ? `a draft the first pass wrote but WITHHELD as UNVERIFIED (do NOT trust it; verify or correct every fact from a primary source):\n${dataTag('withheld_unverified_draft', withheld.slice(0, 2000))}` : '',
     `why the first pass failed: ${whyItFailed(result, decision)}`,
     refined,

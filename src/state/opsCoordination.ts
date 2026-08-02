@@ -101,6 +101,20 @@ export function markOpsEscalated(chatId: string, taskId: string): void {
 }
 
 /**
+ * Keep-alive for the cheap RETRY leg (a transient-lane-blip second pass). Same STALE_MS problem as
+ * markOpsEscalated: an llm_error can land LATE in the primary loop, so the retry may run well after the
+ * original start and the entry would go stale mid-look (dropping dedupe + "still on it"). Resetting the
+ * per-leg startedAt restores the `timeout < STALE_MS` invariant. Unlike escalation it does NOT flag
+ * `escalated` or extend the ETA — a retry is expected to be quick and its pings stay silent inside the
+ * normal quiet window. In-place; MUST preserve `cancelled`. No-op if the entry is already gone.
+ */
+export function markOpsRetry(chatId: string, taskId: string): void {
+  const entry = inFlight.get(chatId)?.get(taskId);
+  if (!entry || entry.cancelled) return;
+  entry.startedAt = Date.now();
+}
+
+/**
  * Compute the current ETA status for an in-flight task (elapsed from firstStartedAt so escalation
  * doesn't reset the clock). Returns undefined for cancelled, stale, or missing entries.
  */

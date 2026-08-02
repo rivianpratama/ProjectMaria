@@ -20,11 +20,12 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   // provider snag, or comes back ungrounded/empty for a researchable reason), the orchestrator runs
   // ONE more look on THIS role. The CODE defaults below keep a same-family Opus slug on BOTH lanes so
   // an UNSET deploy is safe — a fallback flip must never be a billing surprise (the July 24 incident
-  // was this slot pointing at a deep-research-billing model). NOTE: the 2026-08-01 DEPLOY deliberately
-  // overrides this via OPS_ESCALATION_* — provider=openrouter on openai/gpt-5.6-sol (standard-
-  // reasoning, NOT the -pro deep-research class that caused July 24) by explicit operator decision,
-  // bounded by the per-leg task budget + daily cap + timeout + tool-call ceiling in deploy/app.env;
-  // Opus 4.8 stays the transient-error fallback.
+  // was this slot pointing at a deep-research-billing model). NOTE: the live DEPLOY deliberately
+  // overrides this via OPS_ESCALATION_* — provider=openrouter on openai/gpt-5.6-terra-pro (the
+  // deep-research -pro class, a deliberate 2026-08-02 operator choice for a genuinely stronger second
+  // opinion), bounded by the per-leg task budget + daily cap + timeout + tool-call ceiling in
+  // deploy/app.env; Opus 4.8 stays the transient-error fallback. A transient LLM lane error no longer
+  // reaches this leg — it takes the cheap same-role OPS_RETRY path (see OPS_RETRY_ENABLED below).
   ops_escalation: {
     anthropic: process.env.OPS_ESCALATION_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_ESCALATION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
@@ -250,6 +251,11 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
 export const OPS_ESCALATION_ENABLED = parseBoolEnv(process.env.OPS_ESCALATION_ENABLED, true);
 // Fresh deadline for the escalation leg (the first run already spent OPS_TASK_TIMEOUT_MS). Default 4m.
 export const OPS_ESCALATION_TIMEOUT_MS = Number(process.env.OPS_ESCALATION_TIMEOUT_MS) || 4 * 60_000;
+// When true, a TRANSIENT lane failure (llm_error / rate_limited) takes ONE cheap same-role retry on
+// the primary ops model instead of the expensive escalation leg. callLLM already tries both providers
+// per call, so this recovers a blip that has since cleared at a fraction of the escalation cost, with
+// no document-parse engine swap. When false, those causes fall back to escalation (the prior behavior).
+export const OPS_RETRY_ENABLED = parseBoolEnv(process.env.OPS_RETRY_ENABLED, true);
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to
 // Anthropic at call time, which can mask a config typo. Warn once at boot.
