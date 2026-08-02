@@ -17,6 +17,7 @@ import { ensureChatId, getMemory } from './db/repositories/memory.js';
 import { listConnectedHandles } from './db/repositories/tokens.js';
 import { backfillIndexForHandle, indexMode, ensureEmailSearchIndex } from './pipeline/indexEmail.js';
 import { markOpsStart } from './state/opsCoordination.js';
+import { estimateOpsEta } from './agents/etaEstimate.js';
 import { withChatLock } from './state/sendQueue.js';
 import { createMouth, type SpeakContent, type SpeakOpts, type SpeakResult } from './state/mouth.js';
 import { registerPendingInboundProvider } from './state/inboundGlance.js';
@@ -496,7 +497,7 @@ async function runDeferredTask(task: DeferredTask): Promise<boolean> {
         // can run between the delegation decision and the marker. The AbortController is registered
         // alongside so a user cancel can reach the running loop.
         cancel = new AbortController();
-        markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request }, cancel);
+        markOpsStart(task.chatId, result.delegatedTask.id, { kind: result.delegatedTask.kind, request: result.delegatedTask.request, estimate: estimateOpsEta({ kind: result.delegatedTask.kind, request: result.delegatedTask.request, forceGrounding: result.delegatedTask.forceGrounding }) }, cancel);
       } else if (result.text) {
         await sendBubbles(task.chatId, splitIntoBubbles(result.text), { record: false });
         delivered = true;
@@ -802,25 +803,23 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
     console.log(`[main] Sent Gmail consent link to ${from}`);
   }
 
-  // Mark delegated work in-flight INSIDE the critical section (INV-1, now airtight): between the
-  // delegation decision and this marker no other turn can even start its LLM call, so no turn can
-  // observe "delegated but unmarked" and double-run the same ask. The AbortController is registered
-  // alongside so a user cancel (cancel_research) can reach the running loop.
+  // Mark delegated work in-flight AND kick it off, at the END of the critical section (after the
+  // holding line has already been sent above — Ops therefore starts once the ack is out, never before
+  // it). markOpsStart stays INSIDE the lock (INV-1, airtight): between the delegation decision and this
+  // marker no other turn can even start its LLM call, so none can observe "delegated but unmarked" and
+  // double-run the same ask. The AbortController is registered alongside so a user cancel
+  // (cancel_research) reaches the running loop. The follow-up arrives via sendFollowUp, which
+  // re-acquires the mouth and VOICES under it. A media_read task goes to MM (silent run), everything
+  // else to Ops (progress-pinged).
   if (delegatedTask) {
     opsCancel = new AbortController();
-    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request }, opsCancel);
+    markOpsStart(chatId, delegatedTask.id, { kind: delegatedTask.kind, request: delegatedTask.request, estimate: estimateOpsEta({ kind: delegatedTask.kind, request: delegatedTask.request, forceGrounding: delegatedTask.forceGrounding }) }, opsCancel);
+    console.log(`[main] Delegating ${delegatedTask.kind} task to ${isMmTask(delegatedTask) ? 'MM' : 'Ops'}`);
+    if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, opsCancel.signal);
+    else void runOpsAndFollowUp(delegatedTask, sendFollowUp, opsCancel.signal);
   }
   })); // end withChatLock — think + speak went out as one ordered, uninterleaved unit
 
-  // Kick off delegated deep work out-of-band; the follow-up arrives via sendFollowUp, which
-  // re-acquires the mouth and VOICES under it (never against a stale snapshot). A media_read task
-  // goes to MM (silent run), everything else to Ops (progress-pinged).
-  const delegatedTask = turnOut ? (turnOut as AgentChatResult).delegatedTask : null;
-  if (delegatedTask && opsCancel) {
-    console.log(`[main] Delegating ${delegatedTask.kind} task to ${isMmTask(delegatedTask) ? 'MM' : 'Ops'}`);
-    if (isMmTask(delegatedTask)) void runMmAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
-    else void runOpsAndFollowUp(delegatedTask, sendFollowUp, (opsCancel as AbortController).signal);
-  }
   // Silent memory-curation lane — separate from the delegation slot: no markOpsStart, no holding
   // line, no cancel wiring (nothing the user can see or cancel), no mouth. Per-handle queueing
   // and in-flight dedupe live inside runReflexionQueued.

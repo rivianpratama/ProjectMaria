@@ -31,12 +31,19 @@ function formatHistory(messages: StoredMessage[]): LlmMessage[] {
   return messages.slice(-HISTORY_WINDOW).map(m => ({ role: m.role, timestamp: timestampLabel(m.at) || undefined, content: m.content }));
 }
 
+export interface VoiceInstantEta {
+  phrase: string;
+  state: 'fresh' | 'early' | 'closing' | 'overrun';
+  remainingPhrase?: string;
+}
+
 export interface VoiceInstantOpts {
   kind: 'holding' | 'still_on_it' | 'heartbeat' | 'progress' | 'gmail_connect' | 'deeper_look';
   taskKind?: TaskKind;
   request?: string;
   addressHint?: string;
   dealHint?: string;
+  eta?: VoiceInstantEta;
 }
 
 // The dynamic block: where the look is right now, the ask (for continuity), the hint (so it names the
@@ -47,16 +54,22 @@ export function buildProgressBrief(opts: VoiceInstantOpts, userCtx: string): str
   const req = opts.request?.trim();
   const lines: string[] = [];
 
+  const eta = opts.eta;
+
   switch (opts.kind) {
     case 'holding':
       lines.push('## Where the look is: you JUST started — this is your first "on it" line');
       lines.push(req ? `they asked you to look into: "${req}"` : 'they just asked you to look into something');
       if (hint) lines.push(`it's about: ${hint} — name the actual thing, not a generic "it"`);
+      if (eta) lines.push(`roughly how long this takes: ${eta.phrase}. you MAY offer that loosely, in your own words ("give me a couple mins" energy) — an offer, never a countdown, and never a different number than this one.`);
       lines.push('keep it light and specific; usually one bubble; up to three for a genuinely heavy dig, never more.');
       break;
     case 'still_on_it':
       lines.push('## Where the look is: STILL running — and they just texted you again while you work');
       if (req) lines.push(`what you're still pulling: "${req}"`);
+      if (eta?.state === 'early' && eta.remainingPhrase) lines.push(`if a time beat fits, there's about ${eta.remainingPhrase} to go — loose words only, or skip it.`);
+      else if (eta?.state === 'closing') lines.push(`it should be close now — you may say so, no number.`);
+      else if (eta?.state === 'overrun') lines.push(`it's running past what you told them. one honest, unbothered beat that it's taking a little longer than you thought is fine — do NOT quote a new time.`);
       lines.push('you already told them you were on it (the thread above shows it). do NOT repeat that line. give their new text one light nod if it needs one, then one fresh "still on it" beat.');
       break;
     case 'heartbeat':
@@ -64,12 +77,16 @@ export function buildProgressBrief(opts: VoiceInstantOpts, userCtx: string): str
       lines.push('## Where the look is: STILL running — it has crossed into "taking a while"');
       if (req) lines.push(`what's taking longer than usual: "${req}"`);
       if (hint) lines.push(`it's about: ${hint} — name it if it reads natural`);
+      if (eta?.state === 'early' && eta.remainingPhrase) lines.push(`if a time beat fits, there's about ${eta.remainingPhrase} to go — loose words only, or skip it.`);
+      else if (eta?.state === 'closing') lines.push(`it should be close now — you may say so, no number.`);
+      else if (eta?.state === 'overrun') lines.push(`it's running past what you told them. one honest, unbothered beat that it's taking a little longer than you thought is fine — do NOT quote a new time.`);
       lines.push('you already told them you were on it (see the thread). do NOT repeat that line. name what is slow in fresh words, or add one small warm beat. one short bubble.');
       break;
     case 'deeper_look':
       lines.push('## Where the look is: STILL running — the first pass came up short, so you are digging deeper on it');
       if (req) lines.push(`what you are taking a harder look at: "${req}"`);
       if (hint) lines.push(`it's about: ${hint} — name it if it reads natural`);
+      if (eta) lines.push(`this deeper pass buys more time — you MAY tell them it needs ${eta.phrase} ("this one's a deeper dig, give me a few more minutes" energy), loosely and never a precise number.`);
       lines.push('you already told them you were on it (see the thread). do NOT repeat that line. one short, warm beat that says this one is taking more digging than usual and you are staying on it. frame it as thoroughness, NEVER as anything failing or going wrong on your end or theirs. one short bubble.');
       break;
     case 'gmail_connect':

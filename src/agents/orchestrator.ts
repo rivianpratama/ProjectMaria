@@ -7,7 +7,7 @@ import { createConsentLink } from '../oauth/google.js';
 import { setPreference } from '../db/repositories/memory.js';
 import { addShortTerm } from '../db/repositories/memoryShort.js';
 import { buildUserMemory } from '../memory/wrappers.js';
-import { markOpsDone, isOpsCancelled, refreshOpsStart, noteOpsProgress } from '../state/opsCoordination.js';
+import { markOpsDone, isOpsCancelled, noteOpsProgress, markOpsEscalated, getOpsEtaStatus } from '../state/opsCoordination.js';
 import { detectCause, decide, splitMiss, buildEscalationMetaPrompt, type TriageDecision } from './ops/triage.js';
 import { OPS_ESCALATION_ENABLED, OPS_ESCALATION_TIMEOUT_MS, PROVIDERS, MODELS } from '../llm/models.js';
 import { selectInterveningUserMessages } from './interveningMessages.js';
@@ -279,8 +279,13 @@ async function composeFollowUp(
   try {
     // Recent history for VOICE/continuity only — so the late reply reads like the same Maria.
     // Facts still come ONLY from `instruction`, placed last; the persona enforces "the thread is
-    // not a fact source".
-    const history = await getConversation(chatId);
+    // not a fact source". History (voice window) and the composer memory layer are independent
+    // reads (the latter keys only on `handle`), so fetch them together off the late-reply critical
+    // path — mirrors voiceInstant.ts. userCtx is used further below, when `dynamic` is assembled.
+    const [history, userCtx] = await Promise.all([
+      getConversation(chatId),
+      buildUserMemory('composer', handle),
+    ]);
 
     // Messages the user sent WHILE Ops ran (after the holding line). Computed over the FULL fetched
     // history (not the sliced voice window, so a long burst can't push them out) and on a SINGLE
@@ -304,8 +309,8 @@ async function composeFollowUp(
     // Honor everything we durably know about the user — the wrapped memory tiers per the agent
     // matrix (flexible style layer ONLY for the composer: medium facts would compete with the Ops
     // result it relays — a fidelity hazard). Pre-wrapped: its own tags + handling prose ride inside
-    // the <prompt> block; the system prompt stays the static composer persona.
-    const userCtx = await buildUserMemory('composer', handle);
+    // the <prompt> block; the system prompt stays the static composer persona. `userCtx` was fetched
+    // up top alongside `history` (both are pre-instruction reads with no ordering dependency).
     const dynamic = [instruction, userCtx].filter(Boolean).join('\n\n');
 
     // The LAST tokens before generation carry the strongest recency attention (charter §11.3), so the
@@ -419,7 +424,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     const voiceAndPing = (kind: VoiceInstantOpts['kind'], key: string): Promise<void> =>
       runPingCycle(
         gate, key,
-        () => voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint }, task.chatId, task.agentHandle),
+        () => {
+          const status = getOpsEtaStatus(task.chatId, task.id);
+          const eta = status ? { phrase: status.phrase, state: status.state as 'early' | 'closing' | 'overrun', remainingPhrase: status.remainingPhrase } : undefined;
+          return voiceInstant({ kind, request: task.request, addressHint: task.addressHint, dealHint: task.dealHint, eta }, task.chatId, task.agentHandle);
+        },
         text => {
           // A cancel_research that landed while this ping was being voiced must suppress it too — a
           // "still on it" / "taking a harder look" beat after the user asked for silence is a
@@ -521,8 +530,8 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         const metaPrompt = buildEscalationMetaPrompt(task, result, triage);
         record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:escalate', detail: { cause: triage.cause, provider: escProvider, model: escModel, debriefChars: metaPrompt.length } });
         // Keep the in-flight marker fresh through the (up to 4 more min) second leg so getActiveOps +
-        // dedupe stay truthful past STALE_MS.
-        refreshOpsStart(task.chatId, task.id);
+        // dedupe stay truthful past STALE_MS. Also extends the ETA and flags escalated.
+        markOpsEscalated(task.chatId, task.id);
 
         // Escalation pings: fresh gate that allows an immediate first ping (quietMs=0) so the honest
         // "taking a harder look" beat lands right at the start; gapMs then throttles the rest. It
@@ -596,6 +605,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     //   • pending_clarification/recent_research commit before any later turn can read them, because
     //     the next turn's own LLM call queues behind this same lock — no turn can see the two-strike
     //     marker before the steering question that explains it is on their screen.
+    // Latency split of the follow-up: composeMs = the composer LLM call; followupMs = the whole
+    // mouth-lock-wait + durable writes + compose + paced send. deliverMs (recorded below) is the
+    // remainder. composeMs is set inside the thunk, so it's a mutable closure var.
+    let composeMs = 0;
+    const followupStart = Date.now();
     const delivery = await sendFollowUp(task.chatId, async () => {
       // The authoritative cancel guard, now inside the mouth: triage and the escalation leg opened
       // async windows, and the queue wait itself is one more — re-checked here before any durable
@@ -622,21 +636,28 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       // real answer — never a miss. On an escalated answer this stores the (stronger) second look.
       if (moment === 'answer') {
         const summary = redactInternalTools(result.summary);
-        // Durable 24h short-term row (multi-entry, full-fidelity) — the tier Convo's context
-        // block and Reflexion's daily pass read. Awaited inside the mouth thunk for the same
-        // markers-commit-before-any-later-read invariant as the prefs writes above.
-        await addShortTerm({
-          agentHandle: task.agentHandle, chatId: task.chatId, kind: 'ops_research',
-          request: task.request, content: summary, meta: { taskKind: task.kind, attempt }, taskId: task.id,
-        }).catch(err => console.error('[orchestrator] failed to persist short-term research', err));
-        // Legacy prefs stash — dual-write during the soak window; removed in the Stage-1 cleanup.
-        await setPreference(task.agentHandle, 'recent_research', {
-          request: task.request, kind: task.kind, summary, at: Date.now(),
-        }).catch(err => console.error('[orchestrator] failed to persist recent_research', err));
+        // Two independent durable writes — the 24h short-term row (the tier Convo's context block and
+        // Reflexion's daily pass read) and the legacy recent_research prefs stash (dual-write during
+        // the soak window). Run them together: Promise.all still awaits BOTH to completion before we
+        // proceed, preserving the markers-commit-before-any-later-read invariant (the next turn's LLM
+        // call queues behind this same mouth lock), just without the needless serial round trip. Each
+        // keeps its own .catch, so a single failure can't reject the batch.
+        await Promise.all([
+          addShortTerm({
+            agentHandle: task.agentHandle, chatId: task.chatId, kind: 'ops_research',
+            request: task.request, content: summary, meta: { taskKind: task.kind, attempt }, taskId: task.id,
+          }).catch(err => console.error('[orchestrator] failed to persist short-term research', err)),
+          setPreference(task.agentHandle, 'recent_research', {
+            request: task.request, kind: task.kind, summary, at: Date.now(),
+          }).catch(err => console.error('[orchestrator] failed to persist recent_research', err)),
+        ]);
         void materializeFollowups(result, task).catch(err => console.error('[orchestrator] materializeFollowups failed', err));
       }
 
-      return composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
+      const composeStart = Date.now();
+      const composed = await composeFollowUp(result, task, moment, { missingFields: triage?.missingFields, giveUp });
+      composeMs = Date.now() - composeStart;
+      return composed;
     }, {
       // Anchor the out-of-band answer to the user's original question: the FIRST bubble natively
       // quotes the message that asked (replyToMessageId was set to that, never a trailing "thanks"),
@@ -646,6 +667,12 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       // The mouth re-checks this as the LAST thing before the send, so a cancelled lookup never
       // delivers after Convo confirmed the drop.
       dropIf: () => isOpsCancelled(task.chatId, task.id),
+    });
+    const followupMs = Date.now() - followupStart;
+    record({
+      type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+      label: 'ops:followup-timing',
+      detail: { composeMs, deliverMs: Math.max(0, followupMs - composeMs), followupMs, delivered: delivery === 'sent', moment },
     });
     if (delivery !== 'sent') {
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:cancelled', detail: { request: task.request, afterCompose: true } });
@@ -681,6 +708,7 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
     } catch { /* give up silently */ }
   } finally {
     stopAllPings(); // safety: kill every gate + heartbeat on every exit path
+    record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:duration', detail: { kind: task.kind, ms: Date.now() - task.createdAt } });
     // Clear this task's in-flight marker LAST, so it outlives the result handoff above. Per-taskId
     // clear means a concurrent distinct task's marker survives.
     markOpsDone(task.chatId, task.id);

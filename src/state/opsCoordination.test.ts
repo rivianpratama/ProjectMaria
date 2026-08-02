@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   markOpsStart, markOpsDone, getActiveOps, isDuplicateDelegation,
-  requestOpsCancel, isOpsCancelled, refreshOpsStart, noteOpsProgress, hasInFlightRequest,
-  normalizeRequest, __resetOpsCoordination,
+  requestOpsCancel, isOpsCancelled, noteOpsProgress, hasInFlightRequest,
+  normalizeRequest, __resetOpsCoordination, markOpsEscalated, getOpsEtaStatus,
 } from './opsCoordination.js';
 
 test('markOpsStart is visible to a synchronous getActiveOps in the same tick (no async race)', () => {
@@ -98,32 +98,25 @@ test('getActiveOps exposes taskId so the cancel handler can target entries', () 
   assert.equal(getActiveOps('chatA')[0].taskId, 'task9');
 });
 
-test('refreshOpsStart extends an in-flight task past a simulated stale window', () => {
+test('markOpsEscalated keeps an in-flight task active + a duplicate through the second leg', () => {
   __resetOpsCoordination();
   markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' });
-  // Simulate the entry having started >5 min ago (past STALE_MS) by rewinding, then refresh it.
-  // We can only observe via the public API: after a refresh the task is still active/visible.
-  refreshOpsStart('chatA', 'task1');
+  // The escalation resets the per-leg clock; the task stays active/visible so Convo keeps saying
+  // "still on it" and dedupe suppression stays truthful through the second leg.
+  markOpsEscalated('chatA', 'task1');
   assert.equal(getActiveOps('chatA').length, 1);
   assert.equal(getActiveOps('chatA')[0].taskId, 'task1');
-  // It stays a duplicate (dedupe suppression stays truthful through the second leg).
   assert.equal(isDuplicateDelegation('chatA', 'general', 'deep research'), 'in_flight');
 });
 
-test('refreshOpsStart preserves a cancelled entry (never resurrects it)', () => {
+test('markOpsEscalated preserves a cancelled entry (never resurrects it)', () => {
   __resetOpsCoordination();
   markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' }, new AbortController());
   requestOpsCancel('chatA', 'task1');
-  refreshOpsStart('chatA', 'task1'); // must be a no-op on a cancelled entry
+  markOpsEscalated('chatA', 'task1'); // must be a no-op on a cancelled entry
   assert.equal(isOpsCancelled('chatA', 'task1'), true);
   assert.equal(getActiveOps('chatA').length, 0); // still hidden — cancel wins
   assert.equal(isDuplicateDelegation('chatA', 'general', 'deep research'), null); // still re-askable
-});
-
-test('refreshOpsStart is a no-op on a missing entry (never throws)', () => {
-  __resetOpsCoordination();
-  assert.doesNotThrow(() => refreshOpsStart('chatA', 'nope'));
-  assert.equal(getActiveOps('chatA').length, 0);
 });
 
 test('origin is exposed via getActiveOps for scheduled runs; unset stays undefined (back-compat)', () => {
@@ -189,4 +182,64 @@ test('a scheduled entry is cancellable like any other run', () => {
   assert.equal(requestOpsCancel('chatA', 'sched1'), 'signalled');
   assert.equal(cancel.signal.aborted, true);
   assert.equal(getActiveOps('chatA').length, 0);
+});
+
+// ── ETA estimate tests ──────────────────────────────────────────────────────
+
+test('markOpsStart stores an auto-computed estimate on the entry', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'contact_enrich', request: 'who is this number' });
+  const active = getActiveOps('chatA')[0];
+  assert.equal(active.estimatePhrase, 'about a minute');
+  assert.equal(active.estimateMs, 60_000);
+});
+
+test('markOpsStart accepts an explicit estimate and stores it', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'test', estimate: { bucketMs: 999, phrase: 'custom' } });
+  const active = getActiveOps('chatA')[0];
+  assert.equal(active.estimatePhrase, 'custom');
+  assert.equal(active.estimateMs, 999);
+});
+
+test('firstStartedAt is set on markOpsStart and survives markOpsEscalated', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'deep research' });
+  const before = getActiveOps('chatA')[0].firstStartedAt;
+  assert.equal(typeof before, 'number');
+  markOpsEscalated('chatA', 'task1');
+  const after = getActiveOps('chatA')[0];
+  assert.equal(after.firstStartedAt, before);
+  assert.equal(after.escalated, true);
+  assert.equal(after.estimatePhrase, 'a few more minutes');
+});
+
+test('markOpsEscalated is a no-op on cancelled or missing entries', () => {
+  __resetOpsCoordination();
+  assert.doesNotThrow(() => markOpsEscalated('chatA', 'nope'));
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'test' }, new AbortController());
+  requestOpsCancel('chatA', 'task1');
+  markOpsEscalated('chatA', 'task1');
+  assert.equal(isOpsCancelled('chatA', 'task1'), true);
+});
+
+test('getOpsEtaStatus returns a status for an active task', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'something' });
+  const status = getOpsEtaStatus('chatA', 'task1');
+  assert.ok(status);
+  assert.equal(status.state, 'early');
+  assert.equal(typeof status.remainingPhrase, 'string');
+});
+
+test('getOpsEtaStatus returns undefined for a cancelled task', () => {
+  __resetOpsCoordination();
+  markOpsStart('chatA', 'task1', { kind: 'general', request: 'something' }, new AbortController());
+  requestOpsCancel('chatA', 'task1');
+  assert.equal(getOpsEtaStatus('chatA', 'task1'), undefined);
+});
+
+test('getOpsEtaStatus returns undefined for a missing task', () => {
+  __resetOpsCoordination();
+  assert.equal(getOpsEtaStatus('chatA', 'nope'), undefined);
 });

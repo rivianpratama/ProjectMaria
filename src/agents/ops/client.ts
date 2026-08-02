@@ -21,6 +21,16 @@ const EMAIL_MAX_STEPS = Number(process.env.OPS_MAX_STEPS_EMAIL) || 12;
 // Parallel tool calls executed per step; the rest are dropped with a named note so the model can
 // re-request them. Tool calls can each cost a full LLM call of their own (PDF parse, media read).
 const OPS_MAX_TOOL_CALLS_PER_STEP = Number(process.env.OPS_MAX_TOOL_CALLS_PER_STEP) || 6;
+// Run a step's tool calls concurrently (default on). Only ALL-read-only batches parallelize; any
+// mutating tool present forces the whole batch sequential so write ordering + side effects match the
+// model's intent exactly. Set OPS_PARALLEL_TOOLS=false to force the old strictly-sequential loop.
+const OPS_PARALLEL_TOOLS = process.env.OPS_PARALLEL_TOOLS !== 'false';
+// Tools that WRITE (create/ensure deals, persist facts, change deal status, queue reminders, or hit
+// DealMachine write/spend endpoints). Read-only tools (searches, reads, lookups, drafts that never
+// send) are absent — those are the ones safe to fan out.
+const MUTATING_TOOLS = new Set([
+  'extract_contract_facts', 'assemble_party_map', 'update_deal_status', 'schedule_followup', 'dealmachine_request',
+]);
 const EMAIL_STEP_KINDS = new Set<TaskKind>(['contract_intel', 'party_map', 'contact_enrich', 'client_history', 'email_draft', 'general']);
 export function stepsForKind(kind: TaskKind): number {
   return EMAIL_STEP_KINDS.has(kind) ? EMAIL_MAX_STEPS : BASE_MAX_STEPS;
@@ -100,6 +110,73 @@ export function looksLikeToolError(result: string): boolean {
     || /\bhttp [45]\d\d\b/.test(first)
     || first.includes('gmail_not_connected')
     || (/\bdealmachine\b/.test(first) && /(rejected|forbidden|rate limit|request failed|not configured|isn't configured|unauthorized|turned off)/.test(first));
+}
+
+/** The model-visible note a budget-skipped tool leaves so the model knows why it didn't run. */
+export function budgetSkipNote(name: string): string {
+  return `TOOL ${name} SKIPPED: task token budget exhausted — answer from what you have.`;
+}
+
+export interface ToolCallLike { name: string; input: Record<string, unknown>; }
+export interface ToolRunResult {
+  call: ToolCallLike;
+  skipped: boolean;    // budget-skipped: not launched; `result` is the skip note
+  result: string;      // tool output (or the skip note)
+  needsAuth: boolean;
+  durationMs: number;
+}
+export interface ToolBatchDeps {
+  run: (name: string, input: Record<string, unknown>) => Promise<{ result: string; needsAuth?: boolean }>;
+  budgetExceeded: () => boolean;
+  isMutating: (name: string) => boolean;
+  parallel: boolean;
+  onLaunch?: (call: ToolCallLike) => void; // formulations/enumeration/progress bookkeeping — fires in ORIGINAL order, non-skipped calls only
+  now?: () => number;
+}
+
+/**
+ * Execute one step's tool calls and return their results in ORIGINAL call order (so grounding
+ * corpus, debrief ledger, and the model-visible result block are byte-identical to the old
+ * strictly-sequential loop). When `parallel` is on AND every call is read-only, the calls run
+ * concurrently; a batch containing any mutating tool — or a single call, or parallel disabled —
+ * runs sequentially. Budget is checked per call at launch, in order: an exhausted budget skips the
+ * call with a note rather than running it (matching the old mid-loop `budget.exceeded()` guard).
+ * The sequential path stops at the first needs_auth (as the old `return`-on-needsAuth did); the
+ * parallel path is read-only, so the extra reads are harmless and the caller still bails at the
+ * first needs_auth in order.
+ */
+export async function runToolBatch(calls: ToolCallLike[], deps: ToolBatchDeps): Promise<ToolRunResult[]> {
+  const now = deps.now ?? Date.now;
+  const runOne = async (call: ToolCallLike): Promise<ToolRunResult> => {
+    const start = now();
+    const out = await deps.run(call.name, call.input);
+    return { call, skipped: false, result: out.result, needsAuth: !!out.needsAuth, durationMs: now() - start };
+  };
+  const skip = (call: ToolCallLike): ToolRunResult => ({ call, skipped: true, result: budgetSkipNote(call.name), needsAuth: false, durationMs: 0 });
+
+  const anyMutating = calls.some(c => deps.isMutating(c.name));
+  if (deps.parallel && !anyMutating && calls.length > 1) {
+    // All read-only: budget-check + launch bookkeeping in order (synchronous, no interleaving), then
+    // run concurrently. Every call sees the same pre-batch budget state — equivalent to one check.
+    const launched = calls.map(call => {
+      if (deps.budgetExceeded()) return skip(call);
+      deps.onLaunch?.(call);
+      return runOne(call);
+    });
+    return Promise.all(launched);
+  }
+
+  // Sequential: mutating batches, a single call, or parallel disabled. Budget re-checked before each
+  // (tool-internal LLM calls can trip it mid-batch); stop at the first needs_auth like the old loop.
+  const out: ToolRunResult[] = [];
+  for (const call of calls) {
+    if (deps.budgetExceeded()) { out.push(skip(call)); continue; }
+    deps.onLaunch?.(call);
+    const r = await runOne(call);
+    out.push(r);
+    if (r.needsAuth) break;
+  }
+  return out;
 }
 
 export function buildTaskPrompt(task: OpsTask, extras: { mediaAnalysis?: ShortTermEntry[]; now?: number; tz?: string } = {}): string {
@@ -188,11 +265,25 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   const role: LlmRole = task.escalationOf ? 'ops_escalation' : 'ops';
   const tracePrefix = task.escalationOf ? 'ops-esc' : 'ops';
 
+  // Latency accounting for the <60s target. llmMsTotal = summed wall time of the serialized step
+  // LLM calls (the dominant term); toolMsTotal = summed tool execution (previously invisible — the
+  // only signal was the gap between consecutive step traces). Both feed the ops:timing event that
+  // done() records on EVERY exit path, alongside wallMs.
+  let llmMsTotal = 0;
+  let toolMsTotal = 0;
+
   // The debrief accumulates what the run did + why it failed, for the orchestrator's triage /
   // escalation. Assign it into the caller's sink IMMEDIATELY so a withDeadline timeout that abandons
   // this promise still leaves the partial trail readable. `done()` stamps endedAt on every exit.
   const debrief: OpsDebrief = { steps: 0, toolsRun: [], corpus: [], startedAt: Date.now(), endedAt: 0 };
   if (sink) sink.debrief = debrief;
+  // Delegation→kickoff gap on the single app clock: from Convo stamping task.createdAt to this loop
+  // actually starting. The early-kickoff change (index.ts, Ops fired before the paced holding send)
+  // drives this toward ~0; a regression here means the kickoff slipped back behind the send.
+  record({
+    type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+    label: `${tracePrefix}:kickoff`, detail: { gapMs: Date.now() - task.createdAt, kind: task.kind },
+  });
   // Cumulative billed-token budget for THIS task. Registered so callLLM feeds it for EVERY call
   // tagged with this taskId — loop steps and tool-internal calls (PDF extraction, attachment
   // reads, drafting) alike; done() unregisters on every exit path (compare-and-delete, so an
@@ -202,6 +293,11 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   const done = (r: OpsResult): OpsResult => {
     unregisterTaskBudget(task.id, budget);
     debrief.endedAt = Date.now();
+    record({
+      type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+      label: `${tracePrefix}:timing`,
+      detail: { steps: debrief.steps, llmMsTotal, toolMsTotal, wallMs: debrief.endedAt - debrief.startedAt, kind: task.kind },
+    });
     return { ...r, debrief };
   };
 
@@ -327,7 +423,9 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       // showed an abandoned leg billing a full extra step alongside the escalation.
       // Usage lands on `budget` via callLLM's reportTaskUsage (keyed by trace.taskId) — no
       // explicit add here, or loop steps would double-count.
+      const stepLlmStart = Date.now();
       const res = await callLLM({ role, system: loadContext('ops'), tools, messages, enableWebSearch, webSearchMaxUses: OPS_WEB_SEARCH_MAX_USES, signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:step${step}` } });
+      llmMsTotal += Date.now() - stepLlmStart;
 
       // Seed server-side web-search results into the grounding corpus BEFORE any finalize below, so a
       // legitimately web-sourced fact grounds instead of being suppressed (the corpus is otherwise
@@ -380,32 +478,40 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       if (dropped.length) {
         lines.push(`NOTE: only the first ${OPS_MAX_TOOL_CALLS_PER_STEP} tool calls of this step ran; dropped: ${dropped.map(c => c.name).join(', ')}. Re-request any that still matter.`);
       }
-      for (const call of toolCalls) {
-        // Tool-internal LLM calls (PDF parses, attachment reads) bill against this same budget —
-        // stop mid-step once it trips instead of paying for the rest of the batch.
-        if (budget.exceeded()) {
-          lines.push(`TOOL ${call.name} SKIPPED: task token budget exhausted — answer from what you have.`);
-          continue;
-        }
-        if (ENUM_TOOLS.has(call.name)) enumerated = true;
-        if (SEARCH_TOOLS.has(call.name)) searchFormulations.add(normalizeFormulation(call.name, call.input));
-        if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);
-        const outcome = await runOpsTool(call.name, call.input, task);
-        if (outcome.needsAuth) {
+      // Execute the batch (read-only calls fan out concurrently; a mutating tool forces sequential).
+      // Bookkeeping — enumeration/search-formulation latches and the progress signal — fires at
+      // launch in original order; budget is checked per call, tool-internal LLM calls billing against
+      // the same budget. Results come back in original call order, so everything below is unchanged.
+      const results = await runToolBatch(toolCalls, {
+        run: (name, input) => runOpsTool(name, input, task),
+        budgetExceeded: () => budget.exceeded(),
+        isMutating: name => MUTATING_TOOLS.has(name),
+        parallel: OPS_PARALLEL_TOOLS,
+        onLaunch: call => {
+          if (ENUM_TOOLS.has(call.name)) enumerated = true;
+          if (SEARCH_TOOLS.has(call.name)) searchFormulations.add(normalizeFormulation(call.name, call.input));
+          if (PROGRESS_PHRASE_TOOLS.has(call.name) && onProgress) onProgress(call.name);
+        },
+      });
+      for (const r of results) {
+        if (r.skipped) { lines.push(r.result); continue; }  // budget-skipped: model-visible note only
+        toolMsTotal += r.durationMs;
+        if (r.needsAuth) {
           debrief.failure = { cause: 'needs_auth' };
           return done({ taskId: task.id, kind: task.kind, status: 'needs_auth', summary: 'I need access to your Gmail to answer that.' });
         }
-        const entry = `TOOL ${call.name} RESULT:\n${outcome.result}`;
+        const entry = `TOOL ${r.call.name} RESULT:\n${r.result}`;
         // Model-visible copy is capped; the grounding corpus + escalation debrief keep the full
         // text (each applies its own cap where it's consumed).
         lines.push(capToolEntry(entry));
         toolCorpus.push(entry);
         debrief.corpus.push(entry);
         debrief.toolsRun.push({
-          name: call.name,
-          argsSummary: summarizeArgs(call.input),
-          ok: !looksLikeToolError(outcome.result),
-          resultPreview: outcome.result.slice(0, 120),
+          name: r.call.name,
+          argsSummary: summarizeArgs(r.call.input),
+          ok: !looksLikeToolError(r.result),
+          resultPreview: r.result.slice(0, 120),
+          durationMs: r.durationMs,
         });
       }
       messages.push({
@@ -423,7 +529,9 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       }
     }
     // Ran out of steps, ask for a best-effort summary with no tools.
+    const finalLlmStart = Date.now();
     const final = await callLLM({ role, system: loadContext('ops'), messages: [...messages, { role: 'user', content: 'Write your best ANSWER/SOURCE/FLAGS summary now from what you have.' }], signal, trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: `${tracePrefix}:final` } });
+    llmMsTotal += Date.now() - finalLlmStart;
     return await finalize(final.text);
   } catch (err) {
     // An aborted in-flight call is the timeout/cancel path, not a provider failure — triage must

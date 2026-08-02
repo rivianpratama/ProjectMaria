@@ -359,7 +359,8 @@ export async function groundOrDowngrade(
   summary: string,
   corpus: string,
   softGround: string,
-  opts: { enforce: boolean; useLayer2?: boolean; label?: string },
+  // `rescue` is an internal test seam (defaults to the real Layer-2 classify); production never sets it.
+  opts: { enforce: boolean; useLayer2?: boolean; label?: string; rescue?: typeof rescueWithClassify },
 ): Promise<GroundResult> {
   const trimmed = (summary ?? '').trim();
   const lower = trimmed.toLowerCase();
@@ -385,20 +386,26 @@ export async function groundOrDowngrade(
 
   if (!report.ungrounded.length) return { summary, downgraded: false, report };
 
+  // Non-enforced kinds (web-search / general / dealmachine) NEVER suppress: their facts can come from
+  // server-side web results the corpus can't include, so this path only flags. The Layer-2 rescue
+  // classify is a blocking LLM round trip whose ONLY effect is to shrink the ungrounded list we
+  // log-and-drop here — pure latency with zero effect on the outcome. Skip it and flag the Layer-1
+  // misses directly. (Enforced kinds fall through to the rescue + suppress below.)
+  if (!opts.enforce) {
+    console.warn(`[fidelity]${opts.label ? ` ${opts.label}` : ''} ungrounded (non-enforced kind — logged, not suppressed): ${report.ungrounded.map(f => `${f.family}:${f.raw}`).join(', ')}`);
+    return { summary, downgraded: false, report };
+  }
+
   // Layer 2 rescue for the enforced misses (paraphrase/relative-date/format Layer 1 couldn't parse).
   let stillUngrounded = report.ungrounded;
   if (opts.useLayer2 !== false && process.env.FIDELITY_LAYER2 !== 'off') {
-    const supported = await rescueWithClassify(report.ungrounded, corpus);
+    const supported = await (opts.rescue ?? rescueWithClassify)(report.ungrounded, corpus);
     stillUngrounded = report.ungrounded.filter(f => !supported.has(f.norm));
   }
 
   if (!stillUngrounded.length) return { summary, downgraded: false, report: { ...report, ok: true, ungrounded: [] } };
 
   console.warn(`[fidelity]${opts.label ? ` ${opts.label}` : ''} SUPPRESSED — ungrounded facts: ${stillUngrounded.map(f => `${f.family}:${f.raw}`).join(', ')}`);
-  if (!opts.enforce) {
-    // Web-search kind: the corpus can't include server-side results, so don't suppress — just flag.
-    return { summary, downgraded: false, report: { ...report, ungrounded: stillUngrounded } };
-  }
   const reason = stillUngrounded.map(f => `${f.family} "${f.raw}"`).join(', ');
   return {
     summary: `NO RESULT: an internal check couldn't confirm ${reason} against the sources found, so this answer was withheld rather than risk stating something wrong.`,

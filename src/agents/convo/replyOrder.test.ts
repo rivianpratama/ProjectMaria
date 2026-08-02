@@ -264,9 +264,12 @@ test('double-cancel: second call finds nothing running (idempotent, honest)', ()
 
 // ── renderActiveOps ──────────────────────────────────────────────────────────
 
-const active = (o: Partial<ActiveOps> & { request: string }): ActiveOps => ({
-  taskId: 't', kind: 'general', startedAt: Date.now(), ...o,
-});
+const active = (o: Partial<ActiveOps> & { request: string }): ActiveOps => {
+  // firstStartedAt defaults to whatever startedAt the case sets (a non-escalated run has them equal),
+  // so the "started ~Nm ago" label — which reads firstStartedAt — matches the case's intent.
+  const startedAt = o.startedAt ?? Date.now();
+  return { taskId: 't', kind: 'general', startedAt, firstStartedAt: startedAt, ...o };
+};
 
 test('empty list renders nothing', () => {
   assert.equal(renderActiveOps([]), '');
@@ -307,4 +310,45 @@ test('a mixed list renders both framings', () => {
   assert.match(out, /"comps on 412 Maple"/);
   assert.match(out, /a scheduled check they set up earlier/); // scheduled block present
   assert.match(out, /"nightly deadline sweep"/);
+});
+
+test('the status line surfaces the ETA promise + remaining pace while early', () => {
+  const out = renderActiveOps([active({
+    request: 'pull comps for 41 Oak', startedAt: Date.now() - 30_000, firstStartedAt: Date.now() - 30_000,
+    estimateMs: 120_000, estimatePhrase: 'a couple of minutes',
+  })]);
+  assert.match(out, /you said it'd take a couple of minutes/);
+  assert.match(out, /to go\)/);
+});
+
+test('the status line owns an overrun ("running past that") once elapsed exceeds the estimate', () => {
+  const out = renderActiveOps([active({
+    request: 'scan the whole inbox', startedAt: Date.now() - 200_000, firstStartedAt: Date.now() - 200_000,
+    estimateMs: 120_000, estimatePhrase: 'a couple of minutes',
+  })]);
+  assert.match(out, /running past that/);
+});
+
+test('an entry with no estimate renders no ETA pace clause (back-compat)', () => {
+  const out = renderActiveOps([active({ request: 'do the thing', lastMilestone: 'search_deal_emails' })]);
+  assert.ok(!out.includes("you said it'd take"));
+});
+
+test('a scheduled run never claims "you said it\'d take X" — the user got no ack to anchor against', () => {
+  const out = renderActiveOps([active({
+    request: 'weekly Maplewood sweep', origin: 'scheduled',
+    startedAt: Date.now() - 30_000, firstStartedAt: Date.now() - 30_000,
+    estimateMs: 120_000, estimatePhrase: 'a couple of minutes',
+  })]);
+  assert.match(out, /a scheduled check they set up earlier/);
+  assert.ok(!out.includes("you said it'd take")); // no promised-time attribution for an autonomous run
+});
+
+test('a media_read (silent MM lane) carries no ETA-pace clause even with a stored estimate', () => {
+  const out = renderActiveOps([active({
+    request: 'read the contract photo', kind: 'media_read',
+    startedAt: Date.now() - 15_000, firstStartedAt: Date.now() - 15_000,
+    estimateMs: 120_000, estimatePhrase: 'a couple of minutes',
+  })]);
+  assert.ok(!out.includes("you said it'd take")); // MM never voices a time promise
 });

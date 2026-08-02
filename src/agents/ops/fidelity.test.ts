@@ -184,6 +184,38 @@ test('a fabricated phone in the ANSWER section still suppresses (scoping did not
   assert.ok(g.summary.startsWith('NO RESULT:'));
 });
 
+// ── Layer-2 gating (latency): a non-enforced kind must not pay the rescue-classify LLM round trip ──
+// Uses the internal `rescue` spy seam (production never passes it). The fabricated-phone summary is a
+// hard Layer-1 miss, so without gating the rescue WOULD fire.
+const UNGROUNDED_SUMMARY = 'ANSWER: call him at (512) 555-0000.\nSOURCE: Gmail\nFLAGS: none';
+const PHONE_CORPUS = 'TOOL search_deal_emails RESULT:\nTom Reynolds | (512) 555-7788';
+
+test('LATENCY: a non-enforced kind SKIPS the Layer-2 rescue entirely (never suppresses)', async () => {
+  let called = 0;
+  const rescue = async () => { called++; return new Set<string>(); };
+  const g = await groundOrDowngrade(UNGROUNDED_SUMMARY, PHONE_CORPUS, '', { enforce: false, rescue });
+  assert.equal(called, 0, 'rescue classify ran on a non-enforced kind — the wasted LLM round trip');
+  assert.equal(g.downgraded, false, 'non-enforced kinds never suppress');
+  assert.equal(g.summary, UNGROUNDED_SUMMARY, 'the summary passes through unchanged');
+  assert.ok(g.report.ungrounded.length > 0, 'the Layer-1 miss is still surfaced for telemetry');
+});
+
+test('an ENFORCED kind still runs the Layer-2 rescue (and suppresses when it returns nothing)', async () => {
+  let called = 0;
+  const rescue = async () => { called++; return new Set<string>(); };
+  const g = await groundOrDowngrade(UNGROUNDED_SUMMARY, PHONE_CORPUS, '', { enforce: true, rescue });
+  assert.equal(called, 1, 'the rescue must run for enforced kinds');
+  assert.equal(g.downgraded, true);
+  assert.ok(g.summary.startsWith('NO RESULT:'));
+});
+
+test('an ENFORCED kind whose Layer-2 rescue supports the fact is NOT suppressed', async () => {
+  const rescue = async (ungrounded: { norm: string }[]) => new Set(ungrounded.map(f => f.norm));
+  const g = await groundOrDowngrade(UNGROUNDED_SUMMARY, PHONE_CORPUS, '', { enforce: true, rescue });
+  assert.equal(g.downgraded, false, 'a rescued fact must not be suppressed');
+  assert.equal(g.summary, UNGROUNDED_SUMMARY);
+});
+
 test('THE EARNEST-TOTAL FIX: a total QUOTED from the sweep grounds; a recomputed different sum does not', () => {
   // The whole point of rendering the computed TOTAL into tool output: a cross-deal sum never appears
   // in any single tool result, so a model that adds it up itself is ungroundable and suppressed.

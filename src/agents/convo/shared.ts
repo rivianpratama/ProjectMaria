@@ -17,7 +17,8 @@ import { validateDirective } from '../../memory/preferences.js';
 import { FACT_KEYS } from '../../memory/mediumTerm.js';
 import { updateDossier, PENDING_CLARIFICATION_TTL_MS } from '../../memory/dossier.js';
 import { isGroupHandle } from '../../memory/identity.js';
-import { isDuplicateDelegation, getActiveOps, hasInFlightRequest, requestOpsCancel, type ActiveOps } from '../../state/opsCoordination.js';
+import { isDuplicateDelegation, getActiveOps, hasInFlightRequest, requestOpsCancel, normalizeRequest, type ActiveOps } from '../../state/opsCoordination.js';
+import { estimateOpsEta, etaStatus, CROSS_DEAL_RE } from '../etaEstimate.js';
 import { needsGrounding, salvageHoldingText } from '../routingGate.js';
 import { addMessage, setUserName, addUserFact, UserProfile, StoredMessage } from '../../state/conversation.js';
 import { redactInternalTools } from '../guardrails.js';
@@ -28,7 +29,7 @@ import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
 import { record } from '../../diagnostics/trace.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
-import { voiceInstant } from '../fallfirm/voiceInstant.js';
+import { voiceInstant, type VoiceInstantEta } from '../fallfirm/voiceInstant.js';
 import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmRequest, LlmResult, LlmMessage, LlmToolDef } from '../../llm/types.js';
@@ -365,11 +366,24 @@ function elapsedLabel(startedAt: number): string {
   return secs < 60 ? `~${secs}s` : `~${Math.round(secs / 60)}m`;
 }
 
-/** One status line per in-flight run: the ask, how long it's been going, and — when Ops has
- *  signalled a milestone — what it's doing right now (mapped from the tool to user-meaning). */
+/** One status line per in-flight run: the ask, how long it's been going, ETA pace, and — when Ops
+ *  has signalled a milestone — what it's doing right now (mapped from the tool to user-meaning). */
 function opsStatusLine(o: ActiveOps): string {
   const phrase = o.lastMilestone ? MILESTONE_PHRASES[o.lastMilestone] : undefined;
-  return `- "${o.request}" — started ${elapsedLabel(o.startedAt)} ago${phrase ? `, right now: ${phrase}` : ''}`;
+  let etaPace = '';
+  // The "you said it'd take X" attribution only holds for an Ops run the user actually got a
+  // time-promise ack for. A scheduled/autonomous run never voiced one, and the media_read (MM) lane
+  // is silent with no time promise at all — so neither gets an ETA-pace clause. Elapsed rides
+  // firstStartedAt (total, survives an escalation) so it stays consistent with the pace clause —
+  // never "started ~30s ago (running past that)" after startedAt was reset for the second leg.
+  if (o.origin !== 'scheduled' && o.kind !== 'media_read' && o.estimateMs != null && o.estimatePhrase) {
+    const elapsed = Date.now() - o.firstStartedAt;
+    const s = etaStatus({ bucketMs: o.estimateMs, phrase: o.estimatePhrase }, elapsed);
+    if (s.state === 'early' && s.remainingPhrase) etaPace = `, you said it'd take ${o.estimatePhrase} (about ${s.remainingPhrase} to go)`;
+    else if (s.state === 'closing') etaPace = `, you said it'd take ${o.estimatePhrase} (should be close now)`;
+    else if (s.state === 'overrun') etaPace = `, you said it'd take ${o.estimatePhrase} (running past that)`;
+  }
+  return `- "${o.request}" — started ${elapsedLabel(o.firstStartedAt)} ago${phrase ? `, right now: ${phrase}` : ''}${etaPace}`;
 }
 
 // Exported for unit tests (same pattern as renderReplyOrder).
@@ -382,7 +396,7 @@ export function renderActiveOps(activeOps: ActiveOps[]): string {
     blocks.push(`You're mid-research and they haven't heard back yet:\n${requested.map(opsStatusLine).join('\n')}`);
   }
   blocks.push('If their new message is just an ack ("ok"/"thanks"/"cool"/"sounds good") or asks about THAT same thing: do NOT delegate_to_ops again, and do NOT repeat a holding line like "pulling that up". Check the thread and the timestamps first — if the answer already landed in a recent bubble of yours, their ack is just closing the loop: close it warmly (a tiny ack or a reaction) and say nothing about still working. Only if the result genuinely has NOT gone out yet does one short "still on it" beat fit. Either way, only delegate if they\'ve clearly asked for something genuinely different.');
-  blocks.push('If they ask how it\'s going, answer from the status above in your own words — one short bubble naming what it\'s doing and roughly how long it\'s been ("still digging through the emails, couple minutes in") — never invent progress beyond what the status shows.');
+  blocks.push('If they ask how it\'s going, answer from the status above in your own words — one short bubble naming what it\'s doing and roughly how long it\'s been ("still digging through the emails, couple minutes in"). When the status shows time left, you may pass it on loosely; when it shows "running past that", own it lightly ("taking longer than i thought") — never invent a fresh number, never a countdown, never invent progress beyond what the status shows.');
   if (scheduled.length) {
     blocks.push(`Also running right now — a scheduled check they set up earlier (they did NOT just ask for this):\n${scheduled.map(opsStatusLine).join('\n')}\nDon't say "still on it" as if you're answering them. But if their new message asks about that same thing, do NOT delegate_to_ops for it — tell them you're actually pulling exactly that right now and it'll reach them in a moment. cancel_research stops this run; if they want the recurring check itself gone, that's cancel_automation.`);
   }
@@ -784,6 +798,11 @@ export async function processConvoResult(args: {
   // already running / just answered, so we skipped building the task. Used as a last-resort
   // fallback so the turn is never silent if the model also wrote no text.
   let suppressedDuplicate = false;
+  // The DISTILLED request + kind of a suppressed duplicate (the in-flight task's stored request is
+  // distilled, not the raw incoming text) — so the still_on_it fallback can match the exact running
+  // task for its ETA instead of guessing from raw nudge text. media_read carries no ETA.
+  let suppressedRequest: string | null = null;
+  let suppressedKind: string | null = null;
   // Tool OUTCOMES appended after the model's text (an automations list, or a correction note when a
   // schedule/cancel/directive couldn't be carried out) — the model couldn't foresee these (it's
   // single-shot), so Fallfirm voices each in Maria's tone at assembly time.
@@ -907,7 +926,7 @@ export async function processConvoResult(args: {
       // full deal set (list_all_deals / a pipeline_* sweep) instead of one email search — the fix for
       // "asked about all my deals, only heard about 123 Main".
       if ((opsKind === 'pipeline_view' || opsKind === 'general')
-        && /\b(all|across|every|each|which deals|my deals|listings|buyer[- ]side|portfolio|anything (?:due|closing|open))\b/i.test(opsRequest)) {
+        && CROSS_DEAL_RE.test(opsRequest)) {
         const enumerate = 'This is a CROSS-DEAL question: enumerate the full set of deals first (list_all_deals, or the matching pipeline_* sweep) and confirm you covered every one before answering. Never answer a portfolio question from a single email search. For a cross-deal MONEY question (earnest, prices, closing dates), pipeline_financial_summary does the whole sweep in one call — per-deal figures plus a computed TOTAL; quote its TOTAL line verbatim rather than computing a sum yourself.';
         metaPrompt = metaPrompt ? `${enumerate}\n\n${metaPrompt}` : enumerate;
       }
@@ -946,6 +965,8 @@ export async function processConvoResult(args: {
         const dup = isDuplicateDelegation(chatId, opsKind, opsRequest);
         if (dup === 'in_flight') {
           suppressedDuplicate = true;
+          suppressedRequest = opsRequest;
+          suppressedKind = opsKind;
           console.log(`[convo] suppressing duplicate delegation (${opsKind}) — already in flight`);
         }
       }
@@ -992,6 +1013,8 @@ export async function processConvoResult(args: {
       // Same in-flight dedup as Ops: don't open the same file twice while a read is already running.
       if (isDuplicateDelegation(chatId, 'media_read', mmRequest) === 'in_flight') {
         suppressedDuplicate = true;
+        suppressedRequest = mmRequest;
+        suppressedKind = 'media_read';
         console.log('[convo] suppressing duplicate delegate_to_mm — already in flight');
         continue;
       }
@@ -1164,14 +1187,35 @@ export async function processConvoResult(args: {
   // progress voice: it reads the recent thread so the line blends in and doesn't repeat, with the
   // fallfirm/floor.ts pools as the zero-latency fallback if its call fails. This sits on the live reply
   // path but is the rare branch — the model normally writes its own holding line and this is skipped.
-  if (!textResponse && delegatedTask) textResponse = await voiceInstant({ kind: 'holding', taskKind: delegatedTask.kind, request: delegatedTask.request, addressHint: delegatedTask.addressHint, dealHint: delegatedTask.dealHint }, chatId, handle ?? '');
+  if (!textResponse && delegatedTask) {
+    // MM (media_read) is the silent, seconds-fast lane — its holding beat carries NO time promise
+    // (the ETA machinery is Ops-only, matching floorFor/holdingFloor('media_read') and the
+    // delegate_to_mm tool doc). Only an Ops delegation gets an estimate here.
+    const holdingEta = delegatedTask.kind === 'media_read'
+      ? undefined
+      : estimateOpsEta({ kind: delegatedTask.kind, request: delegatedTask.request, forceGrounding: delegatedTask.forceGrounding });
+    textResponse = await voiceInstant({ kind: 'holding', taskKind: delegatedTask.kind, request: delegatedTask.request, addressHint: delegatedTask.addressHint, dealHint: delegatedTask.dealHint, eta: holdingEta ? { phrase: holdingEta.phrase, state: 'fresh' } : undefined }, chatId, handle ?? '');
+  }
   if (!textResponse && suppressedDuplicate) {
-    const line = await voiceInstant({ kind: 'still_on_it', request: textToSend }, chatId, handle ?? '');
+    const active = getActiveOps(chatId);
+    // Match the suppressed nudge to its in-flight task by the DISTILLED request+kind captured at
+    // suppression (the stored request is distilled, not the raw incoming text, so matching on
+    // textToSend would usually miss); fall back to the only/first run. media_read carries no ETA.
+    const sk = suppressedKind, sr = suppressedRequest;
+    const match = (sk && sr
+      ? active.find(o => normalizeRequest(o.kind, o.request) === normalizeRequest(sk, sr))
+      : undefined) ?? active[0];
+    let soiEta: VoiceInstantEta | undefined;
+    if (match && match.kind !== 'media_read' && match.estimateMs != null) {
+      const s = etaStatus({ bucketMs: match.estimateMs, phrase: match.estimatePhrase ?? '' }, Date.now() - match.firstStartedAt);
+      soiEta = { phrase: s.phrase, state: s.state, remainingPhrase: s.remainingPhrase };
+    }
+    const line = await voiceInstant({ kind: 'still_on_it', request: textToSend, eta: soiEta }, chatId, handle ?? '');
     // This reassurance can race the real answer: voiceInstant is a model call, and the in-flight task
     // it reassures about can settle while it runs (markOpsDone fires only AFTER the answer is sent).
     // If nothing is in flight anymore, the answer is already on their screen — a late "still on it"
     // would land AFTER it and read as a contradiction. Silence is the right reply to their nudge then.
-    if (getActiveOps(chatId).length) textResponse = line;
+    if (active.length) textResponse = line;
     else console.log('[convo] dropped a stale still_on_it — the in-flight task answered while it was being voiced');
   }
   if (!textResponse && gmailConsentUrl) textResponse = await voiceInstant({ kind: 'gmail_connect', request: textToSend }, chatId, handle ?? '');

@@ -118,6 +118,7 @@ export interface OpsToolRun {
   argsSummary: string;   // JSON.stringify(input), capped ~200 chars
   ok: boolean;           // false when the result read error-shaped (looksLikeToolError)
   resultPreview: string; // first ~120 chars of the tool output
+  durationMs?: number;   // wall time of this tool call (latency instrumentation; optional for older rows)
 }
 
 /**

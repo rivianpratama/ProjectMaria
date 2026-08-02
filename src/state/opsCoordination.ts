@@ -11,17 +11,22 @@
 // Keyed by chatId then taskId so concurrent DISTINCT tasks coexist and each clears only its own
 // marker (no first-finisher-clears-everyone bug).
 import type { TaskKind } from '../agents/types.js';
+import { estimateOpsEta, extendForEscalation, etaStatus, type EtaEstimate, type EtaStatus } from '../agents/etaEstimate.js';
 
 interface InFlightEntry {
   kind: TaskKind;
   request: string;
   normKey: string;
   startedAt: number; // epoch ms (app clock — only ever compared to Date.now())
+  firstStartedAt: number;  // epoch ms, set once, never reset — true elapsed survives escalation
   origin?: 'scheduled';     // set for Autonome-scheduled runs; user-delegated runs leave it unset
   lastMilestone?: string;   // most recent user-noticeable tool the run started (raw onProgress key)
   milestoneAt?: number;     // epoch ms that milestone landed — lets Convo say what's happening NOW
   cancel?: AbortController; // aborts the running task's step loop (best-effort, token-saving)
   cancelled?: boolean;      // the load-bearing flag: the orchestrator suppresses delivery on it
+  estimateMs?: number;
+  estimatePhrase?: string;
+  escalated?: boolean;
 }
 
 const inFlight = new Map<string, Map<string, InFlightEntry>>();   // chatId -> taskId -> entry
@@ -42,11 +47,12 @@ export function normalizeRequest(kind: string, request: string): string {
 /** Record that an Ops task just started for a chat. Call SYNCHRONOUSLY before `void runOps...`.
  *  Pass the task's AbortController so a user cancel can reach the running loop.
  *  `origin: 'scheduled'` marks an Autonome background run (framed differently in Convo's prompt). */
-export function markOpsStart(chatId: string, taskId: string, info: { kind: TaskKind; request: string; origin?: 'scheduled' }, cancel?: AbortController): void {
+export function markOpsStart(chatId: string, taskId: string, info: { kind: TaskKind; request: string; origin?: 'scheduled'; estimate?: EtaEstimate }, cancel?: AbortController): void {
   const normKey = normalizeRequest(info.kind, info.request);
   const now = Date.now();
+  const est = info.estimate ?? estimateOpsEta({ kind: info.kind, request: info.request });
   const byTask = inFlight.get(chatId) ?? new Map<string, InFlightEntry>();
-  byTask.set(taskId, { kind: info.kind, request: info.request, normKey, startedAt: now, origin: info.origin, cancel });
+  byTask.set(taskId, { kind: info.kind, request: info.request, normKey, startedAt: now, firstStartedAt: now, origin: info.origin, cancel, estimateMs: est.bucketMs, estimatePhrase: est.phrase });
   inFlight.set(chatId, byTask);
   const ring = recentlyDelegated.get(chatId) ?? new Map<string, number>();
   ring.set(normKey, now);
@@ -76,16 +82,36 @@ export function isOpsCancelled(chatId: string, taskId: string): boolean {
 }
 
 /**
- * Extend an in-flight task's freshness window. An Ops escalation runs a SECOND leg, pushing total
- * wall time past STALE_MS (5 min) — after which getActiveOps + isDuplicateDelegation would silently
- * drop the task, so Convo would stop saying "still on it" and a duplicate re-ask could run mid-look.
- * Resetting startedAt at the escalation's start restores the per-leg `timeout < STALE_MS` invariant.
- * In-place, and MUST preserve `cancelled` — this is NOT markOpsStart, which would resurrect a
- * cancelled entry and re-arm its dedupe key. No-op if the entry is already gone.
+ * Mark an in-flight task as escalated. An Ops escalation runs a SECOND leg, pushing total wall time
+ * past STALE_MS (5 min) — after which getActiveOps + isDuplicateDelegation would silently drop the
+ * task, so Convo would stop saying "still on it" and a duplicate re-ask could run mid-look. Resetting
+ * the per-leg startedAt at the escalation's start restores the `timeout < STALE_MS` invariant (while
+ * firstStartedAt stays put so true elapsed survives). Also extends the ETA via extendForEscalation
+ * and flags `escalated`. In-place, and MUST preserve `cancelled` — this is NOT markOpsStart, which
+ * would resurrect a cancelled entry and re-arm its dedupe key. No-op if the entry is already gone.
  */
-export function refreshOpsStart(chatId: string, taskId: string): void {
+export function markOpsEscalated(chatId: string, taskId: string): void {
   const entry = inFlight.get(chatId)?.get(taskId);
-  if (entry && !entry.cancelled) entry.startedAt = Date.now();
+  if (!entry || entry.cancelled) return;
+  entry.startedAt = Date.now();
+  entry.escalated = true;
+  const ext = extendForEscalation(entry.estimateMs != null ? { bucketMs: entry.estimateMs, phrase: entry.estimatePhrase ?? '' } : undefined);
+  entry.estimateMs = ext.bucketMs;
+  entry.estimatePhrase = ext.phrase;
+}
+
+/**
+ * Compute the current ETA status for an in-flight task (elapsed from firstStartedAt so escalation
+ * doesn't reset the clock). Returns undefined for cancelled, stale, or missing entries.
+ */
+export function getOpsEtaStatus(chatId: string, taskId: string): EtaStatus | undefined {
+  const entry = inFlight.get(chatId)?.get(taskId);
+  if (!entry || entry.cancelled) return undefined;
+  const now = Date.now();
+  if (now - entry.startedAt >= STALE_MS) return undefined;
+  if (entry.estimateMs == null) return undefined;
+  const elapsed = now - entry.firstStartedAt;
+  return etaStatus({ bucketMs: entry.estimateMs, phrase: entry.estimatePhrase ?? '' }, elapsed);
 }
 
 /**
@@ -95,7 +121,7 @@ export function refreshOpsStart(chatId: string, taskId: string): void {
  * Unlike the texted progress pings (throttled to 1/run so the user isn't spammed), EVERY milestone
  * updates the registry — the throttle is about the mouth, not about what Convo is allowed to know.
  * In-place; no-op if the entry is gone or cancelled (a timed-out abandoned leg's late milestones
- * must never resurrect or mutate a cleared/cancelled entry — mirrors refreshOpsStart's discipline).
+ * must never resurrect or mutate a cleared/cancelled entry — mirrors markOpsEscalated's discipline).
  */
 export function noteOpsProgress(chatId: string, taskId: string, milestoneKey: string): void {
   const entry = inFlight.get(chatId)?.get(taskId);
@@ -118,9 +144,13 @@ export interface ActiveOps {
   kind: TaskKind;
   request: string;
   startedAt: number;
+  firstStartedAt: number;
   origin?: 'scheduled';
   lastMilestone?: string;
   milestoneAt?: number;
+  estimateMs?: number;
+  estimatePhrase?: string;
+  escalated?: boolean;
 }
 
 /** Snapshot of research currently running for this chat (stale and cancelled entries filtered out —
@@ -131,7 +161,7 @@ export function getActiveOps(chatId: string): ActiveOps[] {
   const now = Date.now();
   return [...byTask.entries()]
     .filter(([, e]) => now - e.startedAt < STALE_MS && !e.cancelled)
-    .map(([taskId, e]) => ({ taskId, kind: e.kind, request: e.request, startedAt: e.startedAt, origin: e.origin, lastMilestone: e.lastMilestone, milestoneAt: e.milestoneAt }));
+    .map(([taskId, e]) => ({ taskId, kind: e.kind, request: e.request, startedAt: e.startedAt, firstStartedAt: e.firstStartedAt, origin: e.origin, lastMilestone: e.lastMilestone, milestoneAt: e.milestoneAt, estimateMs: e.estimateMs, estimatePhrase: e.estimatePhrase, escalated: e.escalated }));
 }
 
 /**
