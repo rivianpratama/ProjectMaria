@@ -1,9 +1,9 @@
 // Cross-deal pipeline reads (inventory bucket 5). Pure DB reads scoped by agent.
 import { findDealsByAgent } from '../db/repositories/deals.js';
 import { getDeadlinesForDeal, sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
-import { getContractFactsForDeals, type ContractFactsRecord } from '../db/repositories/contractFacts.js';
+import { getContractFactsForDeal, getContractFactsForDeals, type ContractFactsRecord } from '../db/repositories/contractFacts.js';
 import { resolveDeal } from './resolveDeal.js';
-import type { Deal, Deadline, DeadlineWithDeal } from '../db/types.js';
+import type { Deal, Deadline, DeadlineKind, DeadlineWithDeal } from '../db/types.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ACTIVE: Deal['status'][] = ['active', 'under_contract', 'pending'];
@@ -226,4 +226,92 @@ export async function weeklySanityCheck(agentHandle: string): Promise<SanityChec
     stalledDeals(agentHandle),
   ]);
   return { upcoming, closings, stalled };
+}
+
+// ── Per-deal critical-date ledger (deal_date_ledger) ──────────────────────────────────────────
+// The COMPLETE date spine for ONE deal: every deadline row (open AND completed) reconciled against
+// the operative contract-document date for the same milestone. A MISMATCH means the tracked deadline
+// (what reminders fire on) disagrees with the newest contract document — the classic silent failure
+// where an addendum moved a date and the calendar never caught up. Also surfaces contract dates that
+// have NO tracked deadline at all: a date the file states but nothing is reminding the agent about.
+// Distinct from dealStatus (open-only, no contract reconciliation) and get_deal_facts (raw JSON dump).
+
+/** Deadline kinds whose date has a direct counterpart field in extracted contract_facts. Only these
+ *  four are reconciled; possession is frequently a phrase ("at closing"), and earnest_money/option/
+ *  title_review/etc. have no single contract-date field, so they list without a contract comparison. */
+const KIND_FACT_KEY: Partial<Record<DeadlineKind, string>> = {
+  inspection: 'inspection_deadline',
+  financing: 'financing_contingency_expiry',
+  appraisal: 'appraisal_deadline',
+  closing: 'closing_date',
+};
+
+const isDateLike = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v);
+
+export interface LedgerRow {
+  kind: DeadlineKind;
+  dueAt: string;
+  completed: boolean;
+  label: string | null;
+  source: string | null;
+  contractDate: string | null; // operative contract-document date for this milestone, if the file states one
+  mismatch: boolean;           // the tracked deadline's date disagrees with the contract document
+}
+
+export interface UntrackedContractDate {
+  kind: DeadlineKind;
+  factKey: string;
+  date: string;
+}
+
+export interface DealLedgerView {
+  status: 'found' | 'ambiguous' | 'none';
+  deal?: Deal;
+  candidates?: Deal[];
+  rows?: LedgerRow[];
+  untracked?: UntrackedContractDate[]; // contract dates with no deadline row tracking them
+  operativeClosing?: string | null;    // operative closing date from the newest contract document
+}
+
+/** Reconcile a deal's tracked deadlines against the dates in its extracted contract documents. */
+export async function dealDateLedger(agentHandle: string, dealRef: string): Promise<DealLedgerView> {
+  const res = await resolveDeal(agentHandle, dealRef);
+  if (res.status !== 'found' || !res.deal) return { status: res.status, candidates: res.candidates };
+
+  const [deadlines, facts] = await Promise.all([
+    getDeadlinesForDeal(res.deal.id),
+    getContractFactsForDeal(res.deal.id),
+  ]);
+  // operativeFactValue expects newest-extraction-first; the single-deal read isn't ordered, so sort.
+  const recs = [...facts].sort((a, b) => b.extractedAt - a.extractedAt);
+  const factDate = (key: string): string | null => {
+    const v = operativeFactValue(recs, key).value;
+    return isDateLike(v) ? v.slice(0, 10) : null;
+  };
+
+  const rows: LedgerRow[] = deadlines.map(d => {
+    const key = KIND_FACT_KEY[d.kind];
+    const contractDate = key ? factDate(key) : null;
+    return {
+      kind: d.kind,
+      dueAt: d.dueAt,
+      completed: d.completed,
+      label: d.label,
+      source: d.source,
+      contractDate,
+      mismatch: contractDate != null && contractDate !== d.dueAt.slice(0, 10),
+    };
+  });
+
+  // Contract dates the file states but no deadline row tracks — a milestone the agent would otherwise
+  // only rediscover by re-reading the contract (nothing is reminding them about it).
+  const trackedKinds = new Set(deadlines.map(d => d.kind));
+  const untracked: UntrackedContractDate[] = [];
+  for (const [kind, key] of Object.entries(KIND_FACT_KEY) as Array<[DeadlineKind, string]>) {
+    if (trackedKinds.has(kind)) continue;
+    const dt = factDate(key);
+    if (dt) untracked.push({ kind, factKey: key, date: dt });
+  }
+
+  return { status: 'found', deal: res.deal, rows, untracked, operativeClosing: factDate('closing_date') };
 }

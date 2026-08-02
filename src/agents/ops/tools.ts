@@ -21,16 +21,16 @@ import { draftEmail, DraftType } from '../../services/drafting.js';
 import { identifyInbound, findEmailForPerson } from '../../contacts/enrich.js';
 import { GmailReauthRequired } from '../../oauth/google.js';
 import { resolveDeal, resolveOrCreateDeal, resolveDealForWrite } from '../../pipeline/resolveDeal.js';
-import { createAutomation, deriveDedupeKey } from '../../db/repositories/automations.js';
+import { createAutomation, deriveDedupeKey, listAutomations, listFailedAutomations } from '../../db/repositories/automations.js';
 import { isValidCron } from '../../pipeline/cron.js';
 import { getContractFactsForDeal } from '../../db/repositories/contractFacts.js';
 import {
   deadlineSweep, closingThisWeek, openContingencies, dealStatus, stalledDeals, weeklySanityCheck, listDeals,
-  financialSummary, type FinancialSummary,
+  financialSummary, dealDateLedger, type FinancialSummary, type DealLedgerView,
 } from '../../pipeline/queries.js';
 import { describeDateVsToday, describeAgeDays, overdueDays } from '../../pipeline/dateAge.js';
 import { updateDealStatus } from '../../db/repositories/deals.js';
-import type { DealStatus } from '../../db/types.js';
+import type { DealStatus, Automation } from '../../db/types.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
   lookup_property: {
@@ -206,6 +206,21 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
     description: 'List deals with no email activity for over N days (default 7).',
     inputSchema: { type: 'object', properties: { idle_days: { type: 'number' } } },
   },
+  deal_date_ledger: {
+    name: 'deal_date_ledger',
+    description: "One deal's COMPLETE critical-date ledger: every tracked deadline (open AND completed) with days-until, each reconciled against the matching date in the extracted contract documents. Flags a MISMATCH where the tracked reminder date disagrees with the newest contract doc (a moved/amended date the calendar never caught up to), and separately lists contract dates that have NO tracked deadline at all. USE THIS for \"what are all the dates on <deal>\", a deadline audit, or to catch a stale/re-moved date — it sees more than pipeline_deal_status (open deadlines only, no contract cross-check). Read-only; dates only, never a value. Provide the deal reference (address or nickname).",
+    inputSchema: { type: 'object', properties: { deal_ref: { type: 'string', description: 'Address or nickname of the deal.' } }, required: ['deal_ref'] },
+  },
+  list_scheduled_outreach: {
+    name: 'list_scheduled_outreach',
+    description: "List the proactive follow-ups/reminders Maria currently has SCHEDULED to send the user later (active + paused), soonest first — the read-back of what schedule_followup queued. Use for \"what follow-ups are set\", \"is anything scheduled for <deal>\", \"what are you about to send me\". Optional deal_ref scopes to one deal; within_days limits the horizon. Read-only enumeration — it never fires, edits, pauses, or cancels anything.",
+    inputSchema: { type: 'object', properties: { deal_ref: { type: 'string', description: 'Optional: only follow-ups linked to this deal.' }, within_days: { type: 'number', description: 'Optional: only those firing within this many days.' } } },
+  },
+  outreach_failures: {
+    name: 'outreach_failures',
+    description: "List proactive follow-ups that FAILED to send or are stuck mid-retry — the reliability check that list_scheduled_outreach (active/paused queue) structurally can't show. Use to answer \"did any reminder not go out\" or to proactively surface a silent send failure. Returns each follow-up, its failure state (gave up vs retrying), last attempt date, and the error. Read-only.",
+    inputSchema: { type: 'object', properties: {} },
+  },
   update_deal_status: {
     name: 'update_deal_status',
     description: "Change a deal's PIPELINE STATUS (prospect | active | under_contract | pending | closed | dead) — use this ONLY when the user explicitly asked you to set or correct it (the brief will say so, e.g. \"mark 456 Oak closed\", \"that deal fell through\"). NEVER change status on your own judgement while researching. Provide deal_ref (address or nickname) and new_status; include a short reason when the user gave one (it's saved to the deal's notes). If several deals match the reference the tool returns the candidates — relay them and ask which, don't guess.",
@@ -251,7 +266,7 @@ export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
 const KIND_TOOLS: Record<TaskKind, string[]> = {
   dealmachine: ['dealmachine_docs', 'dealmachine_request', 'lookup_property', 'schedule_followup'],
   contract_intel: ['search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'read_attachment', 'extract_contract_facts', 'get_deal_facts', 'pipeline_financial_summary', 'schedule_followup'],
-  pipeline_view: ['list_all_deals', 'pipeline_financial_summary', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'pipeline_weekly_check', 'pipeline_stalled', 'update_deal_status', 'schedule_followup'],
+  pipeline_view: ['list_all_deals', 'pipeline_financial_summary', 'pipeline_deadline_sweep', 'pipeline_closing_week', 'pipeline_open_contingencies', 'pipeline_deal_status', 'deal_date_ledger', 'pipeline_weekly_check', 'pipeline_stalled', 'list_scheduled_outreach', 'outreach_failures', 'update_deal_status', 'schedule_followup'],
   party_map: ['assemble_party_map', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs'],
   contact_enrich: ['contact_identify', 'contact_find_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'gmail_docs', 'dealmachine_docs', 'dealmachine_request'],
   email_draft: ['draft_email', 'search_deal_emails', 'search_inbox_local', 'read_email', 'get_deal_facts'],
@@ -484,6 +499,78 @@ export function renderFinancialSummary(s: FinancialSummary, nowMs: number = Date
     lines.push(`No earnest money on file for ${s.dealsWithoutEarnest} deal(s): ${shown}${more}`);
   }
   lines.push('NOTE: figures come from extracted contract documents; deal status reflects the deal record and can lag real events. Quote the relevant TOTAL line(s) above verbatim in your ANSWER and name the deals with nothing on file — never recompute a different sum, it will be withheld as ungrounded.');
+  return lines.join('\n');
+}
+
+/**
+ * Render one deal's critical-date ledger. Every date is emitted from a real deadline/contract row so
+ * the fidelity date check grounds it; a MISMATCH is a compare of two stored dates, never a guess.
+ * Exported for tests.
+ */
+export function renderDealLedger(v: DealLedgerView, nowMs: number = Date.now(), tz?: string): string {
+  if (v.status === 'none') return 'no deal matches that reference';
+  if (v.status === 'ambiguous') return `multiple deals match: ${(v.candidates ?? []).map(c => c.addressLine1).join(' / ')} — ask the user which one`;
+  const deal = v.deal!;
+  const rows = v.rows ?? [];
+  const opClose = deal.closingDate ?? v.operativeClosing ?? null;
+  const relClose = describeDateVsToday(opClose, nowMs, tz);
+  const head = `${deal.addressLine1} | status ${deal.status}${opClose ? ` | closing ${opClose.slice(0, 10)}${relClose ? ` (${relClose})` : ''}` : ''}`;
+
+  const lines: string[] = [head];
+  if (!rows.length) {
+    lines.push('no critical dates are tracked for this deal yet');
+  } else {
+    lines.push(`Critical dates (${rows.length} tracked, earliest first):`);
+    for (const r of rows) {
+      const rel = describeDateVsToday(r.dueAt, nowMs, tz);
+      const done = r.completed ? ' — completed' : '';
+      const contract = r.contractDate ? ` [contract doc: ${r.contractDate}]` : '';
+      const flag = r.mismatch
+        ? ' ⚠ MISMATCH: the tracked reminder date disagrees with the newest contract document — verify which is current; a reminder may be armed on a stale date'
+        : '';
+      lines.push(`- ${r.kind}: due ${r.dueAt.slice(0, 10)}${rel ? ` (${rel})` : ''}${r.label ? ` — ${r.label}` : ''}${done}${contract}${flag}`);
+    }
+  }
+  if (v.untracked && v.untracked.length) {
+    lines.push('Contract dates with NO tracked deadline (stated in the file, nothing is reminding you):');
+    for (const u of v.untracked) {
+      const rel = describeDateVsToday(u.date, nowMs, tz);
+      lines.push(`- ${u.kind}: ${u.date}${rel ? ` (${rel})` : ''} — from a contract document, not on the deadline calendar`);
+    }
+  }
+  lines.push("NOTE: dates are the deal's tracked deadlines reconciled against its extracted contract documents. Quote them verbatim; a MISMATCH or an untracked contract date is a real discrepancy to flag, never a value to compute.");
+  return lines.join('\n');
+}
+
+/** Render the scheduled proactive-outreach queue (list_scheduled_outreach). Exported for tests. */
+export function renderScheduledOutreach(rows: Automation[], nowMs: number = Date.now(), tz?: string): string {
+  if (!rows.length) return 'no proactive follow-ups are scheduled right now';
+  const lines: string[] = [`${rows.length} scheduled follow-up(s), soonest first:`];
+  for (const a of rows) {
+    const when = a.scheduleKind === 'cron'
+      ? `recurring (cron ${a.cron ?? '?'}, ${a.timezone})`
+      : (() => { const rel = describeDateVsToday(a.nextRunAt, nowMs, tz); return `once on ${a.nextRunAt.slice(0, 10)}${rel ? ` (${rel})` : ''}`; })();
+    const title = (a.title || a.instruction).slice(0, 90);
+    const paused = a.status === 'paused' ? ' [PAUSED]' : '';
+    const fired = a.runCount > 0 ? ` | fired ${a.runCount}x` : '';
+    lines.push(`- ${title}${paused} | ${when}${fired}`);
+  }
+  lines.push('NOTE: these are the proactive messages Maria is set to send. Read-only — reporting them does not change, pause, or cancel any of them.');
+  return lines.join('\n');
+}
+
+/** Render failed/stuck proactive outreach (outreach_failures). Exported for tests. */
+export function renderOutreachFailures(rows: Automation[]): string {
+  if (!rows.length) return 'no failed or stuck follow-ups — every scheduled outreach is healthy';
+  const lines: string[] = [`${rows.length} follow-up(s) that failed to send or are stuck retrying:`];
+  for (const a of rows) {
+    const title = (a.title || a.instruction).slice(0, 90);
+    const state = a.status === 'failed' ? 'GAVE UP (failed)' : `retrying (${a.attempts} failed attempt(s))`;
+    const last = a.lastRunAt ? `, last tried ${a.lastRunAt.slice(0, 10)}` : '';
+    const err = a.lastError ? ` — ${a.lastError.slice(0, 160)}` : '';
+    lines.push(`- ${title} | ${state}${last}${err}`);
+  }
+  lines.push('NOTE: these proactive sends did NOT reach the user. Surface them so they know; read-only — actually resending or rescheduling is a separate action.');
   return lines.join('\n');
 }
 
@@ -792,6 +879,31 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
           return `${d.addressLine1} | status ${d.status} | last activity ${age}${closing}`;
         });
         return { result: `${rows.join('\n')}\n(threshold: idle > ${idleDays}d)` };
+      }
+      case 'deal_date_ledger': {
+        const [v, tz] = await Promise.all([
+          dealDateLedger(task.agentHandle, String(input.deal_ref ?? '')),
+          userTz(task.agentHandle),
+        ]);
+        return { result: renderDealLedger(v, Date.now(), tz) };
+      }
+      case 'list_scheduled_outreach': {
+        // reflexion rows are the silent internal curator — never surfaced to the user.
+        let rows = (await listAutomations(task.agentHandle)).filter(a => a.source !== 'reflexion');
+        if (input.deal_ref) {
+          const r = await resolveDeal(task.agentHandle, String(input.deal_ref));
+          rows = r.status === 'found' && r.deal ? rows.filter(a => a.dealId === r.deal!.id) : [];
+        }
+        if (input.within_days != null && input.within_days !== '') {
+          const horizon = Date.now() + Math.max(0, Number(input.within_days)) * 86_400_000;
+          rows = rows.filter(a => Date.parse(a.nextRunAt) <= horizon);
+        }
+        const tz = await userTz(task.agentHandle);
+        return { result: renderScheduledOutreach(rows, Date.now(), tz) };
+      }
+      case 'outreach_failures': {
+        const rows = await listFailedAutomations(task.agentHandle);
+        return { result: renderOutreachFailures(rows) };
       }
       case 'update_deal_status': {
         const ref = String(input.deal_ref ?? '').trim();

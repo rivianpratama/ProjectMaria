@@ -71,11 +71,15 @@ test('decide: transient lane causes take the cheap retry, not the expensive esca
   }
 });
 
-test('decide: a retry leg (retryOf set) never spawns another second leg', () => {
-  // The one-second-leg guard: a retry that itself fails a transient/researchable cause degrades to
-  // today's behavior — it can neither retry nor escalate again.
+test('decide: a retry leg (retryOf set) ladders to escalation on a RESEARCHABLE miss, never retries again', () => {
+  // The ladder: a retry that comes back a researchable failure earns the ONE strong second look.
+  for (const cause of ['timeout', 'tool_errors', 'fidelity_suppressed'] as const) {
+    assert.equal(decide(cause, mkTask({ retryOf: 't1' })).action, 'escalate', `${cause} on a retry leg should escalate`);
+  }
+  // But a fresh transient error on the retry leg does NOT escalate (infra can't be fixed by a model) and
+  // cannot retry again — it gives up to today's transient beat.
   assert.equal(decide('llm_error', mkTask({ retryOf: 't1' })).action, 'none');
-  assert.equal(decide('timeout', mkTask({ retryOf: 't1' })).action, 'none');
+  assert.equal(decide('rate_limited', mkTask({ retryOf: 't1' })).action, 'none');
 });
 
 test('decide: escalationOf set → never escalates OR retries again (one per attempt)', () => {
@@ -161,8 +165,9 @@ test('buildEscalationMetaPrompt: fidelity cause carries the ungrounded list + wi
     debrief: mkDebrief({ failure: { cause: 'fidelity_suppressed', ungrounded: ['currency: $5,000', 'name: Rick Blanchard'], withheldSummary: 'earnest money is $5,000 per Rick Blanchard' } }),
   });
   const prompt = buildEscalationMetaPrompt(mkTask(), result, { cause: 'fidelity_suppressed', action: 'escalate', deterministic: true });
-  assert.match(prompt, /could not be confirmed/i);
-  assert.match(prompt, /currency: \$5,000/);
+  assert.match(prompt, /could not confirm/i);            // terse "why" line
+  assert.match(prompt, /verify or CORRECT/i);            // the concrete re-verify directive owns the checklist
+  assert.match(prompt, /currency: \$5,000/);             // …with the ungrounded facts numbered
   assert.match(prompt, /UNVERIFIED/);
   assert.match(prompt, /earnest money is \$5,000 per Rick Blanchard/);
 });
@@ -198,7 +203,8 @@ test('buildEscalationMetaPrompt: a timeout gets a concrete "continue from here" 
   const prompt = buildEscalationMetaPrompt(mkTask({ kind: 'contract_intel' }), result, { cause: 'timeout', action: 'escalate', deterministic: true });
   assert.match(prompt, /5 steps/);            // names how far it got
   assert.match(prompt, /read_email/);          // names the last tool it was on
-  assert.match(prompt, /do NOT restart/i);     // the "continue, don't start over" steer
+  assert.match(prompt, /do NOT restart/i);     // the "continue, don't start over" steer (there IS a trail)
+  assert.match(prompt, /args are in the tagged tool log/i); // last-tool args stay in the tagged ledger, not the trusted directive
 });
 
 test('buildEscalationMetaPrompt: tool_errors names the failed routes AND the untried ones', () => {
@@ -216,17 +222,24 @@ test('buildEscalationMetaPrompt: tool_errors names the failed routes AND the unt
   assert.match(prompt, /Untried routes/);
   // A contract_intel tool that was never called shows up as a lead (e.g. the deal-facts DB route).
   assert.match(prompt, /get_deal_facts/);
+  // But a pure side-effect tool (schedule_followup is in contract_intel's set) is NEVER suggested as a
+  // research route — it can't advance an answer.
+  assert.doesNotMatch(prompt, /schedule_followup/);
 });
 
-test('buildEscalationMetaPrompt: an empty trail drops the tool blocks entirely (lean brief)', () => {
+test('buildEscalationMetaPrompt: an empty trail drops the tool blocks AND the "continue from the trail" steer', () => {
   // A fast failure that died before any tool returned: no ledger, no corpus. The tagged tool blocks
-  // must NOT render (no "(no tools ran)" scaffolding) — just a one-line note.
+  // must NOT render (no "(no tools ran)" scaffolding), AND the why/job lines must NOT tell the model to
+  // "continue from the trail above" / "do NOT restart" when there is no trail (the shipped self-contradiction).
   const result = mkResult({ status: 'error', summary: 'ran into a problem completing that', debrief: mkDebrief({ steps: 1 }) });
   const prompt = buildEscalationMetaPrompt(mkTask({ kind: 'contract_intel' }), result, { cause: 'timeout', action: 'escalate', deterministic: true });
   assert.doesNotMatch(prompt, /first_pass_tool_log/);
   assert.doesNotMatch(prompt, /first_pass_tool_output/);
   assert.match(prompt, /no tool trail/i);
-  assert.match(prompt, /what the user asked/); // the ask + directive still render
+  assert.match(prompt, /what the user asked/);        // the ask + directive still render
+  assert.doesNotMatch(prompt, /trail above/i);         // no "continue from the trail above" when there's none
+  assert.doesNotMatch(prompt, /do NOT restart/i);      // …and no "don't restart" either
+  assert.match(prompt, /start the research yourself/i); // instead: do the research from scratch
 });
 
 // ── looksLikeToolError (debrief tagging heuristic) ────────────────────────────

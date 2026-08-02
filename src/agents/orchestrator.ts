@@ -526,31 +526,28 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
 
       if (triage.action === 'retry' && !isOpsCancelled(task.chatId, task.id)) {
         // Cheap same-role retry for a transient lane blip: re-run the ORIGINAL brief on the same `ops`
-        // model (callLLM re-tries both providers per call), NOT the stronger escalation model. A fresh
-        // attempt clears a since-recovered blip at a fraction of the escalation cost. One leg only —
-        // triage returns 'retry' XOR 'escalate', so the escalate block below can't also fire.
+        // model (callLLM re-tries both providers per call, and the SDKs retry each ~2x), NOT the stronger
+        // escalation model. A fresh attempt clears a since-recovered blip at a fraction of the escalation
+        // cost. If it comes back a researchable MISS, the re-triage below ladders up to escalation.
         record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:retry', detail: { cause: triage.cause, attempt: task.attempt ?? 1 } });
         // Keep the in-flight clock fresh so dedupe + "still on it" stay truthful if the primary's
         // llm_error landed late (see markOpsRetry). No ETA extension — a retry is meant to be quick.
         markOpsRetry(task.chatId, task.id);
 
-        // NORMAL quiet window (not makePings(0) like escalation): a retry gets no "taking a harder
-        // look" announcement — a fast one stays silent; only a slow one heartbeats.
+        // A retry is deliberately SILENT: its gate carries the normal quiet window so a milestone can
+        // still note progress, but there's no "taking a harder look" announcement and no heartbeat — the
+        // retry deadline (OPS_TASK_TIMEOUT_MS) sits inside the quiet window, so a slow retry just waits.
         const retry = makePings(PROGRESS_QUIET_MS);
         pingStops.push(() => retry.gate.stop());
-        const retryHeartbeat = setTimeout(() => { void retry.voiceAndPing('heartbeat', 'heartbeat'); }, PROGRESS_QUIET_MS);
-        (retryHeartbeat as { unref?: () => void }).unref?.();
-        pingStops.push(() => clearTimeout(retryHeartbeat));
 
         // Same task.id + user signal keep cancel/dedupe/trace-continuity/markOpsDone working; retryOf
-        // keeps the role on `ops` and is the never-second-leg-again guard. Seed the grounding corpus
-        // with the first pass's tool outputs (usually empty on an llm_error) so a reused fact grounds
-        // without a redundant re-fetch — same rationale as the escalation leg.
+        // keeps the role on `ops` and blocks a retry-of-retry. This is a from-scratch fresh attempt on the
+        // ORIGINAL brief (not a trail continuation — the retry model is never told to reuse prior work),
+        // so it seeds NO prior corpus: grounding rests only on what this pass actually re-fetches.
         const retryTask: OpsTask = { ...task, retryOf: task.id };
-        const priorCorpus = result.debrief?.corpus ?? [];
         const t0 = Date.now();
         const retryAbort = new AbortController();
-        const retryRun = runTask(retryTask, milestoneKey => { noteOpsProgress(retryTask.chatId, retryTask.id, milestoneKey); void retry.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, retryAbort.signal), undefined, priorCorpus);
+        const retryRun = runTask(retryTask, milestoneKey => { noteOpsProgress(retryTask.chatId, retryTask.id, milestoneKey); void retry.voiceAndPing('progress', milestoneKey); }, combineSignals(signal, retryAbort.signal), undefined, undefined);
         try {
           result = await withDeadline(retryRun, OPS_TASK_TIMEOUT_MS, `ops retry ${task.id}`);
         } catch (err) {
@@ -561,9 +558,20 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
             await Promise.race([retryRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
           }
         }
-        retry.gate.stop(); clearTimeout(retryHeartbeat);
+        retry.gate.stop();
         moment = classifyResult(result);
-        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:retry-result', detail: { status: result.status, moment, ms: Date.now() - t0 } });
+        // Re-triage on the RETRY's result. The retry is usually the FIRST pass to actually research (an
+        // llm_error typically dies before any tool ran), so its outcome deserves the same triage the
+        // primary would have gotten. Use retryTask: its retryOf makes canRetry false (no retry-of-retry)
+        // but canEscalate TRUE (the ladder), so a researchable miss now yields an 'escalate' decision the
+        // escalate block below consumes, an INFO_HOLE still earns a targeted ask_user, and a fresh
+        // transient error gives up. detectCause(result, false): a timed-out/failed retry kept the original
+        // 'transient' result, so this only re-triages a retry that genuinely ran and came back soft.
+        if (moment !== 'answer' && moment !== 'auth' && !isOpsCancelled(task.chatId, task.id)) {
+          const retryCause = detectCause(result, false);
+          triage = retryCause === 'empty_miss' ? await splitMiss(result, retryTask) : decide(retryCause, retryTask);
+        }
+        record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:retry-result', detail: { status: result.status, moment, ms: Date.now() - t0, nextAction: triage.action } });
       }
 
       if (triage.action === 'escalate' && !isOpsCancelled(task.chatId, task.id)) {

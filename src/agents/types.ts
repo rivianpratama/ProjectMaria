@@ -37,9 +37,10 @@ export interface OpsTask {
   // second attempt at, for a TRANSIENT lane failure (llm_error/rate_limited). Unlike escalationOf it
   // does NOT flip the LLM role (the retry runs on the same `ops` model/effort, the cheap lane — callLLM
   // already tries both providers per call, so a since-cleared blip is recovered without buying the
-  // stronger escalation model). Its presence is a hard "no more second legs" guard: a retry never
-  // retries or escalates again. runTask prefixes its trace labels `ops-retry:`. Mutually exclusive with
-  // escalationOf (triage returns exactly one of retry/escalate).
+  // stronger escalation model). It blocks a retry-of-retry (canRetry is false when it's set) but NOT an
+  // escalation: if the retry itself comes back a researchable miss, the orchestrator re-triages and may
+  // LADDER up to one escalation (canEscalate ignores retryOf). runTask prefixes its trace labels
+  // `ops-retry:`. So the leg chain is at most: primary → retry → escalation, retry before escalate.
   retryOf?: string;
   // Which attempt this is for the same underlying ask. 1 = first look; 2+ = a re-run after the
   // agent answered a steering question. Drives the composer's two-strike miss behavior (first

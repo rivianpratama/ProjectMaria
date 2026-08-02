@@ -5,10 +5,14 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderGmailSearch, renderLocalSearch, renderFinancialSummary, toolsForKind } from './tools.js';
+import {
+  renderGmailSearch, renderLocalSearch, renderFinancialSummary, toolsForKind,
+  renderDealLedger, renderScheduledOutreach, renderOutreachFailures,
+} from './tools.js';
 import type { EmailSearchResult, DealEmail } from '../../services/gmail.js';
 import type { IndexedEmail } from '../../db/repositories/emails.js';
-import type { FinancialSummary, DealFinancialLine } from '../../pipeline/queries.js';
+import type { FinancialSummary, DealFinancialLine, DealLedgerView } from '../../pipeline/queries.js';
+import type { Deal, Automation } from '../../db/types.js';
 
 function hit(id: string): DealEmail {
   return {
@@ -163,4 +167,74 @@ test('the sweep tool is wired into the money-capable kinds (pipeline_view, contr
   }
   // ...and NOT smuggled into an unrelated kind.
   assert.ok(!toolsForKind('dealmachine').some(t => t.name === 'pipeline_financial_summary'));
+});
+
+// ── deal_date_ledger: the mismatch flag is the safety-critical line the user actually sees. ──
+const NOW = Date.parse('2026-08-02T12:00:00Z');
+function ledgerDeal(over: Partial<Deal> = {}): Deal {
+  return {
+    id: 'd1', agentHandle: 'h', chatId: 'c', addressLine1: '900 Pine Street', city: null, state: null,
+    postalCode: null, addressNorm: '900 pine street', nickname: null, side: null, status: 'under_contract',
+    listPrice: null, contractPrice: null, earnestAmount: null, closingDate: null, lastGmailActivityAt: null,
+    propertyId: null, contractFacts: {}, notes: null, ...over,
+  };
+}
+
+test('deal_date_ledger render flags a MISMATCH and lists untracked contract dates, with grounded dates', () => {
+  const v: DealLedgerView = {
+    status: 'found',
+    deal: ledgerDeal(),
+    operativeClosing: '2026-10-01',
+    rows: [
+      { kind: 'closing', dueAt: '2026-09-15', completed: false, label: null, source: 'contract', contractDate: '2026-10-01', mismatch: true },
+      { kind: 'inspection', dueAt: '2026-07-20', completed: true, label: null, source: 'contract', contractDate: '2026-07-20', mismatch: false },
+    ],
+    untracked: [{ kind: 'appraisal', factKey: 'appraisal_deadline', date: '2026-08-25' }],
+  };
+  const out = renderDealLedger(v, NOW, 'UTC');
+  assert.match(out, /900 Pine Street \| status under_contract \| closing 2026-10-01/);
+  assert.match(out, /- closing: due 2026-09-15 .*\[contract doc: 2026-10-01\] ⚠ MISMATCH/);
+  assert.match(out, /- inspection: due 2026-07-20 .*— completed/);
+  assert.ok(!/inspection.*MISMATCH/.test(out), 'agreeing dates are not flagged');
+  assert.match(out, /Contract dates with NO tracked deadline/);
+  assert.match(out, /- appraisal: 2026-08-25 .*not on the deadline calendar/);
+});
+
+test('deal_date_ledger render surfaces ambiguity instead of guessing a deal', () => {
+  const out = renderDealLedger({ status: 'ambiguous', candidates: [ledgerDeal({ addressLine1: '1 Main St' }), ledgerDeal({ addressLine1: '2 Main St' })] });
+  assert.match(out, /multiple deals match: 1 Main St \/ 2 Main St/);
+  assert.match(out, /ask the user which one/);
+});
+
+// ── list_scheduled_outreach / outreach_failures ──
+function autoRow(over: Partial<Automation> & { id: string }): Automation {
+  return {
+    agentHandle: 'h', chatId: 'c', source: 'ops', title: null, instruction: 'nudge about the inspection',
+    needsOps: false, opsKind: null, dealId: null, deadlineId: null, scheduleKind: 'once',
+    nextRunAt: '2026-08-05T00:00:00Z', cron: null, timezone: 'America/Chicago', respectQuietHours: false,
+    status: 'active', lastRunAt: null, runCount: 0, attempts: 0, lastError: null, claimedAt: null, dedupeKey: null,
+    ...over,
+  };
+}
+
+test('list_scheduled_outreach render shows the cadence and the read-only note', () => {
+  const out = renderScheduledOutreach([
+    autoRow({ id: 'a1', title: 'Inspection deadline', nextRunAt: '2026-08-05T00:00:00Z' }),
+    autoRow({ id: 'a2', title: 'Weekly check-in', scheduleKind: 'cron', cron: '0 9 * * 1', status: 'paused' }),
+  ], NOW, 'UTC');
+  assert.match(out, /Inspection deadline \| once on 2026-08-05 \(in 3d\)/);
+  assert.match(out, /Weekly check-in \[PAUSED\] \| recurring \(cron 0 9 \* \* 1/);
+  assert.match(out, /does not change, pause, or cancel/);
+  assert.match(renderScheduledOutreach([], NOW), /no proactive follow-ups are scheduled/);
+});
+
+test('outreach_failures render distinguishes gave-up from mid-retry and shows the error', () => {
+  const out = renderOutreachFailures([
+    autoRow({ id: 'a1', title: 'EMD reminder', status: 'failed', lastError: 'smtp 550 rejected', lastRunAt: '2026-08-01T00:00:00Z' }),
+    autoRow({ id: 'a2', title: 'Appraisal chase', status: 'active', attempts: 2, lastError: 'timeout' }),
+  ]);
+  assert.match(out, /EMD reminder \| GAVE UP \(failed\), last tried 2026-08-01 — smtp 550 rejected/);
+  assert.match(out, /Appraisal chase \| retrying \(2 failed attempt\(s\)\) — timeout/);
+  assert.match(out, /did NOT reach the user/);
+  assert.match(renderOutreachFailures([]), /every scheduled outreach is healthy/);
 });

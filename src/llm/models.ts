@@ -24,8 +24,9 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
   // overrides this via OPS_ESCALATION_* — provider=openrouter on openai/gpt-5.6-terra-pro (the
   // deep-research -pro class, a deliberate 2026-08-02 operator choice for a genuinely stronger second
   // opinion), bounded by the per-leg task budget + daily cap + timeout + tool-call ceiling in
-  // deploy/app.env; Opus 4.8 stays the transient-error fallback. A transient LLM lane error no longer
-  // reaches this leg — it takes the cheap same-role OPS_RETRY path (see OPS_RETRY_ENABLED below).
+  // deploy/app.env; Opus 4.8 stays the transient-error fallback. A pure transient LLM lane error does not
+  // reach this leg directly — it takes the cheap same-role OPS_RETRY path first, and only ladders here if
+  // that retry itself returns a researchable miss (see OPS_RETRY_ENABLED below).
   ops_escalation: {
     anthropic: process.env.OPS_ESCALATION_MODEL || 'claude-opus-4-8',
     openrouter: process.env.OPS_ESCALATION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
@@ -251,10 +252,12 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
 export const OPS_ESCALATION_ENABLED = parseBoolEnv(process.env.OPS_ESCALATION_ENABLED, true);
 // Fresh deadline for the escalation leg (the first run already spent OPS_TASK_TIMEOUT_MS). Default 4m.
 export const OPS_ESCALATION_TIMEOUT_MS = Number(process.env.OPS_ESCALATION_TIMEOUT_MS) || 4 * 60_000;
-// When true, a TRANSIENT lane failure (llm_error / rate_limited) takes ONE cheap same-role retry on
-// the primary ops model instead of the expensive escalation leg. callLLM already tries both providers
-// per call, so this recovers a blip that has since cleared at a fraction of the escalation cost, with
-// no document-parse engine swap. When false, those causes fall back to escalation (the prior behavior).
+// When true, a TRANSIENT lane failure (llm_error / rate_limited) takes ONE cheap same-role retry on the
+// primary ops model instead of the expensive escalation leg. callLLM already tries both providers per
+// call, so this recovers a blip that has since cleared at a fraction of the escalation cost, with no
+// document-parse engine swap. If the retry then returns a researchable miss, triage ladders it up to one
+// escalation. When false, a transient error skips the retry and degrades straight to the transient-snag
+// beat — it does NOT escalate (a stronger model can't fix an infra blip).
 export const OPS_RETRY_ENABLED = parseBoolEnv(process.env.OPS_RETRY_ENABLED, true);
 
 // Loud-but-harmless heads-up: a role pinned to OpenRouter with no key just falls back to

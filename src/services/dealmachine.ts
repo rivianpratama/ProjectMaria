@@ -318,9 +318,6 @@ export interface PropertyDetails {
   raw: Record<string, unknown>;
 }
 
-export const EQUITY_DISCLAIMER =
-  'Rough estimate from last sale price vs. market value — context only, not financial advice.';
-
 export interface LookupResult {
   status: 'ok' | 'not_found' | 'rate_limited' | 'error' | 'unconfirmed_fields' | 'not_configured';
   property: PropertyDetails | null;
@@ -492,9 +489,10 @@ export function formatPropertyForIMessage(p: PropertyDetails): string[] {
     bubbles.push(`sale history:\n${hist}`);
   }
 
-  if (p.estimatedEquity !== null) {
-    bubbles.push(`~est. equity: $${fmt(p.estimatedEquity)}\n⚠️ ${EQUITY_DISCLAIMER}`);
-  }
+  // Deliberately NOT surfaced: estimated market value / estimated equity. These are AVM-derived value
+  // opinions, which the no-valuation charter forbids Maria from stating (charter §"never a property-
+  // worth opinion"). Recorded sale history above is a permitted raw public record; a computed AVM/equity
+  // dollar is not. The value fields stay on PropertyDetails for internal/raw-record use, never rendered.
 
   return bubbles;
 }

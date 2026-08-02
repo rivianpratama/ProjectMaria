@@ -463,6 +463,34 @@ export async function listAutomations(handle: string): Promise<Automation[]> {
     .sort((a, b) => a.nextRunAt.localeCompare(b.nextRunAt));
 }
 
+/**
+ * Failed or stuck-retrying automations for one agent — the reliability board that listAutomations
+ * (active + paused only) structurally hides. Surfaces status='failed' (gave up) PLUS any row still
+ * carrying failures (attempts > 0, i.e. mid-retry: a run errored and attempts hasn't been reset by a
+ * success). Excludes 'reflexion' rows: those are the internal memory curator, not user-facing outreach
+ * the agent needs to know silently failed. Newest last-attempt first.
+ */
+export async function listFailedAutomations(handle: string): Promise<Automation[]> {
+  const supabase = getSupabase();
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('automations').select('*')
+        .eq('agent_handle', handle)
+        .neq('source', 'reflexion')
+        .or('status.eq.failed,attempts.gt.0')
+        .order('last_run_at', { ascending: false, nullsFirst: false });
+      if (error) throw error;
+      return (data ?? []).map(rowToAutomation);
+    } catch (error) {
+      logDbError('listFailedAutomations', error);
+    }
+  }
+  return [...mem.automations.values()]
+    .filter(a => a.agentHandle === handle && a.source !== 'reflexion'
+      && (a.status === 'failed' || a.attempts > 0))
+    .sort((a, b) => (b.lastRunAt ?? '').localeCompare(a.lastRunAt ?? ''));
+}
+
 /** Cancel one automation, guarded by agent_handle so users can't cancel others'. */
 export async function cancelAutomation(id: string, handle: string): Promise<boolean> {
   const supabase = getSupabase();

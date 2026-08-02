@@ -32,19 +32,23 @@ export interface TriageDecision {
   deterministic: boolean;      // false when the empty-miss splitter (an LLM call) decided
 }
 
-/** A second leg has already run for this attempt — either the stronger escalation OR the cheap
- *  retry. Either marker blocks a further second leg, so a run gets at most ONE of retry/escalate. */
+/** A second leg has already run for this attempt — either the stronger escalation OR the cheap retry.
+ *  Blocks a further RETRY (canRetry): at most one retry per attempt, and never a retry after an
+ *  escalation. It does NOT block escalation — a retry MAY still escalate once (the ladder; see
+ *  canEscalate). */
 export function isSecondLeg(task: OpsTask): boolean {
   return !!task.escalationOf || !!task.retryOf;
 }
 
-/** One escalation per attempt: no second leg (escalation or retry) can escalate again; a two-strike
- *  refinement is a fresh task and earns its own. */
+/** The ladder: a retry leg (retryOf) may still escalate ONCE — the cheap retry runs first, and a
+ *  researchable miss it can't crack earns the strong second look. Only an escalation leg (escalationOf)
+ *  is terminal. A two-strike refinement is a fresh task and earns its own. */
 export function canEscalate(task: OpsTask): boolean {
-  return OPS_ESCALATION_ENABLED && !isSecondLeg(task);
+  return OPS_ESCALATION_ENABLED && !task.escalationOf;
 }
 
-/** One cheap retry per attempt, for a transient lane blip. Same one-second-leg guard as canEscalate. */
+/** One cheap retry per attempt, for a transient lane blip. Full one-second-leg guard (never a
+ *  retry-of-retry, never a retry after an escalation). */
 export function canRetry(task: OpsTask): boolean {
   return OPS_RETRY_ENABLED && !isSecondLeg(task);
 }
@@ -85,17 +89,19 @@ export function decide(cause: OpsFailureCause, task: OpsTask): TriageDecision {
       return d('give_up');
     case 'llm_error':
     case 'rate_limited':
-      // Transient LANE failures — the research PLAN was fine; the model lane hiccuped and callLLM's own
-      // per-call cross-provider fallback didn't recover it. A stronger model can't fix an infrastructure
-      // blip, so prefer ONE cheap same-role retry (a fresh attempt, on the same cheap model, often
-      // clears it) over the expensive escalation. If retry is off/spent, fall back to escalation, then
-      // to today's behavior.
-      return canRetry(task) ? d('retry') : escalate ? d('escalate') : d('none');
+      // Transient LANE failures — the research PLAN was fine; the model lane hiccuped and neither the
+      // SDKs' own ~2x-per-provider retries nor callLLM's cross-provider fallback recovered it. A stronger
+      // model can't fix an infrastructure blip, so a transient cause NEVER escalates: take ONE cheap
+      // same-role retry (a fresh attempt often clears it), else degrade to today's transient snag. This
+      // holds on a retry leg too — canRetry is false there, so a SECOND transient error gives up rather
+      // than buying the expensive escalation. Only a researchable post-retry MISS reaches the strong model.
+      return canRetry(task) ? d('retry') : d('none');
     case 'timeout':
     case 'tool_errors':
     case 'fidelity_suppressed':
-      // Researchable failures — a stronger model / different route is the fix. If escalation is
-      // off/spent, fall back to today's behavior (transient snag or miss steering).
+      // Researchable failures — a stronger model / different route is the fix. `escalate` is true on a
+      // retry leg too (the ladder), so a post-retry researchable miss escalates once; off/spent falls
+      // back to today's behavior (transient snag or miss steering).
       return escalate ? d('escalate') : d('none');
     default:
       return d('none');
@@ -242,36 +248,42 @@ function buildCorpusDigest(corpus: string[], totalCap = 24_000): string {
   return render().slice(0, totalCap);
 }
 
-function whyItFailed(result: OpsResult, decision: TriageDecision): string {
-  const f = result.debrief?.failure;
+/** The terse "why" diagnosis line for the brief. Cause-ONLY — every imperative and every relisted
+ *  payload (failed tools, ungrounded facts, untried routes) is owned by concreteJob, so the two adjacent
+ *  lines never restate each other. `hasTrail` keeps "continue from the trail" out when there is no trail
+ *  (the run died before researching). */
+function whyItFailed(decision: TriageDecision, hasTrail: boolean): string {
   switch (decision.cause) {
     case 'timeout':
-      return 'it ran out of time mid-research. pick up from the trail above instead of starting over, and go straight at the answer.';
+      return hasTrail ? 'it ran out of time mid-research.' : 'it ran out of time before any research ran.';
     case 'rate_limited':
     case 'llm_error':
-      return 'the model lane itself failed, not the research plan — the plan above may be sound, so continue it.';
-    case 'tool_errors': {
-      const failed = (result.debrief?.toolsRun ?? []).filter(t => !t.ok).map(t => t.name);
-      return `these tools failed: ${failed.join(', ') || '(some tools)'}. find a different route to the same data.`;
-    }
-    case 'fidelity_suppressed': {
-      // The withheld draft itself is carried as a tagged data block by the caller (it's untrusted
-      // model output); here we only name the unconfirmed facts and the instruction.
-      const ung = f?.ungrounded?.length ? f.ungrounded.join('; ') : '(some facts)';
-      return `it drafted an answer, but these specific facts could not be confirmed against any source it gathered: ${ung}. re-verify or correct every fact from a primary source.`;
-    }
+      return hasTrail
+        ? 'the model lane itself failed, not the research plan — the plan above may be sound.'
+        : 'the model lane itself failed before any research ran.';
+    case 'tool_errors':
+      return 'the routes it tried failed.';
+    case 'fidelity_suppressed':
+      return 'it drafted an answer but could not confirm some facts against any source it gathered.';
     default:
       return 'it finished cleanly but found nothing usable.';
   }
 }
 
-/** The kind's tools the first pass never called — the alternative routes the second look should reach
- *  for. Empty for 'general' (no discrete primary toolset) or when every route was already tried. */
+// Pure side-effect tools: they change state (write a deal status, queue a follow-up) but can never
+// ADVANCE a research answer, so they must never be suggested as an untried "route — use them". NOT the
+// same as client.ts's MUTATING_TOOLS (that set is for parallel-exec safety and includes read-capable
+// tools like dealmachine_request / assemble_party_map / extract_contract_facts, which ARE research routes).
+const SIDE_EFFECT_ONLY = new Set(['update_deal_status', 'schedule_followup']);
+
+/** The kind's tools the first pass never called — the alternative RESEARCH routes the second look should
+ *  reach for. Empty for 'general' (no discrete primary toolset), when every route was already tried, or
+ *  once pure side-effect tools (never a research route) are dropped. */
 function untriedTools(task: OpsTask, result: OpsResult): string[] {
   const all = primaryToolNamesForKind(task.kind);
   if (!all.length) return [];
   const tried = new Set((result.debrief?.toolsRun ?? []).map(t => t.name));
-  return all.filter(n => !tried.has(n));
+  return all.filter(n => !tried.has(n) && !SIDE_EFFECT_ONLY.has(n));
 }
 
 /**
@@ -280,16 +292,21 @@ function untriedTools(task: OpsTask, result: OpsResult): string[] {
  * which tools it never tried) instead of the generic "take it apart again". For an empty_miss /
  * research_gap the LLM splitter already supplied decision.researchDirective, which always wins.
  */
-function concreteJob(task: OpsTask, result: OpsResult, decision: TriageDecision): string {
+function concreteJob(task: OpsTask, result: OpsResult, decision: TriageDecision, hasTrail: boolean): string {
   if (decision.researchDirective) return decision.researchDirective;
   const toolsRun = result.debrief?.toolsRun ?? [];
   const untried = untriedTools(task, result);
   const untriedLine = untried.length ? ` Untried routes for this task: ${untried.join(', ')} — use them.` : '';
   switch (decision.cause) {
     case 'timeout': {
+      const steps = result.debrief?.steps ?? 0;
+      if (!hasTrail) return `the first pass ran ${steps} steps but produced no tool trail before it ran out of time — start the research yourself and go straight at the answer.${untriedLine}`;
+      // Name the last tool it was on by NAME ONLY — its args are already in the tagged first_pass_tool_log
+      // above, so re-emitting the model-authored argsSummary here (in the trusted directive slot) is both
+      // redundant and a trust-model inconsistency.
       const last = toolsRun[toolsRun.length - 1];
-      const where = last ? `during/after \`${last.name}(${last.argsSummary})\`` : 'before any tool finished';
-      return `the first pass ran ${result.debrief?.steps ?? 0} steps and ran out of time ${where} — do NOT restart from scratch, continue from the trail above and go straight at the answer.${untriedLine}`;
+      const where = last ? `during/after ${last.name} (its args are in the tagged tool log above)` : 'mid-research';
+      return `the first pass ran ${steps} steps and ran out of time ${where} — do NOT restart from scratch, continue from the trail above and go straight at the answer.${untriedLine}`;
     }
     case 'tool_errors': {
       const failed = toolsRun.filter(t => !t.ok).map(t => t.name);
@@ -301,7 +318,9 @@ function concreteJob(task: OpsTask, result: OpsResult, decision: TriageDecision)
       return `verify or CORRECT each of these facts with a fresh tool call before relaying it — ${checklist}. Only state what a primary source confirms.${untriedLine}`;
     }
     default:
-      return `take the ask apart again from the trail above and answer it properly.${untriedLine}`;
+      return hasTrail
+        ? `take the ask apart again from the trail above and answer it properly.${untriedLine}`
+        : `take the ask apart and answer it properly.${untriedLine}`;
   }
 }
 
@@ -322,13 +341,14 @@ export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, deci
   const refined = (task.attempt ?? 1) >= 2
     ? 'the user has ALREADY answered a clarifying question since the first thin look — the ask above is the refined version. do NOT ask for more clarification; answer it.'
     : '';
-  const job = concreteJob(task, result, decision);
   const withheld = decision.cause === 'fidelity_suppressed' ? (result.debrief?.failure?.withheldSummary ?? '') : '';
 
   // Drop the tool-trail blocks entirely when the first pass produced nothing to reuse (a fast
   // llm_error/rate_limited that died before any tool returned). Shipping "(no tools ran)" / "(nothing
   // was captured)" scaffolding just spends tokens and distracts — collapse to a one-line note instead.
+  // hasTrail also steers whyItFailed + concreteJob away from "continue from the trail" when there's none.
   const hasTrail = toolsRun.length > 0 || digest.length > 0;
+  const job = concreteJob(task, result, decision, hasTrail);
   const trail = hasTrail
     ? [
         `what the first pass already did (${result.debrief?.steps ?? 0} steps, ${toolsRun.length} tool calls):\n${dataTag('first_pass_tool_log', ledger)}`,
@@ -353,7 +373,7 @@ export function buildEscalationMetaPrompt(task: OpsTask, result: OpsResult, deci
     '',
     ...trail,
     withheld ? `a draft the first pass wrote but WITHHELD as UNVERIFIED (do NOT trust it; verify or correct every fact from a primary source):\n${dataTag('withheld_unverified_draft', withheld.slice(0, 2000))}` : '',
-    `why the first pass failed: ${whyItFailed(result, decision)}`,
+    `why the first pass failed: ${whyItFailed(decision, hasTrail)}`,
     refined,
     `your job now: ${job}`,
   ].filter(Boolean).join('\n');
