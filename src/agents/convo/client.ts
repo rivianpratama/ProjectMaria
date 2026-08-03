@@ -8,6 +8,7 @@ import {
 } from './tools.js';
 import { reflexionEnabled } from '../reflexion/client.js';
 import { ensureReflexionDaily } from '../reflexion/seed.js';
+import { ensureJudgeDaily } from '../judge/seed.js';
 import { rememberMedia } from './mediaRecall.js';
 import { getPreference, ensureChatId, clearDossier } from '../../db/repositories/memory.js';
 import { memoryHandle, isGroupHandle } from '../../memory/identity.js';
@@ -110,6 +111,7 @@ export async function chat(
     // member's private email surfacing lands in the room and their nightly curation reads it.
     void ensureChatId(handle, chatId); // so the sweeper/poller can reach them
     void ensureReflexionDaily(handle, chatId);
+    void ensureJudgeDaily(handle, chatId);
   }
   const [gmailConnected, gmailDeclined, contextBlock, agentTz] = handle
     ? await Promise.all([

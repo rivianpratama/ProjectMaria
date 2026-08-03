@@ -106,30 +106,34 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   convo: Number(process.env.CONVO_MAX_TOKENS) || 64000,
   ops: Number(process.env.OPS_MAX_TOKENS) || 64000, // high, non-binding output ceiling: adaptive thinking + the ANSWER/SOURCE/FLAGS summary (env: OPS_MAX_TOKENS). Safe over the STREAMING Anthropic path only — non-streaming create() rejects >~21.3k (see the convo note above); if the path ever reverts, drop to ≤20000.
   ops_escalation: Number(process.env.OPS_ESCALATION_MAX_TOKENS) || Number(process.env.OPS_MAX_TOKENS) || 64000, // mirrors ops (env: OPS_ESCALATION_MAX_TOKENS, falls back to OPS_MAX_TOKENS)
-  ops_mm: 8192, // describes/transcribes one attachment — voicer-tier budget is plenty
-  classify: 20,
-  autonome: 8192,
-  judge: 1000, // structured verdict (tool call) + a short voiced JSON surfacing message
+  ops_mm: Number(process.env.OPS_MM_MAX_TOKENS) || 8192, // describes/transcribes one attachment — voicer-tier budget is plenty (env: OPS_MM_MAX_TOKENS)
+  classify: Number(process.env.CLASSIFY_MAX_TOKENS) || 20, // one word BY DESIGN; only raise if you arm CLASSIFY_EFFORT/THINKING (env: CLASSIFY_MAX_TOKENS)
+  autonome: Number(process.env.AUTONOME_MAX_TOKENS) || 8192, // raise if arming AUTONOME_EFFORT/THINKING (env: AUTONOME_MAX_TOKENS)
+  judge: Number(process.env.JUDGE_MAX_TOKENS) || 1000, // structured verdict (tool call) + short voiced surfacing; RAISE if arming JUDGE_EFFORT/THINKING or it length-starves (env: JUDGE_MAX_TOKENS)
   mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the {analysis, bubbles} envelope in one pass (env: MM_MAX_TOKENS)
-  fallfirm: 8192,
+  fallfirm: Number(process.env.FALLFIRM_MAX_TOKENS) || 8192, // raise if arming FALLFIRM_EFFORT/THINKING (env: FALLFIRM_MAX_TOKENS)
   reflexion: Number(process.env.REFLEXION_MAX_TOKENS) || 32000, // adaptive thinking + tool-loop writes; the long-doc rewrite is the largest single output (env: REFLEXION_MAX_TOKENS)
 };
 
 // ── Per-role reasoning / caching / sampling tuning ──────────────────────────
-// The Ops research tier and Reflexion (the memory curator) opt in on ALL knobs: accuracy-first,
-// multi-step tool loops where adaptive thinking + reasoning effort + a cached system prefix actually
-// pay off. Convo and MM additionally opt in on EFFORT ONLY (CONVO_EFFORT / MM_EFFORT, default off) so
-// the two user-facing voicers can be dialed up per deploy without touching code. Every remaining role
-// runs a Haiku voicer or a micro-classifier where `effort` just adds latency, so they stay hard-off —
-// only the slots below read env, a stray <ROLE>_* var can't arm another role.
-// CAVEATS for the two voicer opt-ins:
-//   • OpenRouter's unified `reasoning` param caps effort at 'high' (toOpenRouterEffort maps xhigh/max
-//     down), so on the OpenRouter primary lane 'high'/'xhigh'/'max' are indistinguishable.
-//   • Effort ARMS reasoning on OpenRouter (the THINKING||effort gate), so it spends chain-of-thought
-//     tokens against max_tokens — watch for length-starvation on the tight voicer budgets.
-//   • MM's Anthropic FALLBACK is Sonnet 5 (structured-outputs-capable); effort is supported, so the
-//     fallback lane runs at the same effort level as the primary. No strip needed.
-// All knobs are overridable from deploy/app.env (mirrors the MAX_TOKENS per-role pattern).
+// EVERY role reads its own <ROLE>_THINKING and <ROLE>_EFFORT from env (mirrors <ROLE>_MODEL /
+// <ROLE>_MAX_TOKENS). The DEFAULTS below preserve prior behavior EXACTLY — only the Ops research tier,
+// Ops-Escalation, and Reflexion (the memory curator) think + reason (xhigh) out of the box; every
+// other role defaults OFF. So this is per-deploy opt-in: set e.g. JUDGE_EFFORT=high,
+// AUTONOME_THINKING=on, or FALLFIRM_EFFORT=medium to dial those up without a code change. `effort` is
+// applied via output_config.effort in callLLM INDEPENDENTLY of the jsonBubbles envelope, so it takes
+// effect for tool-call roles (Judge) and plain voicers alike; null = don't send it.
+// CAVEATS when you arm a role that defaults off:
+//   • MODEL TIER: the Haiku-tier defaults (autonome/fallfirm/classify/ops_mm = Haiku 4.5; Judge = Sonnet
+//     4.6) may REJECT output_config.effort on the Anthropic lane (Haiku 4.5 does). callLLM only auto-
+//     degrades on a 400 for jsonBubbles roles — a plain role hard-errors. So arming effort on a Haiku
+//     role usually means ALSO bumping <ROLE>_MODEL to a reasoning-capable slug (e.g. claude-sonnet-5).
+//   • BUDGET: effort/thinking spend chain-of-thought tokens against max_tokens. The tight caps (Judge
+//     1000, classify 20) WILL length-starve — raise the matching <ROLE>_MAX_TOKENS (now env-driven).
+//   • OpenRouter caps effort at 'high' (toOpenRouterEffort maps xhigh/max down); effort also ARMS
+//     reasoning on the OpenRouter lane (the THINKING||effort gate).
+//   • thinking + temperature are mutually exclusive on Claude 4.x — callLLM drops temp when thinking is on.
+// All knobs are overridable from deploy/app.env.
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 // `name` is the env var being parsed — used only in the warning, so an invalid OPS_ESCALATION_* value
@@ -166,17 +170,29 @@ function parseTemp(raw: string | undefined, fallback: number | null, name = 'OPS
 
 /** Adaptive extended thinking, per role. Ops + Ops-Escalation (env: OPS_THINKING / OPS_ESCALATION_THINKING). */
 export const THINKING: Record<LlmRole, boolean> = {
-  convo: false, ops: parseThinking(process.env.OPS_THINKING, true),
-  ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true, 'OPS_ESCALATION_THINKING'), ops_mm: false, classify: false,
-  autonome: false, judge: false, mm: false, fallfirm: false,
+  convo: false,
+  ops: parseThinking(process.env.OPS_THINKING, true),
+  ops_escalation: parseThinking(process.env.OPS_ESCALATION_THINKING, true, 'OPS_ESCALATION_THINKING'),
+  ops_mm: parseThinking(process.env.OPS_MM_THINKING, false, 'OPS_MM_THINKING'),
+  classify: parseThinking(process.env.CLASSIFY_THINKING, false, 'CLASSIFY_THINKING'),
+  autonome: parseThinking(process.env.AUTONOME_THINKING, false, 'AUTONOME_THINKING'),
+  judge: parseThinking(process.env.JUDGE_THINKING, false, 'JUDGE_THINKING'),
+  mm: parseThinking(process.env.MM_THINKING, false, 'MM_THINKING'),
+  fallfirm: parseThinking(process.env.FALLFIRM_THINKING, false, 'FALLFIRM_THINKING'),
   reflexion: parseThinking(process.env.REFLEXION_THINKING, true, 'REFLEXION_THINKING'),
 };
 /** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT), plus
  *  the two user-facing voicers Convo + MM (env: CONVO_EFFORT / MM_EFFORT, default off). null = don't send. */
 export const EFFORT: Record<LlmRole, EffortLevel | null> = {
-  convo: parseEffort(process.env.CONVO_EFFORT, null, 'CONVO_EFFORT'), ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
-  ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh', 'OPS_ESCALATION_EFFORT'), ops_mm: null, classify: null,
-  autonome: null, judge: null, mm: parseEffort(process.env.MM_EFFORT, null, 'MM_EFFORT'), fallfirm: null,
+  convo: parseEffort(process.env.CONVO_EFFORT, null, 'CONVO_EFFORT'),
+  ops: parseEffort(process.env.OPS_EFFORT, 'xhigh'),
+  ops_escalation: parseEffort(process.env.OPS_ESCALATION_EFFORT, 'xhigh', 'OPS_ESCALATION_EFFORT'),
+  ops_mm: parseEffort(process.env.OPS_MM_EFFORT, null, 'OPS_MM_EFFORT'),
+  classify: parseEffort(process.env.CLASSIFY_EFFORT, null, 'CLASSIFY_EFFORT'),
+  autonome: parseEffort(process.env.AUTONOME_EFFORT, null, 'AUTONOME_EFFORT'),
+  judge: parseEffort(process.env.JUDGE_EFFORT, null, 'JUDGE_EFFORT'),
+  mm: parseEffort(process.env.MM_EFFORT, null, 'MM_EFFORT'),
+  fallfirm: parseEffort(process.env.FALLFIRM_EFFORT, null, 'FALLFIRM_EFFORT'),
   reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM),

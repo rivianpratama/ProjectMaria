@@ -167,7 +167,7 @@ export type AutomationStatus = 'active' | 'paused' | 'done' | 'cancelled' | 'fai
 export type ScheduleKind = 'once' | 'cron';
 // 'reflexion' rows are the memory curator's daily pass + self-scheduled wakes: claimed by the
 // same Autonome runner but routed to a SILENT branch (never voiced, never listed to the user).
-export type AutomationSource = 'convo' | 'email' | 'ops' | 'reflexion';
+export type AutomationSource = 'convo' | 'email' | 'ops' | 'reflexion' | 'judge_daily';
 
 export interface Automation {
   id: string;

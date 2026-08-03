@@ -24,11 +24,20 @@ import { GmailReauthRequired } from '../oauth/google.js';
 import { startWatchForHandle } from './gmailWatch.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
 import { indexEmailIntoIndex, indexMode } from './indexEmail.js';
+import { scopeHistoryToUser } from '../memory/transcript.js';
 
 const POLL_MAX = Number(process.env.EMAIL_POLL_MAX || 25);
 const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60 * 60 * 1000); // hourly safety net
 const SURFACED_RING = 100; // remember the last N surfaced/judged ids to dedupe duplicate pushes
 const PENDING_CONTEXTS = 5; // recent flagged emails kept for Convo to field the follow-up
+const DIGEST_RING = 200; // remember the last N digested ids so an email is surfaced at most once, ever
+const JUDGE_INACTIVE_MS = Number(process.env.JUDGE_INACTIVE_DAYS || 3) * 24 * 60 * 60 * 1000;
+
+/** Real-time per-email judging (Gmail push/backstop). Default OFF: judging now runs once daily as a
+ *  digest (runDailyJudgePass). Flip JUDGE_REALTIME_ENABLED=true to restore instant per-arrival surfacing. */
+function realtimeJudgeEnabled(): boolean {
+  return process.env.JUDGE_REALTIME_ENABLED === 'true';
+}
 
 // Return widened to unknown: the sender is the mouth (state/mouth.ts), which reports 'sent'/'dropped'.
 // The Judge's flags are pre-voiced strings — non-critical ones serialize through the per-chat lock
@@ -226,6 +235,15 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       continue;
     }
 
+    // Daily-digest mode (default): the push/backstop path still INDEXES every email (above) so search
+    // and the deal store stay fresh in real time, but it never judges or pings per-arrival — that moved
+    // to the once-daily runDailyJudgePass. Mark handled so the watermark advances past it.
+    if (!realtimeJudgeEnabled()) {
+      seen.add(email.id);
+      newest = Math.max(newest, email.internalDate);
+      continue;
+    }
+
     const { verdict, message } = await judgeEmail(email, handle, { userMemoryBlock: userCtx, timezone: tz, recentHistory, chatId: targetChat });
     if (!verdict.important || !message) {
       // Nothing to deliver — safe to mark done so we don't re-judge it.
@@ -342,4 +360,100 @@ export function startEmailBackstop(sendFollowUp: SendFollowUp): void {
   };
   setTimeout(() => void tick(), 45_000);
   setInterval(() => void tick(), BACKSTOP_INTERVAL_MS);
+}
+
+/**
+ * The DAILY email pass — Judge as "Reflexion for email". Once each morning, for ACTIVE users only,
+ * judge the last 24h of UNREAD mail and surface anything important as ONE digest (silent when nothing
+ * matters). Each email is surfaced at most once, ever (digest_surfaced_ids ring) — never re-mentioned.
+ * READ mail keeps flowing into deal/pipeline memory continuously via the always-on index-only push
+ * path (indexEmailIntoIndex); this pass only decides what's worth telling the user about.
+ */
+export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollowUp): Promise<void> {
+  const memory = await getMemory(handle);
+  const prefs = memory?.prefs ?? {};
+  if (prefs.email_digest === false) { console.log(`[judge-daily] ${handle}: digest disabled by user`); return; }
+  const targetChat = prefs.chat_id as string | undefined;
+  if (!targetChat) { console.log(`[judge-daily] no chat_id for ${handle}; skipping`); return; }
+
+  // Active-user gate: skip at zero LLM cost if the user has gone quiet for JUDGE_INACTIVE_DAYS (default
+  // 3). Presence-tolerant like Reflexion's isDormant — a scoped window with no user line is inactive;
+  // otherwise measure recency from the newest user line (Maria's own outbound is ignored).
+  const history = await getConversation(targetChat).catch(() => []);
+  const scoped = scopeHistoryToUser(history, handle);
+  let lastUserAt = 0;
+  for (let i = scoped.length - 1; i >= 0; i--) { if (scoped[i].role === 'user') { lastUserAt = scoped[i].at ?? 0; break; } }
+  const hasUserLine = scoped.some(m => m.role === 'user');
+  const inactive = lastUserAt === 0 ? !hasUserLine : (Date.now() - lastUserAt > JUDGE_INACTIVE_MS);
+  if (inactive) { console.log(`[judge-daily] ${handle}: inactive >${Math.round(JUDGE_INACTIVE_MS / 86_400_000)}d — skipping`); return; }
+
+  const tz = (prefs.agent_tz as string | undefined) || DEFAULT_TZ;
+  const ring: string[] = Array.isArray(prefs.digest_surfaced_ids) ? (prefs.digest_surfaced_ids as string[]) : [];
+  const seen = new Set(ring);
+
+  let fetched: DealEmail[];
+  try {
+    // fetchInbox forces `is:unread newer_than:1d category:primary` — exactly last-24h unread.
+    const fb = await fetchInbox(handle, { newerThanDays: 1, maxResults: POLL_MAX });
+    fetched = fb.emails;
+  } catch (err) {
+    if (err instanceof GmailReauthRequired) { console.log(`[judge-daily] ${handle} needs Gmail re-auth; skipping`); return; }
+    console.error(`[judge-daily] fetch failed for ${handle}`, err);
+    return;
+  }
+  const unread = fetched
+    .filter(e => e.labelIds.includes('UNREAD') && !seen.has(e.id))
+    .sort((a, b) => a.internalDate - b.internalDate);
+  if (!unread.length) return; // nothing new + unread → stay silent
+
+  const [profile, medium, ownFlags, longDoc] = await Promise.all([
+    getUserProfile(handle),
+    loadMediumBundle(handle),
+    listShortTerm(handle, { kinds: ['email_flag'], limit: 8 }),
+    getLongDoc(handle),
+  ]);
+  const userCtx = renderUserMemory('judge', { profile, memory, medium, short: ownFlags, longDocMd: longDoc?.docMd ?? '' });
+
+  const important: { email: DealEmail; verdict: JudgeVerdict }[] = [];
+  for (const email of unread) {
+    seen.add(email.id); // judged this run — don't reconsider tomorrow (kept even for "not important")
+    try {
+      const { verdict, message } = await judgeEmail(email, handle, { userMemoryBlock: userCtx, timezone: tz, recentHistory: history, chatId: targetChat });
+      if (verdict.important && message) important.push({ email, verdict });
+    } catch (err) {
+      seen.delete(email.id); // transient failure — let tomorrow's pass retry this one
+      console.error(`[judge-daily] judge failed for ${email.id}`, err);
+    }
+  }
+
+  if (important.length) {
+    const lead = important.length === 1
+      ? 'morning — one thing from the last day worth a look:'
+      : `morning — ${important.length} things from the last day worth a look:`;
+    const lines = important.map(({ email, verdict }) => {
+      const due = verdict.deadlineDate ? ` (due ${verdict.deadlineDate})` : '';
+      return `• ${email.from}: ${verdict.summary}${due}`;
+    });
+    try {
+      await sendFollowUp(targetChat, [lead, ...lines].join('\n'), { record: true });
+      // Persist each surfaced email to short-term (kind email_flag): Convo reads it to field a "remind
+      // me" follow-up, and Reflexion's nightly pass folds it into long-term memory — so a surfaced-once
+      // email still becomes durable knowledge without ever being re-mentioned.
+      for (const { email, verdict } of important) {
+        await addShortTerm({
+          agentHandle: handle, chatId: targetChat, kind: 'email_flag',
+          request: email.subject, content: verdict.summary, taskId: email.id, ttlMs: PENDING_EMAIL_TTL_MS,
+          meta: {
+            from: email.from, subject: email.subject, severity: verdict.severity, category: verdict.category,
+            deadlineDate: verdict.deadlineDate, deadlineLabel: verdict.deadlineLabel, suggestReminder: verdict.suggestReminder,
+          },
+        }).catch(e => console.error(`[judge-daily] short-term write failed ${email.id}`, e));
+      }
+    } catch (err) {
+      for (const { email } of important) seen.delete(email.id); // send failed — retry the whole digest tomorrow
+      console.error(`[judge-daily] digest send failed for ${handle}`, err);
+    }
+  }
+  await setPreferences(handle, { digest_surfaced_ids: [...seen].slice(-DIGEST_RING) });
+  console.log(`[judge-daily] ${handle}: judged ${unread.length} unread, surfaced ${important.length}`);
 }

@@ -14,6 +14,7 @@ import { sweepExpiredShortTerm } from '../db/repositories/memoryShort.js';
 import { hasInFlightRequest } from '../state/opsCoordination.js';
 import { prepareAutonomeJob } from '../agents/autonome/client.js';
 import { runReflexionQueued, reflexionEnabled } from '../agents/reflexion/client.js';
+import { runDailyJudgePass } from './emailJudge.js';
 import type { Automation } from '../db/types.js';
 
 /** Build + queue the silent Reflexion run for a claimed reflexion row. The row's schedule was
@@ -74,6 +75,17 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
       if (a.scheduleKind === 'cron' && a.cron) await rescheduleAutomation(a, nextRunAt(a.cron, a.timezone, new Date()));
       else await completeAutomation(a);
       void runReflexionForAutomation(a).catch(e => console.error('[reflexion] scheduled run failed', e));
+      continue;
+    }
+
+    // EMAIL DIGEST lane: the once-daily Judge pass. It voices its own digest (unread-important only)
+    // via sendFollowUp, so unlike reflexion it isn't silent — but like reflexion it's at-most-once (a
+    // missed digest is cheap; tomorrow covers it): advance the schedule FIRST, then run DETACHED so a
+    // slow inbox scan never blocks the user reminders behind it in this batch.
+    if (a.source === 'judge_daily') {
+      if (a.scheduleKind === 'cron' && a.cron) await rescheduleAutomation(a, nextRunAt(a.cron, a.timezone, new Date()));
+      else await completeAutomation(a);
+      void runDailyJudgePass(a.agentHandle, sendFollowUp).catch(e => console.error('[judge-daily] scheduled run failed', e));
       continue;
     }
 
