@@ -87,6 +87,16 @@ export const MODELS: Record<LlmRole, { anthropic: string; openrouter: string }> 
     anthropic: process.env.REFLEXION_MODEL || 'claude-opus-4-8',
     openrouter: process.env.REFLEXION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
   },
+  // Reflexion-Delegated: the SAME curator, but on the Convo `update_memory` path — a user explicitly
+  // asked Maria to remember/adjust something on the LIVE turn, rather than the silent daily/self-wake
+  // passes. That is a narrower, well-scoped write, so it can run a lighter/cheaper tier than the daily
+  // reflection (the live deploy points its OR slug at gpt-5.6-terra, standard-reasoning at ~1/5 the
+  // per-token cost of Sol). Every knob INHERITS the base REFLEXION_* value when its own
+  // REFLEXION_DELEGATED_* override is unset, so an untouched deploy behaves exactly like `reflexion`.
+  reflexion_delegated: {
+    anthropic: process.env.REFLEXION_DELEGATED_MODEL || process.env.REFLEXION_MODEL || 'claude-opus-4-8',
+    openrouter: process.env.REFLEXION_DELEGATED_MODEL_OPENROUTER || process.env.REFLEXION_MODEL_OPENROUTER || 'anthropic/claude-opus-4.8',
+  },
 };
 
 export const MAX_TOKENS: Record<LlmRole, number> = {
@@ -113,6 +123,7 @@ export const MAX_TOKENS: Record<LlmRole, number> = {
   mm: Number(process.env.MM_MAX_TOKENS) || 8192, // reads media + writes the {analysis, bubbles} envelope in one pass (env: MM_MAX_TOKENS)
   fallfirm: Number(process.env.FALLFIRM_MAX_TOKENS) || 8192, // raise if arming FALLFIRM_EFFORT/THINKING (env: FALLFIRM_MAX_TOKENS)
   reflexion: Number(process.env.REFLEXION_MAX_TOKENS) || 32000, // adaptive thinking + tool-loop writes; the long-doc rewrite is the largest single output (env: REFLEXION_MAX_TOKENS)
+  reflexion_delegated: Number(process.env.REFLEXION_DELEGATED_MAX_TOKENS) || Number(process.env.REFLEXION_MAX_TOKENS) || 32000, // mirrors reflexion (env: REFLEXION_DELEGATED_MAX_TOKENS, falls back to REFLEXION_MAX_TOKENS)
 };
 
 // ── Per-role reasoning / caching / sampling tuning ──────────────────────────
@@ -180,6 +191,7 @@ export const THINKING: Record<LlmRole, boolean> = {
   mm: parseThinking(process.env.MM_THINKING, false, 'MM_THINKING'),
   fallfirm: parseThinking(process.env.FALLFIRM_THINKING, false, 'FALLFIRM_THINKING'),
   reflexion: parseThinking(process.env.REFLEXION_THINKING, true, 'REFLEXION_THINKING'),
+  reflexion_delegated: parseThinking(process.env.REFLEXION_DELEGATED_THINKING ?? process.env.REFLEXION_THINKING, true, 'REFLEXION_DELEGATED_THINKING'),
 };
 /** Reasoning effort, per role. Ops + Ops-Escalation (env: OPS_EFFORT / OPS_ESCALATION_EFFORT), plus
  *  the two user-facing voicers Convo + MM (env: CONVO_EFFORT / MM_EFFORT, default off). null = don't send. */
@@ -194,6 +206,7 @@ export const EFFORT: Record<LlmRole, EffortLevel | null> = {
   mm: parseEffort(process.env.MM_EFFORT, null, 'MM_EFFORT'),
   fallfirm: parseEffort(process.env.FALLFIRM_EFFORT, null, 'FALLFIRM_EFFORT'),
   reflexion: parseEffort(process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_EFFORT'),
+  reflexion_delegated: parseEffort(process.env.REFLEXION_DELEGATED_EFFORT ?? process.env.REFLEXION_EFFORT, 'xhigh', 'REFLEXION_DELEGATED_EFFORT'),
 };
 /** Cache the large, stable system prefix, per role. Ops + Ops-Escalation (env: OPS_CACHE_SYSTEM / OPS_ESCALATION_CACHE_SYSTEM),
  *  plus Convo (env: CONVO_CACHE_SYSTEM, default on). Convo's ~28k-token persona is byte-identical every turn and far over the
@@ -210,6 +223,7 @@ export const CACHE_SYSTEM: Record<LlmRole, boolean> = {
   ops_escalation: parseBoolEnv(process.env.OPS_ESCALATION_CACHE_SYSTEM, true), ops_mm: false, classify: false,
   autonome: false, judge: false, mm: false, fallfirm: false,
   reflexion: parseBoolEnv(process.env.REFLEXION_CACHE_SYSTEM, true), // multi-step native loop re-sends the big prefix every step
+  reflexion_delegated: parseBoolEnv(process.env.REFLEXION_DELEGATED_CACHE_SYSTEM ?? process.env.REFLEXION_CACHE_SYSTEM, true),
 };
 /** Sampling temperature, per role. Ops + Ops-Escalation (env: OPS_TEMPERATURE / OPS_ESCALATION_TEMPERATURE). null = don't send it.
  *  NOTE: temperature and extended thinking are mutually exclusive on Claude 4.x — the Anthropic path
@@ -219,6 +233,7 @@ export const TEMPERATURE: Record<LlmRole, number | null> = {
   ops_escalation: parseTemp(process.env.OPS_ESCALATION_TEMPERATURE, null, 'OPS_ESCALATION_TEMPERATURE'), ops_mm: null, classify: null,
   autonome: null, judge: null, mm: null, fallfirm: null,
   reflexion: parseTemp(process.env.REFLEXION_TEMPERATURE, null, 'REFLEXION_TEMPERATURE'),
+  reflexion_delegated: parseTemp(process.env.REFLEXION_DELEGATED_TEMPERATURE ?? process.env.REFLEXION_TEMPERATURE, null, 'REFLEXION_DELEGATED_TEMPERATURE'),
 };
 
 // Per-role PRIMARY provider (<ROLE>_PROVIDER in .env). Defaults to Anthropic so existing
@@ -260,6 +275,9 @@ export const PROVIDERS: Record<LlmRole, LlmProvider> = {
   // deliberate exception besides the Judge/escalation lane: memory curation runs the strongest
   // first-party tier, and both slugs point at the same model anyway (tier over lane diversity).
   reflexion: parseProvider('REFLEXION_PROVIDER', 'anthropic'),
+  // Inherits reflexion's primary lane when REFLEXION_DELEGATED_PROVIDER is unset (so the live
+  // openrouter deploy carries over, and Terra runs on OR); set it to pin the delegated path.
+  reflexion_delegated: parseProvider('REFLEXION_DELEGATED_PROVIDER', parseProvider('REFLEXION_PROVIDER', 'anthropic')),
 };
 
 // ── Ops failure escalation (orchestration knobs; the model/provider live in the role above) ──

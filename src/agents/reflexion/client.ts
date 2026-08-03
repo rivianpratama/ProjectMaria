@@ -26,7 +26,7 @@ import { buildReflexionSeed } from './seedBuilder.js';
 import { dealStatusMoves } from '../../pipeline/queries.js';
 import { scopeHistoryToUser } from '../../memory/transcript.js';
 import type { ReflexionTask } from '../types.js';
-import type { LlmMessage } from '../../llm/types.js';
+import type { LlmMessage, LlmRole } from '../../llm/types.js';
 import type { StoredMessage } from '../../db/types.js';
 
 const MAX_STEPS = Number(process.env.REFLEXION_MAX_STEPS) || 12;
@@ -175,6 +175,10 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
   const messages: LlmMessage[] = [{ role: 'user', content: wrapPrompt(seedParts.join('\n\n')) }];
   const ctx: ReflexionRunCtx = { task, tz, writes: 0, wakes: 0, dealWrites: 0, dealAsks: 0 };
   const system = loadContext('reflexion');
+  // A Convo-delegated update_memory run (a user explicitly asked Maria to remember something on the
+  // live turn) uses the lighter reflexion_delegated model tier; the silent daily/self-wake passes stay
+  // on the full reflexion tier. Same persona + tools + guards — only the model/effort config differs.
+  const llmRole: LlmRole = task.trigger === 'delegated' ? 'reflexion_delegated' : 'reflexion';
 
   // Delegated runs get a delegation-typed event too (same pattern as the Ops/MM runners), so the
   // dashboard draws the Convo → Reflexion edge; scheduled runs enter via reflexion:start below.
@@ -188,7 +192,7 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
       let changelog = '';
       for (let step = 0; step < MAX_STEPS; step++) {
         const res = await callLLM({
-          role: 'reflexion',
+          role: llmRole,
           system,
           tools: REFLEXION_TOOLS, // NATIVE tools — a real multi-turn loop, plain-text finish
           messages,
@@ -216,7 +220,7 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
         // Ran out of steps mid-curation — ask for the changelog with tools withheld. Partials are
         // safe: every write was append/supersede, and the next pass reconciles the rest.
         const final = await callLLM({
-          role: 'reflexion',
+          role: llmRole,
           system,
           messages: [...messages, { role: 'user', content: 'Step budget exhausted. Write the one-paragraph internal changelog of what you changed so far and what remains for the next pass.' }],
           trace: { chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:final' },
