@@ -91,6 +91,11 @@ export interface SlowLlmCall {
   provider: string;
   model: string;
   latencyMs: number;
+  // Split tokens (not just the total) so the dashboard can price the call — input, output and
+  // cache reads bill at different rates (see estimateCostUsd).
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
   totalTokens: number;
   handle: string | null;
   chatId: string | null;
@@ -263,7 +268,7 @@ export async function listSlowestCalls(since: number, limit = 20): Promise<SlowL
   try {
     const { data, error } = await supabase
       .from('token_usage')
-      .select('created_at, role, label, provider, model, latency_ms, total_tokens, handle, chat_id')
+      .select('created_at, role, label, provider, model, latency_ms, input_tokens, output_tokens, cache_read_input_tokens, total_tokens, handle, chat_id')
       .eq('status', 'ok')
       .not('latency_ms', 'is', null)
       .gte('created_at', new Date(since).toISOString())
@@ -277,6 +282,9 @@ export async function listSlowestCalls(since: number, limit = 20): Promise<SlowL
       provider: r.provider as string,
       model: r.model as string,
       latencyMs: num(r.latency_ms),
+      inputTokens: num(r.input_tokens),
+      outputTokens: num(r.output_tokens),
+      cacheReadTokens: num(r.cache_read_input_tokens),
       totalTokens: num(r.total_tokens),
       handle: (r.handle as string | null) ?? null,
       chatId: (r.chat_id as string | null) ?? null,

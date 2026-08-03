@@ -36,11 +36,11 @@ export const LLM_HTML = `
 </div>
 <h3 class="sh">By role / provider / model</h3>
 <div class="tablewrap"><table class="t" id="llm-roles"><thead><tr>
-<th>role</th><th>provider</th><th>model</th><th>calls</th><th>errors</th><th>fallbacks</th><th>avg</th><th>p95</th><th>tokens</th>
+<th>role</th><th>provider</th><th>model</th><th>calls</th><th>errors</th><th>fallbacks</th><th>avg</th><th>p95</th><th>tokens</th><th>est. cost</th>
 </tr></thead><tbody></tbody></table></div>
 <h3 class="sh">Slowest calls</h3>
 <div class="tablewrap"><table class="t" id="llm-slow"><thead><tr>
-<th>when</th><th>role</th><th>label</th><th>provider</th><th>model</th><th>latency</th><th>tokens</th><th>handle</th>
+<th>when</th><th>role</th><th>label</th><th>provider</th><th>model</th><th>latency</th><th>tokens</th><th>est. cost</th><th>handle</th>
 </tr></thead><tbody></tbody></table></div>
 <h3 class="sh">Recent errors <span id="llm-errors-note"></span></h3>
 <div class="tablewrap"><table class="t" id="llm-errors"><thead><tr>
@@ -58,6 +58,15 @@ export const LLM_JS = `
     return '<div class="cardbox"><div class="ct">'+M.esc(t)+'</div><div class="cv">'+v+'</div>'+(s?'<div class="cs">'+s+'</div>':'')+'</div>';
   }
   function fmtUsd(v){ return '$'+(v>=10 ? v.toFixed(2) : v.toFixed(3)); }
+  // Per-call $ estimate. A single call runs from a few cents down to tiny fractions of a cent, so
+  // this shows finer precision than fmtUsd and floors the display at a tenth of a cent instead of
+  // printing a misleading '$0.000'. Escape the '<' at the call site (M.esc) — it lands in innerHTML.
+  function fmtUsdCall(v){
+    if (!v) return '$0';
+    if (v>=1) return '$'+v.toFixed(2);
+    if (v>=0.001) return '$'+v.toFixed(3);
+    return '<$0.001';
+  }
   // Credit balance can go negative (account overdrawn), so keep the sign: '-$0.16', not '$-0.160'.
   function fmtSignedUsd(v){ return (v<0?'-$':'$')+Math.abs(v).toFixed(2); }
   // OpenRouter credit runway. Omitted entirely when the API had no key / was unreachable (null),
@@ -146,6 +155,7 @@ export const LLM_JS = `
       renderToday(j.today||{}, j.openrouter);
       document.getElementById('llm-cards').innerHTML =
         card('calls ('+M.esc(j.since)+')', M.fmtNum(t.calls||0), M.fmtNum(t.inputTokens||0)+' in \\u00B7 '+M.fmtNum(t.outputTokens||0)+' out')
+        + card('est. cost ('+M.esc(j.since)+')', fmtUsd(t.estCostUsd||0), 'tokens \\u00D7 model price')
         + card('total tokens', M.fmtNum(t.totalTokens||0), 'incl. cache')
         + card('error rate', M.pct((j.errorRate||{}).rate||0), (t.errors||0)+' failed calls')
         + card('fallback rate', M.pct((j.fallbackRate||{}).rate||0), (t.fallbacks||0)+' served by the fallback lane');
@@ -168,8 +178,9 @@ export const LLM_JS = `
           + '<td>'+(r.errors?('<span style="color:var(--err)">'+r.errors+'</span>'):'0')+'</td>'
           + '<td>'+(r.fallbacks?('<span style="color:var(--warn)">'+r.fallbacks+'</span>'):'0')+'</td>'
           + '<td>'+M.esc(M.fmtMs(r.avgLatencyMs))+'</td><td>'+M.esc(M.fmtMs(r.p95LatencyMs))+'</td>'
-          + '<td>'+M.fmtNum(r.totalTokens)+'</td></tr>';
-      }).join('') : '<tr><td colspan="9"><div class="empty">no calls in this window</div></td></tr>';
+          + '<td>'+M.fmtNum(r.totalTokens)+'</td>'
+          + '<td>'+M.esc(fmtUsd(r.estCostUsd||0))+'</td></tr>';
+      }).join('') : '<tr><td colspan="10"><div class="empty">no calls in this window</div></td></tr>';
 
       var sb = document.querySelector('#llm-slow tbody');
       var slow = j.slowest||[];
@@ -177,8 +188,9 @@ export const LLM_JS = `
         return '<tr><td>'+M.esc(M.fmtDateTime(r.createdAt))+'</td><td>'+M.esc(r.role)+'</td><td>'+M.esc(r.label||'\\u2014')+'</td>'
           + '<td>'+M.esc(r.provider)+'</td><td>'+M.esc(r.model)+'</td>'
           + '<td><b>'+M.esc(M.fmtMs(r.latencyMs))+'</b></td><td>'+M.fmtNum(r.totalTokens)+'</td>'
+          + '<td>'+M.esc(fmtUsdCall(r.estCostUsd||0))+'</td>'
           + '<td>'+(r.handle?('<a href="'+M.buildHash('memory',[r.handle])+'">'+M.esc(r.handle)+'</a>'):'\\u2014')+'</td></tr>';
-      }).join('') : '<tr><td colspan="8"><div class="empty">no latency data yet</div></td></tr>';
+      }).join('') : '<tr><td colspan="9"><div class="empty">no latency data yet</div></td></tr>';
 
       // Recent errors: durable status='error' rows (see recordLlmError). Full message in the cell's
       // title attribute; the cell shows a truncated, HTML-escaped preview in the error color.

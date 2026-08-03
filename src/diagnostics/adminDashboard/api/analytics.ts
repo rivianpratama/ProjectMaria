@@ -87,21 +87,29 @@ export function registerAnalyticsRoutes(router: Router): void {
           todaySpend(),
           cached('openrouter-credits', 300_000, openrouterCredits),
         ]);
-        const totals = roleStats.reduce((acc, s) => ({
+        // Attach a $ estimate to every row and call (tokens × model price; see estimateCostUsd).
+        // A smoke alarm, not an invoice — the rate table is coarse and cache reads are billed at
+        // 10% of input. Roles are sorted by cost so the biggest spenders surface at the top.
+        const roleStatsWithCost = roleStats
+          .map(s => ({ ...s, estCostUsd: estimateCostUsd(s.model, s) }))
+          .sort((a, b) => b.estCostUsd - a.estCostUsd);
+        const slowestWithCost = slowest.map(s => ({ ...s, estCostUsd: estimateCostUsd(s.model, s) }));
+        const totals = roleStatsWithCost.reduce((acc, s) => ({
           calls: acc.calls + s.calls,
           errors: acc.errors + s.errors,
           fallbacks: acc.fallbacks + s.fallbacks,
           totalTokens: acc.totalTokens + s.totalTokens,
           inputTokens: acc.inputTokens + s.inputTokens,
           outputTokens: acc.outputTokens + s.outputTokens,
-        }), { calls: 0, errors: 0, fallbacks: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0 });
+          estCostUsd: acc.estCostUsd + s.estCostUsd,
+        }), { calls: 0, errors: 0, fallbacks: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, estCostUsd: 0 });
         const denom = totals.calls + totals.errors;
         return {
           since: windowKey,
           driver,
-          roleStats,
+          roleStats: roleStatsWithCost,
           hourly,
-          slowest,
+          slowest: slowestWithCost,
           errors,
           today,
           openrouter,
