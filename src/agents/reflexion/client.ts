@@ -63,6 +63,18 @@ export function isQuietSinceLastDaily(opts: {
   return lastUserMessageAt(opts.history) <= opts.lastDailyAt && opts.freshShortCount === 0;
 }
 
+/** Dormant = the user has sent Maria NO message within the conversation window (~7 days). Such a
+ *  user may still have a connected inbox flagging emails and deals aging on the calendar, but they
+ *  are not interacting with Maria — a daily curation run would spend Opus on a ghost. This is a
+ *  HARDER gate than isQuietSinceLastDaily: it overrides the short-term and pipeline-hygiene signals
+ *  so an inactive-but-email-connected user stays at zero LLM cost. A user who chatted at all in the
+ *  window is NOT dormant and still gets the finer quiet gate (so a real quiet day still captures an
+ *  overnight email flag or a due deal-status flip). Robust to missing timestamps — it counts the
+ *  PRESENCE of an inbound line, never its `at`. Pass the ALREADY-scoped history (this user's lines). */
+export function isDormant(scopedHistory: StoredMessage[]): boolean {
+  return !scopedHistory.some(m => m.role === 'user');
+}
+
 // Per-handle serialization: daily + delegated + wake runs for one user never interleave — a
 // second trigger queues and re-reads fresh state when it starts (back-to-back runs are cheap
 // no-ops thanks to the quiet gate). Strictly the OUTER lock: the memory repos' withHandleLock
@@ -110,7 +122,18 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     ]);
     // Scope to THIS user's rows first: another participant chatting in a shared/mis-bound
     // thread must not count as added material for this user's daily curation.
-    if (isQuietSinceLastDaily({ history: scopeHistoryToUser(history, handle), lastDailyAt: lastDaily, freshShortCount: freshShort.length })) {
+    const scoped = scopeHistoryToUser(history, handle);
+    // Dormant-user cost guard (the strongest lever): a user with ZERO inbound messages in the window
+    // is not interacting with Maria — even if a connected inbox is still flagging emails or their
+    // deals are aging. Skip for zero Opus, deliberately IGNORING the short-term and hygiene signals a
+    // ghost's inbox generates. A user who chatted at all in the window falls through to the finer gate
+    // below, so a genuinely-active user's quiet day still captures overnight flags and due flips.
+    if (isDormant(scoped)) {
+      record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:skipped', detail: { reason: 'dormant: no inbound chat in the conversation window; email/hygiene activity ignored to keep an inactive user at zero LLM cost' } });
+      await markRunComplete(handle, 'daily'); // advance the anchor so tomorrow measures from today
+      return;
+    }
+    if (isQuietSinceLastDaily({ history: scoped, lastDailyAt: lastDaily, freshShortCount: freshShort.length })) {
       // Deals age against the calendar even when the chat is silent, so a quiet day still runs when
       // a status flip is due (one cheap DB read). Only a genuinely-idle-AND-clean day skips.
       if (!(await hasHygieneWork(handle, Date.now()))) {

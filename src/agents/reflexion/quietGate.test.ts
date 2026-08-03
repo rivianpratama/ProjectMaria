@@ -7,7 +7,7 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isQuietSinceLastDaily, lastUserMessageAt } from './client.js';
+import { isQuietSinceLastDaily, lastUserMessageAt, isDormant } from './client.js';
 import { scopeHistoryToUser } from '../../memory/transcript.js';
 import type { StoredMessage } from '../../db/types.js';
 
@@ -29,6 +29,18 @@ test('lastUserMessageAt returns the newest USER message, ignoring later assistan
 test('lastUserMessageAt is 0 when the window holds no user messages', () => {
   assert.equal(lastUserMessageAt([msg('assistant', after), msg('assistant', after + 1)]), 0);
   assert.equal(lastUserMessageAt([]), 0);
+});
+
+// ── isDormant (the zero-cost guard for an email-connected user who never chats) ──
+
+test('isDormant: a window with no inbound user message is dormant (overrides email/hygiene activity)', () => {
+  assert.equal(isDormant([]), true, 'empty window → dormant');
+  assert.equal(isDormant([msg('assistant', after), msg('assistant', after + 1)]), true, 'assistant-only → dormant');
+});
+
+test('isDormant: any inbound message makes the user active, even an untimed one', () => {
+  assert.equal(isDormant([msg('user', before)]), false, 'one inbound → active');
+  assert.equal(isDormant([{ role: 'user', content: 'hey' } as StoredMessage]), false, 'inbound counts with no `at` (timestamp-robust)');
 });
 
 // ── isQuietSinceLastDaily ────────────────────────────────────────────────────
