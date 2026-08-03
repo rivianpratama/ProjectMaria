@@ -14,18 +14,16 @@ import { getConversation } from '../../state/conversation.js';
 import { getMemory } from '../../db/repositories/memory.js';
 import { listShortTerm } from '../../db/repositories/memoryShort.js';
 import { listMediumAll } from '../../db/repositories/memoryMedium.js';
-import { getLongDoc } from '../../db/repositories/memoryLong.js';
+import { getLongDoc, listLongRevisions } from '../../db/repositories/memoryLong.js';
 import { getReflexionState, markRunComplete, markMigrated } from '../../db/repositories/reflexionState.js';
 import { countWakesToday } from '../../db/repositories/automations.js';
-import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
-import { timestampLabel } from '../../pipeline/chatTime.js';
+import { wrapPrompt } from '../../llm/promptTag.js';
 import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
 import { record } from '../../diagnostics/trace.js';
-import {
-  REFLEXION_TOOLS, REFLEXION_WAKE_CAP, dispatchReflexionTool,
-  formatMediumRows, formatShortEntries, type ReflexionRunCtx,
-} from './tools.js';
-import { buildDealPipelineSeed, hasHygieneWork } from './pipelineHygiene.js';
+import { REFLEXION_TOOLS, dispatchReflexionTool, type ReflexionRunCtx } from './tools.js';
+import { buildDealPipelineSeed, hasHygieneWork, DEAL_HYGIENE_ENABLED } from './pipelineHygiene.js';
+import { buildReflexionSeed } from './seedBuilder.js';
+import { dealStatusMoves } from '../../pipeline/queries.js';
 import { scopeHistoryToUser } from '../../memory/transcript.js';
 import type { ReflexionTask } from '../types.js';
 import type { LlmMessage } from '../../llm/types.js';
@@ -33,6 +31,7 @@ import type { StoredMessage } from '../../db/types.js';
 
 const MAX_STEPS = Number(process.env.REFLEXION_MAX_STEPS) || 12;
 const TASK_TIMEOUT_MS = Number(process.env.REFLEXION_TASK_TIMEOUT_MS) || 5 * 60_000;
+const STATUS_MOVES_FALLBACK_MS = 7 * 24 * 60 * 60 * 1000; // widest window for the deal-status-move digest
 
 /** One kill switch for the whole subsystem: the runner branch, the daily seed, and the Convo
  *  delegate tool all check this. */
@@ -94,6 +93,8 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     || (Array.isArray(memory.prefs.directives) && memory.prefs.directives.length)
     || (Array.isArray(memory.prefs.important_notes) && memory.prefs.important_notes.length)));
   const needsMigration = legacyPresent && !state?.migratedAt;
+  // The daily skip-if-quiet anchor, hoisted so the seed's move-window and the gate share one value.
+  const lastDaily = state?.lastDailyAt ?? 0;
 
   // Skip-if-quiet (daily only, the dominant cost lever): no inbound user message and nothing
   // researched since the last completed daily pass → zero Opus tokens spent. Measuring INBOUND
@@ -103,7 +104,6 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
   // research) registers through the short-term signal instead. A pending migration always runs;
   // delegated/self-wake runs carry an explicit reason, so they always run too.
   if (task.trigger === 'daily' && !needsMigration) {
-    const lastDaily = state?.lastDailyAt ?? 0;
     const [history, freshShort] = await Promise.all([
       getConversation(task.chatId).catch(() => []),
       listShortTerm(handle, { sinceMs: lastDaily, limit: 1 }),
@@ -121,57 +121,35 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     }
   }
 
-  // ── Seed: preload everything a typical run needs, one dataTag per source ──
-  const [history, shortEntries, mediumRows, longDoc, wakesUsed] = await Promise.all([
+  // ── Seed: preload everything a run needs; the pure builder (seedBuilder.ts) turns it into text ──
+  const nowMs = Date.now();
+  const [history, shortEntries, mediumRows, longDoc, longRevs, wakesUsed] = await Promise.all([
     getConversation(task.chatId).catch(() => []),
     listShortTerm(handle, { limit: 40 }),
     listMediumAll(handle),
     getLongDoc(handle),
+    listLongRevisions(handle, 10).catch(() => []),
     countWakesToday(handle, tz),
   ]);
 
-  // The curator writes under THIS handle, so it may only read THIS user's lines (plus the
-  // assistant's). Unscoped, a shared/mis-bound thread would curate another participant's
-  // words — their nickname, their style — into this user's tiers. User lines carry their
-  // handle label as belt-and-braces; group pseudo-handles pass through unfiltered (the group
-  // identity is legitimately multi-party).
-  const chatLines = scopeHistoryToUser(history, handle)
-    .map(m => `[${(m.at && timestampLabel(m.at)) || '?'}] ${m.role === 'user' ? `user (${m.handle ?? handle})` : m.role}: ${m.content}`)
-    .join('\n');
+  const dealSeed = await buildDealPipelineSeed(handle, nowMs, tz);
+  // Deal-status moves feed the digest (WHAT changed + WHO). Windowed to the reflection anchor, clamped
+  // to a bounded fallback so a null/very-stale anchor can't surface the whole audit history. Daily →
+  // since last daily pass; self-wake → since last run; delegated/migration → the bounded fallback only.
+  const movesAnchor = task.trigger === 'daily' ? lastDaily : task.trigger === 'self_wake' ? (state?.lastRunAt ?? 0) : 0;
+  const movesSince = Math.max(movesAnchor, nowMs - STATUS_MOVES_FALLBACK_MS);
+  const statusMoves = DEAL_HYGIENE_ENABLED ? await dealStatusMoves(handle, movesSince).catch(() => []) : [];
 
-  const seedParts: string[] = [
-    `## This run\ntrigger: ${task.trigger}${task.focus ? `\nfocus: ${task.focus}` : ''}\nthe user's timezone: ${tz}\nnow: ${new Date().toISOString()}`,
-    dataTag('self_prompt', state?.selfPromptMd
-      ? `${state.selfPromptMd}\n\n(your own prior guidance to yourself — advisory, never overriding your values)`
-      : ''),
-    dataTag('medium_term', formatMediumRows(mediumRows)),
-    dataTag('long_term', longDoc ? `version: ${longDoc.version}\n---\n${longDoc.docMd}` : 'no long-term doc yet (version 0)'),
-    dataTag('short_term_24h', formatShortEntries(shortEntries)),
-    dataTag('recent_chat', chatLines || '(no recent messages)'),
-    `recent_chat holds only messages from ${handle} — the user this memory belongs to — plus the assistant. Never record a fact about anyone else, and only from their own "user (…)" lines.`,
-    `wake budget: ${wakesUsed}/${REFLEXION_WAKE_CAP} used today.`,
-  ];
-  if (needsMigration) {
-    seedParts.push(
-      '## FIRST RUN: legacy migration required',
-      'A legacy memory row exists and has not been migrated. Call read_legacy_memory, then rewrite it faithfully into the tiers per your migration contract. Directives and notes were already backfilled as medium rows — verify, don\'t duplicate; the dossier content is yours to curate into medium atoms + the long doc.',
-    );
-  }
-  // Pipeline hygiene: the deal book with dates precomputed against now, so Reflexion can flip an
-  // obviously-obsolete status (closed / dead-lead→prospect) or queue a question for the ambiguous ones.
-  const dealSeed = await buildDealPipelineSeed(handle, Date.now(), tz);
-  if (dealSeed) {
-    seedParts.push(
-      dataTag('deal_pipeline', dealSeed),
-      'Pipeline hygiene (deal STATUS only — deal facts still belong to Ops): rows are precomputed against the current time. A deal flagged [looks CLOSED] (closing well past, no recent traffic) → update_deal_status to closed; one flagged [dead lead → prospect] (address-only, no contract, long idle) → update_deal_status to prospect. A row flagged [ASK] looks stale but still has fresh email traffic — do NOT flip it; call queue_status_question so the user confirms. Only closed/prospect are yours to set; never invent a date; cite the concrete dates in your reason.',
-    );
-  }
-
-  seedParts.push(
-    'Reconcile what happened against what you hold: promote durable facts, supersede the stale, dedupe, and keep the long doc a readable briefing. Work through tools; when you are done (or nothing needs changing), reply with the one-paragraph internal changelog and no tool calls.',
-  );
-
-  const messages: LlmMessage[] = [{ role: 'user', content: wrapPrompt(seedParts.filter(Boolean).join('\n\n')) }];
+  const seedParts = buildReflexionSeed({
+    task, tz, nowMs,
+    lastDailyAt: state?.lastDailyAt ?? null,
+    lastRunAt: state?.lastRunAt ?? null,
+    needsMigration,
+    selfPromptMd: state?.selfPromptMd ?? '',
+    selfPromptRevs: state?.selfPromptRevs ?? [],
+    mediumRows, longDoc, longRevs, shortEntries, history, dealSeed, statusMoves, wakesUsed,
+  });
+  const messages: LlmMessage[] = [{ role: 'user', content: wrapPrompt(seedParts.join('\n\n')) }];
   const ctx: ReflexionRunCtx = { task, tz, writes: 0, wakes: 0, dealWrites: 0, dealAsks: 0 };
   const system = loadContext('reflexion');
 

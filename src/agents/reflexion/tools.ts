@@ -13,7 +13,7 @@ import { getLongDoc, saveLongDoc, listLongRevisions } from '../../db/repositorie
 import { getMemory, setPreference } from '../../db/repositories/memory.js';
 import { saveSelfPrompt, SELF_PROMPT_MAX_CHARS } from '../../db/repositories/reflexionState.js';
 import { createAutomation, countWakesToday, deriveDedupeKey, listAutomations } from '../../db/repositories/automations.js';
-import { findDealsByAgent, updateDealStatus } from '../../db/repositories/deals.js';
+import { findDealsByAgent, updateDealStatus, statusAuditLine } from '../../db/repositories/deals.js';
 import { getContractFactsForDeals } from '../../db/repositories/contractFacts.js';
 import {
   evaluateDeal, DEAL_HYGIENE_ENABLED, CLOSE_MIN_DAYS, STALE_DAYS, DEMOTE_DAYS, DEAL_FLIP_CAP, DEAL_ASK_CAP,
@@ -207,7 +207,10 @@ export function formatMediumRows(rows: MediumEntry[]): string {
   return rows.map(r => {
     const slot = r.key ? ` key=${r.key}` : '';
     const lineage = r.supersededBy ? ` → superseded by ${r.supersededBy}` : '';
-    return `[${r.id}] (${r.kind}/${r.status}${slot}) ${r.body}${lineage}`;
+    // Date each row so the curator can see "have I already recorded this, and when?" — the one
+    // genuinely undated block in the seed (chat/short-term/deals all carry their own stamps).
+    const when = ` @ ${new Date(r.updatedAt).toISOString().slice(0, 10)}`;
+    return `[${r.id}] (${r.kind}/${r.status}${slot}${when}) ${r.body}${lineage}`;
   }).join('\n');
 }
 
@@ -425,8 +428,7 @@ export async function dispatchReflexionTool(
         if (newStatus === 'prospect' && !view.suggestProspect) {
           return `update_deal_status: ${deal.addressLine1} doesn't meet the prospect-demotion thresholds (no contract facts, no closing date, idle ≥${DEMOTE_DAYS}d) — refused`;
         }
-        const stamp = new Date().toISOString().slice(0, 10);
-        const prev = await updateDealStatus(deal.id, newStatus, p => `[status ${stamp}] ${p}→${newStatus} — reflexion: ${reason}`);
+        const prev = await updateDealStatus(deal.id, newStatus, p => statusAuditLine(p, newStatus, 'reflexion', reason));
         if (prev == null) return `update_deal_status: ${deal.addressLine1} vanished before the write — skipped`;
         ctx.dealWrites++;
         record({ type: 'event', chatId: ctx.task.chatId, handle, taskId: ctx.task.id, label: 'reflexion:deal_status_changed', detail: { dealId: deal.id, address: deal.addressLine1, from: prev, to: newStatus, reason } });

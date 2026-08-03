@@ -29,7 +29,7 @@ import {
   financialSummary, dealDateLedger, type FinancialSummary, type DealLedgerView,
 } from '../../pipeline/queries.js';
 import { describeDateVsToday, describeAgeDays, overdueDays } from '../../pipeline/dateAge.js';
-import { updateDealStatus } from '../../db/repositories/deals.js';
+import { updateDealStatus, statusAuditLine } from '../../db/repositories/deals.js';
 import type { DealStatus, Automation } from '../../db/types.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
@@ -921,10 +921,9 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
         const deal = r.deal;
         if (deal.status === newStatus) return { result: `${deal.addressLine1} is already ${newStatus} — no change made.` };
         const reason = String(input.reason ?? '').trim();
-        const stamp = new Date().toISOString().slice(0, 10);
         // Locked, audited status write: serialized per deal so a concurrent Reflexion flip can't clobber
         // the notes, and the audit line records the prior status + who/why for reversibility.
-        const prev = await updateDealStatus(deal.id, newStatus, p => `[status ${stamp}] ${p}→${newStatus} — user request${reason ? `: ${reason}` : ''}`);
+        const prev = await updateDealStatus(deal.id, newStatus, p => statusAuditLine(p, newStatus, 'user', reason));
         if (prev == null) return { result: `${deal.addressLine1} could not be updated (it may have just been removed).` };
         return { result: `${deal.addressLine1} status updated: ${prev} → ${newStatus}.` };
       }

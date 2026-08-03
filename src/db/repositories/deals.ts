@@ -137,6 +137,56 @@ export async function searchDealsByAddress(handle: string, query: string): Promi
   });
 }
 
+// ── Status audit trail (deals.notes) ─────────────────────────────────────────
+// deals.notes doubles as an append-only, dated audit log of status changes. The format lives HERE,
+// beside its only writer (updateDealStatus), so the writers and the parser can never drift. Three
+// actors change status: the user (Ops tool), Reflexion's hygiene sweep, and the contract hook.
+
+export type DealStatusActor = 'reflexion' | 'user' | 'contract';
+
+export interface DealStatusMove {
+  at: number;               // epoch ms parsed from the stamp
+  from: string;             // prior DealStatus
+  to: string;               // new DealStatus
+  actor: DealStatusActor;
+}
+
+const STATUS_REASON_MAX = 200;
+// Tolerates BOTH the legacy UTC date-only stamp ("2026-08-03") on rows already in prod AND the
+// current full-ISO instant. `— ` is U+2014; `→` is U+2192 (both non-ASCII — do not "fix" them).
+const STATUS_LINE_RE = /^\[status ([^\]]+)\] (\S+)→(\S+) — (reflexion|user request|contract)\b/;
+
+/** Neutralize a status reason before it enters the newline-delimited notes blob: collapse all
+ *  whitespace (kills the newline that would forge a second audit line), defang a literal "[status "
+ *  prefix, and hard-cap length. Sanitizing at the WRITE site is the charter §10.1 backstop — a
+ *  parse-time screen can't fix rows already written. */
+export function sanitizeStatusReason(reason: string): string {
+  return reason.replace(/\s+/g, ' ').replace(/\[status /gi, '[status_ ').trim().slice(0, STATUS_REASON_MAX);
+}
+
+/** The single audit-line builder every status writer uses. A full-ISO stamp makes a delta filter
+ *  exact and timezone-correct (the old date-only stamp shifted evening-local moves a day). */
+export function statusAuditLine(prev: DealStatus, next: DealStatus, actor: DealStatusActor, reason = ''): string {
+  const who = actor === 'user' ? 'user request' : actor;
+  const clean = sanitizeStatusReason(reason);
+  return `[status ${new Date().toISOString()}] ${prev}→${next} — ${who}${clean ? `: ${clean}` : ''}`;
+}
+
+/** Parse the status-change audit lines out of a notes blob. Skips every non-matching line (notes is
+ *  free text), tolerates the legacy date-only stamp, and keeps only moves at/after `sinceMs`. */
+export function parseStatusMoves(notes: string | null | undefined, sinceMs = 0): DealStatusMove[] {
+  if (!notes) return [];
+  const out: DealStatusMove[] = [];
+  for (const raw of notes.split('\n')) {
+    const m = STATUS_LINE_RE.exec(raw.trim());
+    if (!m) continue;
+    const at = Date.parse(m[1]);
+    if (!Number.isFinite(at) || at < sinceMs) continue;
+    out.push({ at, from: m[2], to: m[3], actor: m[4] === 'user request' ? 'user' : (m[4] as DealStatusActor) });
+  }
+  return out;
+}
+
 // Per-deal write serialization for status changes. Both status writers (the user-driven Ops tool
 // and the autonomous Reflexion sweep) do a read-modify-write on `notes` (append an audit line), and
 // updateDeal is a full-column overwrite with no CAS — so without this a cron flip and a user request

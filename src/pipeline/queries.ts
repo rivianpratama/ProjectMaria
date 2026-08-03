@@ -1,5 +1,5 @@
 // Cross-deal pipeline reads (inventory bucket 5). Pure DB reads scoped by agent.
-import { findDealsByAgent } from '../db/repositories/deals.js';
+import { findDealsByAgent, parseStatusMoves, type DealStatusMove } from '../db/repositories/deals.js';
 import { getDeadlinesForDeal, sweepUpcomingDeadlines } from '../db/repositories/deadlines.js';
 import { getContractFactsForDeal, getContractFactsForDeals, type ContractFactsRecord } from '../db/repositories/contractFacts.js';
 import { resolveDeal } from './resolveDeal.js';
@@ -28,6 +28,23 @@ export async function listDeals(agentHandle: string, opts: { activeOnly?: boolea
     closingDate: d.closingDate ?? null,
     lastActivity: d.lastGmailActivityAt ?? null,
   }));
+}
+
+export interface DealStatusMoveLine {
+  address: string;
+  move: DealStatusMove;
+}
+
+/** Cross-deal status-change feed since `sinceMs`, parsed from each deal's notes audit trail and
+ *  sorted newest-first. Lets Reflexion's daily pass see WHAT moved and WHO moved it — distinguishing
+ *  a heuristic hygiene flip from a real contract/user change — instead of inferring it from prose. */
+export async function dealStatusMoves(agentHandle: string, sinceMs: number): Promise<DealStatusMoveLine[]> {
+  const deals = await findDealsByAgent(agentHandle);
+  const out: DealStatusMoveLine[] = [];
+  for (const d of deals) {
+    for (const move of parseStatusMoves(d.notes, sinceMs)) out.push({ address: d.addressLine1, move });
+  }
+  return out.sort((a, b) => b.move.at - a.move.at);
 }
 
 // ── Cross-deal financial rollup (pipeline_financial_summary) ──────────────────────────────────

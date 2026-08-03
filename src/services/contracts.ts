@@ -5,7 +5,7 @@ import { callLLM } from '../llm/callLLM.js';
 import { BudgetExceededError } from '../llm/budget.js';
 import { getAttachment } from './gmail.js';
 import { getDeal } from '../db/repositories/deals.js';
-import { updateDeal } from '../db/repositories/deals.js';
+import { updateDeal, updateDealStatus, statusAuditLine } from '../db/repositories/deals.js';
 import { saveContractFacts } from '../db/repositories/contractFacts.js';
 import { upsertDeadline } from '../db/repositories/deadlines.js';
 import { createAutomation, rearmDeadlineReminder, retireDeadlineReminder } from '../db/repositories/automations.js';
@@ -207,7 +207,11 @@ export async function persistFactsForDeal(
   // with no PDF don't reach extraction — accepted gap, correctable by a manual status change. Facts
   // are still saved above (the earnest-refund figure stays on file for history).
   if (facts.doc_kind === 'termination') {
-    await updateDeal(dealId, { status: 'dead', lastGmailActivityAt: new Date().toISOString() });
+    // Route the flip through updateDealStatus so a dated audit line lands in notes: a deal DYING is the
+    // single most material status move, and the bare updateDeal left it with no trace the pipeline
+    // digest could read. lastGmailActivityAt is a separate partial patch (doesn't touch status/notes).
+    await updateDealStatus(dealId, 'dead', p => statusAuditLine(p, 'dead', 'contract', 'executed termination/release'));
+    await updateDeal(dealId, { lastGmailActivityAt: new Date().toISOString() });
     return;
   }
   // A new executed purchase agreement on a previously-dead deal means the property re-listed and went
@@ -216,7 +220,9 @@ export async function persistFactsForDeal(
   // 'dead'. Scoped to purchase_agreement (the clearest re-list signal) so a stray addendum can't flip it.
   if (facts.doc_kind === 'purchase_agreement') {
     const deal = await getDeal(dealId);
-    if (deal?.status === 'dead') await updateDeal(dealId, { status: 'active' });
+    if (deal?.status === 'dead') {
+      await updateDealStatus(dealId, 'active', p => statusAuditLine(p, 'active', 'contract', 're-listed: new executed purchase agreement'));
+    }
   }
   await promoteDeadlines(dealId, facts);
 }
