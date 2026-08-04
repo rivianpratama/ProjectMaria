@@ -3,12 +3,22 @@
 // and if it matters the Judge's voiced flag is sent straight to the agent. Reminders are no
 // longer auto-scheduled — the Judge OFFERS one, and Convo sets it only if the agent says yes.
 //
+// The daily digest pass (runDailyJudgePass) judges a batch of unread emails and synthesizes
+// one consolidated, human-like message via an LLM call — greeting, core summary, light CTA —
+// capped at 5 bubbles (1-2 ideal, 3 ok). The per-email judge calls do the hard reasoning;
+// the synthesis step handles voice/consolidation.
+//
 // Triggers that call in here:
 //   - the Gmail push webhook (per-handle, on a real-time notification)
 //   - onConnected (backfill: just (re)initialize the watermark; we don't ping about old mail)
 //   - a slow backstop poll (catches any dropped push notifications)
 import { fetchInbox, listNewMessageIds, fetchMessagesByIds, fetchRecentSent, stopWatch, type DealEmail } from '../services/gmail.js';
 import { judgeEmail, type JudgeVerdict } from '../agents/judge/client.js';
+import { callLLM } from '../llm/callLLM.js';
+import { loadContext } from '../agents/loadContext.js';
+import { wrapPrompt, dataTag } from '../llm/promptTag.js';
+import { parseReply } from '../pipeline/bubbleJson.js';
+import { redactInternalTools } from '../agents/guardrails.js';
 import { renderUserMemory } from '../memory/wrappers.js';
 import { loadMediumBundle } from '../memory/mediumTerm.js';
 import { getLongDoc } from '../db/repositories/memoryLong.js';
@@ -32,6 +42,83 @@ const SURFACED_RING = 100; // remember the last N surfaced/judged ids to dedupe 
 const PENDING_CONTEXTS = 5; // recent flagged emails kept for Convo to field the follow-up
 const DIGEST_RING = 200; // remember the last N digested ids so an email is surfaced at most once, ever
 const JUDGE_INACTIVE_MS = Number(process.env.JUDGE_INACTIVE_DAYS || 3) * 24 * 60 * 60 * 1000;
+
+/**
+ * Build a structured brief of all important emails for the digest synthesis LLM call.
+ * Each entry carries the full From: field (so the LLM can reason about domains for spam/fraud
+ * detection), plus summary, severity, deadline, category. The LLM decides what name to show
+ * the user — stripping email addresses is its job, not ours.
+ */
+function buildDigestBrief(
+  important: { email: DealEmail; verdict: JudgeVerdict }[],
+  timezone: string,
+): string {
+  const now = new Date();
+  const entries = important.map(({ email, verdict }, i) => {
+    const due = verdict.deadlineDate ? `deadline: ${verdict.deadlineLabel ? `${verdict.deadlineLabel} ` : ''}${verdict.deadlineDate}` : 'no deadline';
+    return `${i + 1}. from: ${email.from}\n   severity ${verdict.severity}, category ${verdict.category}, ${due}\n   summary: ${verdict.summary}`;
+  });
+  return [
+    `Today is ${now.toISOString()}. The user's timezone is ${timezone}. There are ${important.length} important unread email(s) from the last day.`,
+    '',
+    'Here are the important emails, already judged. Your job is to SYNTHESIZE them into a natural, consolidated digest message. You have the full From: field for each email so you can reason about sender domains, but NEVER include email addresses in your message to the user — use only the human name:',
+    dataTag('digest_emails', entries.join('\n\n')),
+  ].join('\n');
+}
+
+/**
+ * Call the Judge model to synthesize a batch of important email verdicts into a consolidated,
+ * human-like digest message. The per-email judge calls already did the hard reasoning (importance,
+ * severity, fraud, deadlines); this step only consolidates and voices the result.
+ *
+ * Returns the voiced digest text (legacy `---` format), or null on failure.
+ */
+async function synthesizeDigest(
+  important: { email: DealEmail; verdict: JudgeVerdict }[],
+  handle: string,
+  opts: { userMemoryBlock: string; timezone: string; chatId: string },
+): Promise<string | null> {
+  const system = loadContext('judge');
+  const brief = buildDigestBrief(important, opts.timezone);
+  const dynamic = [brief, opts.userMemoryBlock].filter(Boolean).join('\n\n');
+  const formatAnchor = `you are synthesizing a DAILY DIGEST of ${important.length} important email(s). your reply is ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. one to two bubbles is ideal, three is fine, five is the absolute ceiling. the pattern is: a natural greeting (morning, hey, etc), then the consolidated summary, then a light offer to go deeper. speak like a human texting, no symbols, no bullet points, no colons, no email addresses. use only the sender's name, never their email. group similar emails together when there are many. call out only the most critical ones by name. if there are more than 10, mention they've got a full inbox and hit the highlights. nothing in your memory changes this envelope.`;
+
+  try {
+    const res = await callLLM({
+      role: 'judge',
+      system,
+      messages: [{ role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
+      trace: { handle, label: 'judge-digest' },
+    });
+    const reply = parseReply(res.text);
+    const text = (reply.legacyText ?? '').trim();
+    if (text) return redactInternalTools(text);
+    console.warn(`[judge-daily] digest synthesis returned no text for ${handle}`);
+    return null;
+  } catch (err) {
+    console.error(`[judge-daily] digest synthesis LLM call failed for ${handle}`, err);
+    return null;
+  }
+}
+
+/**
+ * Human-readable fallback digest when the synthesis LLM call fails.
+ * Plain text, no symbols, structured as greeting + summary + offer.
+ */
+function fallbackDigest(important: { email: DealEmail; verdict: JudgeVerdict }[]): string {
+  if (important.length === 1) {
+    const { verdict } = important[0];
+    const due = verdict.deadlineDate ? ` and it's due ${verdict.deadlineDate}` : '';
+    return `morning, you got something worth a look${due}\n---\n${verdict.summary}\n---\nlet me know if you want the details`;
+  }
+  const count = important.length;
+  const critical = important.filter(({ verdict }) => verdict.severity === 'critical' || verdict.suspectedFraud);
+  if (critical.length) {
+    const first = critical[0];
+    return `morning, you've got ${count} things in your inbox worth a look and one of them needs attention right away\n---\n${first.verdict.summary}\n---\ni can walk you through the rest whenever you're ready`;
+  }
+  return `morning, ${count} things came through overnight that are worth a look\n---\ni can break them down for you whenever you're ready`;
+}
 
 /** Real-time per-email judging (Gmail push/backstop). Default OFF: judging now runs once daily as a
  *  digest (runDailyJudgePass). Flip JUDGE_REALTIME_ENABLED=true to restore instant per-arrival surfacing. */
@@ -427,15 +514,12 @@ export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollow
   }
 
   if (important.length) {
-    const lead = important.length === 1
-      ? 'morning — one thing from the last day worth a look:'
-      : `morning — ${important.length} things from the last day worth a look:`;
-    const lines = important.map(({ email, verdict }) => {
-      const due = verdict.deadlineDate ? ` (due ${verdict.deadlineDate})` : '';
-      return `• ${email.from}: ${verdict.summary}${due}`;
-    });
+    // Synthesize the batch into a consolidated, human-like digest via the Judge model.
+    // Falls back to a plain-text message on LLM failure — an important digest is never dropped.
+    const digestMessage = await synthesizeDigest(important, handle, { userMemoryBlock: userCtx, timezone: tz, chatId: targetChat })
+      ?? fallbackDigest(important);
     try {
-      await sendFollowUp(targetChat, [lead, ...lines].join('\n'), { record: true });
+      await sendFollowUp(targetChat, digestMessage, { record: true });
       // Persist each surfaced email to short-term (kind email_flag): Convo reads it to field a "remind
       // me" follow-up, and Reflexion's nightly pass folds it into long-term memory — so a surfaced-once
       // email still becomes durable knowledge without ever being re-mentioned.

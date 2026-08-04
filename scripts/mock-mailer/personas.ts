@@ -225,6 +225,14 @@ export const PERSONAS: Record<string, Persona> = {
     signature: 'Lauren Ito\n(512) 555-4105',
     voice: 'Organized, decisive seller. Wants top dollar. Asks sharp questions about marketing and strategy.',
   },
+  miatorres: {
+    id: 'miatorres',
+    name: 'Mia Torres',
+    role: 'client',
+    accountId: 'buyerside',
+    signature: 'Mia Torres\n(512) 555-7734',
+    voice: 'Practical buyer, decisive, wants a fast close since her lease is ending. Friendly, low-drama.',
+  },
 
   // ── New other-side agent (phase 2 corpus) ──────────────────────────
   rajkapoor: {

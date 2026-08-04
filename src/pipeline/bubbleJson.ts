@@ -63,8 +63,8 @@ interface Envelope {
 }
 
 // A reply over this many bubbles is a persona failure, not a real text — cap it so a runaway model
-// can't fan out hundreds of sends. The persona law is max 3 bubbles per reply; 5 leaves headroom
-// for a link bubble plus a slip, so hitting the cap is logged as a slip rather than silently swallowed.
+// can't fan out hundreds of sends. The persona law is 1-2 bubbles ideal, 3 ok, 5 is the absolute
+// ceiling — hitting the cap means the model is being too verbose and needs reinforcing (§10.1).
 export const MAX_BUBBLES = 5;
 
 // The exact envelope shape, as a JSON Schema for OpenRouter structured outputs (response_format:
