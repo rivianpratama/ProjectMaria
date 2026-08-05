@@ -30,7 +30,7 @@ function dayKey(ms: number, tz: string): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
 }
 
-function hourInZone(ms: number, tz: string): number {
+export function hourInZone(ms: number, tz: string): number {
   return Number(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).format(new Date(ms)));
 }
 
@@ -122,7 +122,7 @@ export function describeGap(ms: number): string {
 
 // Tone label only — distinct from inQuietHours (zonedTime.ts), which gates WHETHER a proactive
 // message sends at all. The texting-etiquette boundary for "late night" tone is ~10pm.
-function daypart(hour: number): string {
+export function daypart(hour: number): string {
   if (hour < 5) return 'late night';
   if (hour < 8) return 'early morning';
   if (hour < 12) return 'morning';

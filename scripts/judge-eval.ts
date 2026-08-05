@@ -143,7 +143,7 @@ async function main(): Promise<void> {
 
   for (const [i, c] of CASES.entries()) {
     const { verdict, message } = await judgeEmail(toDealEmail(c, i), 'judge-eval-user', {
-      userContextBlock: '', timezone: 'America/Chicago',
+      userMemoryBlock: '', timezone: 'America/Chicago',
     });
     const got = verdict.important;
     const ok = got === c.expectImportant;

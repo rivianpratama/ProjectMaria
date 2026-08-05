@@ -45,7 +45,10 @@ import type { Directive } from '../db/repositories/memory.js';
 //   composer — relays ONE Ops result; medium facts would be a second fact source competing
 //              with the result (fidelity hazard) → flexible only.
 //   judge    — verdict facts come ONLY from <email>; medium facts would leak evidence into
-//              the verdict. Its own recent flags power the repeat-flag / dedupe rules.
+//              the verdict. Its own recent flags power the repeat-flag / dedupe rules. The one
+//              exception is opt-in, not a matrix row: the daily digest SYNTHESIS call passes
+//              includeMedium — it consolidates verdicts already reached from the emails
+//              themselves, so there is no verdict left for a medium fact to leak into.
 //   autonome — branch facts come only from the stored instruction / verified result; short
 //              research entries would tempt it to source facts from a stale look. Medium
 //              world-facts are safe framing.
@@ -561,7 +564,7 @@ export interface UserMemoryData {
  * flexible (LAST, recency). Empty tiers render nothing; a fully-empty memory renders ''
  * (consumers .filter(Boolean), so the section simply doesn't appear).
  */
-export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs: number = Date.now(), opts: { audience?: MemoryAudience } = {}): string {
+export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs: number = Date.now(), opts: { audience?: MemoryAudience; includeMedium?: boolean } = {}): string {
   const matrix = AGENT_MEMORY_MATRIX[agent];
   const prefs = data.memory?.prefs ?? {};
   const audience = opts.audience ?? 'individual';
@@ -571,7 +574,7 @@ export function renderUserMemory(agent: MemoryAgent, data: UserMemoryData, nowMs
     const shortBlock = renderShortBlock(data.short, matrix.short, nowMs);
     if (shortBlock) blocks.push(shortBlock);
   }
-  if (matrix.medium) {
+  if (matrix.medium || opts.includeMedium) {
     const mediumBlock = renderMediumBlock(data.medium);
     if (mediumBlock) blocks.push(mediumBlock);
   }

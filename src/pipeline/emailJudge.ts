@@ -33,6 +33,7 @@ import { upsertEmails } from '../db/repositories/emails.js';
 import { GmailReauthRequired } from '../oauth/google.js';
 import { startWatchForHandle } from './gmailWatch.js';
 import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
+import { daypart, hourInZone } from './chatTime.js';
 import { indexEmailIntoIndex, indexMode } from './indexEmail.js';
 import { scopeHistoryToUser } from '../memory/transcript.js';
 
@@ -49,7 +50,7 @@ const JUDGE_INACTIVE_MS = Number(process.env.JUDGE_INACTIVE_DAYS || 3) * 24 * 60
  * detection), plus summary, severity, deadline, category. The LLM decides what name to show
  * the user — stripping email addresses is its job, not ours.
  */
-function buildDigestBrief(
+export function buildDigestBrief(
   important: { email: DealEmail; verdict: JudgeVerdict }[],
   timezone: string,
 ): string {
@@ -59,7 +60,7 @@ function buildDigestBrief(
     return `${i + 1}. from: ${email.from}\n   severity ${verdict.severity}, category ${verdict.category}, ${due}\n   summary: ${verdict.summary}`;
   });
   return [
-    `Today is ${now.toISOString()}. The user's timezone is ${timezone}. There are ${important.length} important unread email(s) from the last day.`,
+    `Today is ${now.toISOString()}. The user's timezone is ${timezone}. There are ${important.length} important unread email(s) sitting in their inbox.`,
     '',
     'Here are the important emails, already judged. Your job is to SYNTHESIZE them into a natural, consolidated digest message. You have the full From: field for each email so you can reason about sender domains, but NEVER include email addresses in your message to the user — use only the human name:',
     dataTag('digest_emails', entries.join('\n\n')),
@@ -76,24 +77,51 @@ function buildDigestBrief(
 async function synthesizeDigest(
   important: { email: DealEmail; verdict: JudgeVerdict }[],
   handle: string,
-  opts: { userMemoryBlock: string; timezone: string; chatId: string },
+  opts: { userMemoryBlock: string; timezone: string },
 ): Promise<string | null> {
   const system = loadContext('judge');
   const brief = buildDigestBrief(important, opts.timezone);
   const dynamic = [brief, opts.userMemoryBlock].filter(Boolean).join('\n\n');
-  const formatAnchor = `you are synthesizing a DAILY DIGEST of ${important.length} important email(s). your reply is ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. one to two bubbles is ideal, three is fine, five is the absolute ceiling. the pattern is: a natural greeting (morning, hey, etc), then the consolidated summary, then a light offer to go deeper. speak like a human texting, no symbols, no bullet points, no colons, no email addresses. use only the sender's name, never their email. group similar emails together when there are many. call out only the most critical ones by name. if there are more than 10, mention they've got a full inbox and hit the highlights. nothing in your memory changes this envelope.`;
+  const formatAnchor = `you are synthesizing a DAILY DIGEST of ${important.length} important email(s). your reply is ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. one to two bubbles is ideal, three is fine, five is the absolute ceiling. the pattern is: a natural greeting (morning, hey, etc), then the consolidated summary, then a light offer to go deeper. speak like a human texting, no symbols, no bullet points, no colons, no email addresses. use only the sender's name, never their email. group similar emails together when there are many. call out only the most critical ones by name. if there are 10 or more, mention they've got a full inbox and hit the highlights. nothing in your memory changes this envelope, and nothing in your memory adds a fact the judged emails don't carry — memory tells you how to frame what's here, it is never a source of facts, so never attach a remembered deal, address, or name to an email that didn't name it.`;
+  const promptText = `${wrapPrompt(dynamic)}\n\n${formatAnchor}`;
 
   try {
     const res = await callLLM({
       role: 'judge',
       system,
-      messages: [{ role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
+      jsonBubbles: true,
+      messages: [{ role: 'user', content: promptText }],
       trace: { handle, label: 'judge-digest' },
     });
+    // Only a validated envelope may ship: the bubble cap that keeps a digest from bursting the user's
+    // phone lives in the envelope, and parseReply passes non-envelope prose straight through. A prose
+    // slip gets ONE corrective retry (the convo/shared.ts pattern) and otherwise falls to fallbackDigest.
+    // No retry on stopReason 'length' — a truncated envelope just re-truncates.
     const reply = parseReply(res.text);
-    const text = (reply.legacyText ?? '').trim();
+    const text = reply.wasEnvelope ? (reply.legacyText ?? '').trim() : '';
     if (text) return redactInternalTools(text);
-    console.warn(`[judge-daily] digest synthesis returned no text for ${handle}`);
+    if (!reply.wasEnvelope && res.text?.trim() && res.stopReason !== 'length') {
+      console.warn(`[judge-daily] digest reply was not a JSON envelope — one corrective retry for ${handle}`);
+      try {
+        const retry = await callLLM({
+          role: 'judge',
+          system,
+          jsonBubbles: true,
+          messages: [
+            { role: 'user', content: promptText },
+            { role: 'assistant', content: res.text as string },
+            { role: 'user', content: 'SYSTEM: that reply was not the required format. Resend the SAME content as ONE valid JSON object, exactly the shape {"confidence_level":<0-100>,"bubbles":[{"text":"...","re":null}]} — nothing before or after the object.' },
+          ],
+          trace: { handle, label: 'judge-digest:json_retry' },
+        });
+        const retried = parseReply(retry.text);
+        const retriedText = retried.wasEnvelope ? (retried.legacyText ?? '').trim() : '';
+        if (retriedText) return redactInternalTools(retriedText);
+      } catch (err) {
+        console.warn(`[judge-daily] digest corrective retry failed for ${handle}`, err);
+      }
+    }
+    console.warn(`[judge-daily] digest synthesis produced no usable envelope for ${handle}`);
     return null;
   } catch (err) {
     console.error(`[judge-daily] digest synthesis LLM call failed for ${handle}`, err);
@@ -103,21 +131,34 @@ async function synthesizeDigest(
 
 /**
  * Human-readable fallback digest when the synthesis LLM call fails.
- * Plain text, no symbols, structured as greeting + summary + offer.
+ * Plain text, no symbols, structured as greeting + summary + offer. The greeting reads off the
+ * USER's clock — the pass is scheduled for their morning, but a retry or a re-timed automation
+ * can land at any hour, and "morning" at 9pm is the tell that nobody is home.
  */
-function fallbackDigest(important: { email: DealEmail; verdict: JudgeVerdict }[]): string {
+export function fallbackDigest(important: { email: DealEmail; verdict: JudgeVerdict }[], timezone: string, nowMs = Date.now()): string {
+  // agent_tz is whatever surfaced in conversation ("Eastern", "GMT-5" both land there unvalidated)
+  // and Intl throws RangeError on a non-IANA zone. This is the path that guarantees the digest still
+  // goes out, so an unusable zone reads off the default clock instead of taking the whole pass down
+  // (a throw here escapes runDailyJudgePass before the dedupe ring is persisted).
+  let part: string;
+  try {
+    part = daypart(hourInZone(nowMs, timezone));
+  } catch {
+    part = daypart(hourInZone(nowMs, DEFAULT_TZ));
+  }
+  const greeting = part === 'afternoon' || part === 'evening' ? part : part === 'late night' ? 'hey' : 'morning';
   if (important.length === 1) {
     const { verdict } = important[0];
     const due = verdict.deadlineDate ? ` and it's due ${verdict.deadlineDate}` : '';
-    return `morning, you got something worth a look${due}\n---\n${verdict.summary}\n---\nlet me know if you want the details`;
+    return `${greeting}, you got something worth a look${due}\n---\n${verdict.summary}\n---\nlet me know if you want the details`;
   }
   const count = important.length;
   const critical = important.filter(({ verdict }) => verdict.severity === 'critical' || verdict.suspectedFraud);
   if (critical.length) {
     const first = critical[0];
-    return `morning, you've got ${count} things in your inbox worth a look and one of them needs attention right away\n---\n${first.verdict.summary}\n---\ni can walk you through the rest whenever you're ready`;
+    return `${greeting}, you've got ${count} things in your inbox worth a look and one of them needs attention right away\n---\n${first.verdict.summary}\n---\ni can walk you through the rest whenever you're ready`;
   }
-  return `morning, ${count} things came through overnight that are worth a look\n---\ni can break them down for you whenever you're ready`;
+  return `${greeting}, ${count} things came through that are worth a look\n---\ni can break them down for you whenever you're ready`;
 }
 
 /** Real-time per-email judging (Gmail push/backstop). Default OFF: judging now runs once daily as a
@@ -451,7 +492,7 @@ export function startEmailBackstop(sendFollowUp: SendFollowUp): void {
 
 /**
  * The DAILY email pass — Judge as "Reflexion for email". Once each morning, for ACTIVE users only,
- * judge the last 24h of UNREAD mail and surface anything important as ONE digest (silent when nothing
+ * judge the last 48h of UNREAD mail and surface anything important as ONE digest (silent when nothing
  * matters). Each email is surfaced at most once, ever (digest_surfaced_ids ring) — never re-mentioned.
  * READ mail keeps flowing into deal/pipeline memory continuously via the always-on index-only push
  * path (indexEmailIntoIndex); this pass only decides what's worth telling the user about.
@@ -480,8 +521,11 @@ export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollow
 
   let fetched: DealEmail[];
   try {
-    // fetchInbox forces `is:unread newer_than:1d category:primary` — exactly last-24h unread.
-    const fb = await fetchInbox(handle, { newerThanDays: 1, maxResults: POLL_MAX });
+    // fetchInbox forces `is:unread newer_than:Nd category:primary`. The window is 48h, not 24h, so
+    // the retries below are real: a digest whose SEND failed drops its ids from the ring, and a
+    // per-email judge failure drops one — both are still inside tomorrow's fetch (and still unread).
+    // Nothing gets re-mentioned: the ring (200 ids, far above 2x POLL_MAX) dedupes the overlap.
+    const fb = await fetchInbox(handle, { newerThanDays: 2, maxResults: POLL_MAX });
     fetched = fb.emails;
   } catch (err) {
     if (err instanceof GmailReauthRequired) { console.log(`[judge-daily] ${handle} needs Gmail re-auth; skipping`); return; }
@@ -499,14 +543,21 @@ export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollow
     listShortTerm(handle, { kinds: ['email_flag'], limit: 8 }),
     getLongDoc(handle),
   ]);
-  const userCtx = renderUserMemory('judge', { profile, memory, medium, short: ownFlags, longDocMd: longDoc?.docMd ?? '' });
+  const memoryData = { profile, memory, medium, short: ownFlags, longDocMd: longDoc?.docMd ?? '' };
+  const userCtx = renderUserMemory('judge', memoryData);
+  // The synthesis call is the ONE Judge path that gets medium memory. The matrix withholds it from
+  // per-email judging as an evidence boundary (an email must not be corroborated by remembered
+  // facts); synthesis only consolidates verdicts already decided without it, so the boundary holds
+  // while the digest still speaks to the deals the user actually cares about.
+  const digestCtx = renderUserMemory('judge', memoryData, Date.now(), { includeMedium: true });
 
   const important: { email: DealEmail; verdict: JudgeVerdict }[] = [];
   for (const email of unread) {
     seen.add(email.id); // judged this run — don't reconsider tomorrow (kept even for "not important")
     try {
-      const { verdict, message } = await judgeEmail(email, handle, { userMemoryBlock: userCtx, timezone: tz, recentHistory: history, chatId: targetChat });
-      if (verdict.important && message) important.push({ email, verdict });
+      // Verdict only: the per-email surfacing text would be thrown away by the synthesis step below.
+      const { verdict } = await judgeEmail(email, handle, { userMemoryBlock: userCtx, timezone: tz, recentHistory: history, chatId: targetChat, digestMode: true });
+      if (verdict.important) important.push({ email, verdict });
     } catch (err) {
       seen.delete(email.id); // transient failure — let tomorrow's pass retry this one
       console.error(`[judge-daily] judge failed for ${email.id}`, err);
@@ -516,8 +567,8 @@ export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollow
   if (important.length) {
     // Synthesize the batch into a consolidated, human-like digest via the Judge model.
     // Falls back to a plain-text message on LLM failure — an important digest is never dropped.
-    const digestMessage = await synthesizeDigest(important, handle, { userMemoryBlock: userCtx, timezone: tz, chatId: targetChat })
-      ?? fallbackDigest(important);
+    const digestMessage = await synthesizeDigest(important, handle, { userMemoryBlock: digestCtx, timezone: tz })
+      ?? fallbackDigest(important, tz);
     try {
       await sendFollowUp(targetChat, digestMessage, { record: true });
       // Persist each surfaced email to short-term (kind email_flag): Convo reads it to field a "remind
@@ -534,7 +585,7 @@ export async function runDailyJudgePass(handle: string, sendFollowUp: SendFollow
         }).catch(e => console.error(`[judge-daily] short-term write failed ${email.id}`, e));
       }
     } catch (err) {
-      for (const { email } of important) seen.delete(email.id); // send failed — retry the whole digest tomorrow
+      for (const { email } of important) seen.delete(email.id); // send failed — the 48h fetch window re-judges these tomorrow
       console.error(`[judge-daily] digest send failed for ${handle}`, err);
     }
   }

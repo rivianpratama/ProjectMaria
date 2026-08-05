@@ -115,6 +115,27 @@ test('matrix: composer/fallfirm get flexible only; judge short is own_flags; con
   assert.ok(!fallfirm.includes('<memory_short>') && !fallfirm.includes('<memory_medium>'));
 });
 
+test('judge with includeMedium: the digest-synthesis opt-in adds medium, nothing else moves', () => {
+  const data = baseData({
+    short: [
+      shortEntry({ id: 'r', kind: 'ops_research', request: 'comps', content: 'three comps' }),
+      shortEntry({ id: 'f', kind: 'email_flag', content: 'wire change', meta: { from: 'title', subject: 'wire' } }),
+    ],
+    medium: { directives: [], notes: ['lockbox 4421'], facts: { brokerage: 'Compass' } },
+  });
+
+  const out = renderUserMemory('judge', data, NOW, { includeMedium: true });
+  assert.ok(out.includes('<memory_medium>') && out.includes('lockbox 4421'));
+  assert.ok(out.includes('wire change')); // own flags still visible
+  assert.ok(!out.includes('three comps')); // research still isn't
+  assert.equal(AGENT_MEMORY_MATRIX.judge.medium, false); // the opt-in never rewrites the matrix
+
+  const short = out.indexOf('## Short-term memory');
+  const medium = out.indexOf('## Medium-term memory');
+  const flexible = out.indexOf('## Long-term memory');
+  assert.ok(short !== -1 && short < medium && medium < flexible);
+});
+
 test('flexible block renders LAST (recency) and the preamble FIRST', () => {
   const data = baseData({
     short: [shortEntry({ content: 'a look' })],
