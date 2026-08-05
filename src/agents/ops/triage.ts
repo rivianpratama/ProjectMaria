@@ -10,6 +10,7 @@
 // steering question / transient snag line), so a triage bug can never block or crash a follow-up.
 
 import { callLLM } from '../../llm/callLLM.js';
+import { record } from '../../diagnostics/trace.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { OPS_ESCALATION_ENABLED, OPS_RETRY_ENABLED } from '../../llm/models.js';
 import { primaryToolNamesForKind } from './tools.js';
@@ -177,17 +178,36 @@ or {"verdict":"RESEARCH_GAP","missing":[],"directive":"one or two sentences: wha
 or {"verdict":"UNANSWERABLE","missing":[],"directive":""}`;
 
   let obj: Record<string, unknown> | null = null;
+  // The 500-token cap is the whole verdict budget, so a reasoning-heavy classify can spend it before
+  // writing the JSON. Kept for the unparseable branch below: without it a token-starved verdict is
+  // indistinguishable from a model that just answered badly, and the escalation silently never fires.
+  let truncated = false;
+  let stopReason: string | null = null;
   try {
     const res = await withTimeout(
       llm({ role: 'classify', system, maxTokens: 500, messages: [{ role: 'user', content: user }], trace: { chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:triage' } }),
       15_000,
     );
     obj = firstJsonObject(res.text);
+    truncated = res.truncated;
+    stopReason = res.stopReason;
   } catch (err) {
     console.warn('[triage] splitMiss failed — degrading to today’s behavior', err);
     return none;
   }
-  if (!obj) return none;
+  if (!obj) {
+    // Behavior unchanged (still 'none'); only the CAUSE becomes visible.
+    if (truncated) {
+      console.warn('[triage] splitMiss verdict truncated (max_tokens=500) — degrading to none');
+      record({
+        type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+        label: 'ops:triage_truncated',
+        response: 'ERROR: triage verdict truncated — escalation path degraded to none',
+        detail: { stopReason },
+      });
+    }
+    return none;
+  }
 
   const verdict = String(obj.verdict ?? '').toUpperCase();
   if (verdict === 'INFO_HOLE') {

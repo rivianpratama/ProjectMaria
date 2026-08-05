@@ -353,6 +353,10 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
       // web-search toggle. A gate-pushed data question ('general' + forceGrounding) stays checked.
       enforce: enforceGroundingForKind(task.kind) || task.forceGrounding === true,
       label: `${task.kind}:${task.id}`,
+      // Attribution for the fidelity:l2 rescue trace — without these the Layer-2 event is
+      // orphaned from the turn it belongs to (same chatId/taskId pair as every record() above).
+      chatId: task.chatId,
+      taskId: task.id,
     });
     const ungrounded = g.report.ungrounded.map(f => `${f.family}: ${f.raw}`);
     // A suppressed answer routes to the Composer's miss beat, which reads as "found nothing" —

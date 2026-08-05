@@ -13,8 +13,8 @@ import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { stampContent } from '../../pipeline/chatTime.js';
-import { voiceOutcome } from '../fallfirm/client.js';
-import { fallfirmFloor, type Outcome } from '../fallfirm/floor.js';
+import { record } from '../../diagnostics/trace.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import { buildUserMemory } from '../../memory/wrappers.js';
 import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
 import { FLAG_EMAIL_TOOL } from './tools.js';
@@ -120,14 +120,31 @@ function buildBrief(email: DealEmail, timezone: string, recentHistory?: StoredMe
   ].join('\n');
 }
 
+/** Why a judge turn that flagged an email important still had nothing to surface. Pure so the
+ *  taxonomy is pinned by test rather than by whoever next reads the event: 'empty-envelope' (a
+ *  tool-only or bubble-less envelope), 'prose-dropped' (non-envelope prose, refused at the send
+ *  boundary), 'token-starved' (no text AND the completion hit the cap — an identical retry starves
+ *  identically, so it must NOT read as the generic empty reply), 'no-text' (no text, budget intact).
+ *  Starve is checked ahead of 'no-text' for exactly that reason. */
+export type SurfacingFailureCause = 'empty-envelope' | 'prose-dropped' | 'token-starved' | 'no-text';
+
+export function surfacingFailureCause(
+  reply: { wasEnvelope: boolean },
+  res: { text: string | null; truncated: boolean },
+): SurfacingFailureCause {
+  if (reply.wasEnvelope) return 'empty-envelope';
+  if (res.text?.trim()) return 'prose-dropped';
+  return res.truncated ? 'token-starved' : 'no-text';
+}
+
 /**
  * Judge one email. Returns the verdict and, when important, the voiced surfacing message.
  * Never throws for an empty/garbled model reply — it falls back to "not important" so a
  * Judge hiccup can never spam the agent.
  *
- * `digestMode` asks for the VERDICT ONLY: no surfacing text, no envelope enforcement, no Fallfirm
- * voicing. The daily pass consolidates a whole batch of verdicts into one voiced digest, so every
- * per-email voicing it would otherwise pay for is thrown away.
+ * `digestMode` asks for the VERDICT ONLY: no surfacing text, no envelope enforcement. The daily pass
+ * consolidates a whole batch of verdicts into one voiced digest, so every per-email voicing it would
+ * otherwise pay for is thrown away.
  */
 export async function judgeEmail(
   email: DealEmail,
@@ -164,46 +181,108 @@ export async function judgeEmail(
     });
   } catch (err) {
     console.error('[judge] LLM call failed; treating email as not important', err);
+    // The LLM failure itself is already ledgered by callLLM; what needs its own row is the
+    // CONSEQUENCE — a real email silently reclassified as noise, which an llm_error row doesn't say.
+    reportError({
+      source: 'judge',
+      category: 'degraded',
+      severity: 'warn',
+      message: 'judge LLM failed — email downgraded to not-important',
+      err,
+      handle,
+      detail: { emailId: email.id, subject: email.subject, digestMode },
+    });
     return { verdict: defaultVerdict(email), message: null };
   }
 
   const flag = res.toolCalls.find(c => c.name === 'flag_email');
+  if (!flag && res.truncated) {
+    // Fail-closed stays (defaultVerdict below), but the cause was indistinguishable from a genuine
+    // "this is noise" verdict: the tool call never fit the completion budget. An urgent email
+    // downgraded by a cap is the exact failure the truncation guards exist to make visible.
+    record({
+      type: 'event',
+      label: 'judge:verdict_truncated',
+      handle,
+      chatId: opts.chatId,
+      response: 'ERROR: judge verdict truncated — flag_email tool call cut off',
+      detail: { emailId: email.id, subject: email.subject, stopReason: res.stopReason },
+    });
+    reportError({
+      source: 'judge',
+      category: 'truncation',
+      severity: 'warn',
+      message: 'judge verdict truncated — flag_email tool call cut off; email downgraded to not-important',
+      handle,
+      detail: { emailId: email.id, subject: email.subject, stopReason: res.stopReason },
+      trace: false,   // the ERROR event above already carries this turn's error_count
+    });
+  }
   const verdict = flag ? parseVerdict(flag.input, email) : defaultVerdict(email);
 
   // Digest mode stops here with the verdict alone — the caller batches them and voices one
   // consolidated digest, so there is no per-email surfacing to build (or pay for).
   if (digestMode || !verdict.important) return { verdict, message: null };
 
-  // Important: prefer the model's voiced text; fall back to a minimal honest surfacing so an
-  // important email is never silently dropped just because the model forgot to write bubbles.
-  // ONLY a validated envelope's text may ship: parseReply passes non-envelope prose straight
-  // through, and raw model prose on the user's phone is exactly what the envelope exists to stop —
-  // so a prose slip is dropped here and takes the Fallfirm path below, which re-voices the verdict
-  // facts instead. Null text (an empty/tool-only envelope) lands there too.
+  // Important: only the model's own voiced text ships, and only from a validated envelope — parseReply
+  // passes non-envelope prose straight through, and raw model prose on the user's phone is exactly what
+  // the envelope exists to stop. So a prose slip is dropped here and falls through to the silent path
+  // below. Null text (an empty/tool-only envelope) lands there too.
   const reply = parseReply(res.text);
   if (!reply.wasEnvelope && res.text?.trim()) {
-    console.warn('[judge] reply was not a JSON envelope — dropped the prose and voicing the verdict instead');
+    console.warn('[judge] reply was not a JSON envelope — dropped the prose and surfacing nothing');
   }
   const text = reply.wasEnvelope ? (reply.legacyText ?? '').trim() : '';
   if (text) return { verdict, message: redactInternalTools(text) };
 
-  // The model flagged it important but wrote no surfacing text. Hand the verdict facts to Fallfirm to
-  // voice in Maria's tone (floor underneath); an important email is never silently dropped. The email
-  // FACTS (summary/deadline/fraud) ride in the outcome so they survive into the voiced surfacing.
-  const factBits = [
-    verdict.deadlineDate ? `${verdict.deadlineLabel ? `${verdict.deadlineLabel}: ` : ''}due ${verdict.deadlineDate}` : '',
-    verdict.suspectedFraud ? 'this looks like a possible scam — they should verify anything about money or wiring by phone first' : '',
-  ].filter(Boolean).join('; ');
-  const outcome: Outcome = {
-    kind: 'confirmed',
-    summary: `an important email just landed in their inbox worth flagging: ${verdict.summary}`,
-    facts: factBits || undefined,
-    nextStep: verdict.suggestReminder ? 'mention you can have a reminder set on it' : undefined,
-  };
-  // voiceOutcome needs a chatId (for the voice-continuity window); standalone/test callers omit it, so
-  // fall straight to the floor there.
-  const message = opts.chatId
-    ? await voiceOutcome(outcome, opts.chatId, handle)
-    : redactInternalTools(fallfirmFloor(outcome));
-  return { verdict, message };
+  // The model flagged it important but wrote no surfacing text. Go SILENT rather than voicing a
+  // stand-in: this is an AUTOMATED surfacing, fired by an inbound email and not by a user message, so
+  // there is no user waiting on a reply and no expectation to protect. A re-voiced stand-in would text
+  // them something vaguer than the email it is about — the exact confusing "an update didn't come
+  // through" shape — which is worse than saying nothing. Silence is safe because nothing else is lost:
+  // the verdict below (and its flag_email persistence upstream) is untouched, and the email is still
+  // unread, so the next daily pass re-fetches it over `is:unread` on its own dedupe ring and surfaces
+  // it in the digest. The ERROR: response keeps the miss visible instead of invisible — the turn store
+  // persists it into diagnostic_turns / diagnostic_turn_history, driving the dashboard error badges.
+  // How we got here: an empty/tool-only envelope, prose dropped just above, a token starve, or no
+  // text reply at all — the signal that separates a format slip from a budget cut on the next sighting.
+  const cause = surfacingFailureCause(reply, res);
+  record({
+    type: 'event',
+    label: 'judge:surfacing_failed',
+    handle,
+    chatId: opts.chatId,
+    response: 'ERROR: judge flagged important but produced no surfacing text — surfacing suppressed',
+    detail: {
+      emailId: email.id,
+      subject: email.subject,
+      cause,
+      stopReason: res.stopReason,
+      truncated: res.truncated,
+      severity: verdict.severity,
+      category: verdict.category,
+      suspectedFraud: verdict.suspectedFraud,
+      deadlineDate: verdict.deadlineDate,
+      suggestReminder: verdict.suggestReminder,
+    },
+  });
+  reportError({
+    source: 'judge',
+    category: 'surfacing_failure',
+    message: `judge flagged important but produced no surfacing text (${cause}) — surfacing suppressed`,
+    handle,
+    chatId: opts.chatId,
+    detail: {
+      emailId: email.id,
+      subject: email.subject,
+      cause,
+      stopReason: res.stopReason,
+      truncated: res.truncated,
+      verdictSeverity: verdict.severity,
+      category: verdict.category,
+      suspectedFraud: verdict.suspectedFraud,
+    },
+    trace: false,   // the ERROR event above already counts against this turn
+  });
+  return { verdict, message: null };
 }

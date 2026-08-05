@@ -33,6 +33,7 @@ function makeResult(bubbles: string[], toolCalls: LlmToolCall[], confidence = 85
     text: JSON.stringify(envelope),
     toolCalls,
     stopReason: 'end_turn',
+    truncated: false,
     provider: 'anthropic',
     model: 'test',
   };

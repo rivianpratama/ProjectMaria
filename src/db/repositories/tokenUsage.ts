@@ -17,6 +17,14 @@ export interface TokenUsageRow {
   status?: 'ok' | 'error';
   /** Capped error message when status='error'. */
   error?: string;
+  /** The provider's raw stop/finish reason, verbatim ('end_turn' | 'max_tokens' | 'length' | …). */
+  stopReason?: string;
+  /** The cap actually SENT (req.maxTokens ?? MAX_TOKENS[role]) — a tiny per-call cap binding over
+   *  the role ceiling is the usual cause of truncation, and invisible without this column. */
+  maxTokensSent?: number;
+  /** Provider-neutral truncation flag (isTruncatedStop). Truncated calls stay status='ok' — see
+   *  migration 0014: llm_role_stats/llm_hourly count status in ('ok','error') explicitly. */
+  truncated?: boolean;
 }
 
 /**
@@ -46,6 +54,9 @@ export async function recordTokenUsage(row: TokenUsageRow): Promise<void> {
       fallback_from: row.fallbackFrom ?? null,
       status: row.status ?? 'ok',
       error: row.error ? row.error.slice(0, 500) : null,
+      stop_reason: row.stopReason ?? null,
+      max_tokens_sent: row.maxTokensSent ?? null,
+      truncated: row.truncated ?? false,
     });
     if (error) throw error;
   } catch (error) {

@@ -302,3 +302,16 @@ if (!process.env.OPENROUTER_API_KEY) {
     console.warn(`[llm] ${orphaned.join(', ')} set to provider=openrouter but OPENROUTER_API_KEY is unset — these will fall back to Anthropic`);
   }
 }
+
+// Starvation trap, warned at boot: thinking/effort spend chain-of-thought AGAINST max_tokens on
+// BOTH lanes, so a reasoning-armed role with a sub-1024 ceiling burns its whole budget before the
+// first content token — the reply comes back cut off with nothing in it and the call throws
+// (starvedError). This is the CLASSIFY_EFFORT=high + CLASSIFY_MAX_TOKENS=20 shape. NOTE: per-call
+// req.maxTokens overrides bind over these ceilings and are invisible here — a clean ceiling does
+// not prove the call sites are safe.
+for (const role of Object.keys(MAX_TOKENS) as LlmRole[]) {
+  if (!(THINKING[role] || EFFORT[role]) || MAX_TOKENS[role] >= 1024) continue;
+  const env = role.toUpperCase();
+  const armed = [THINKING[role] ? 'thinking' : null, EFFORT[role] ? `effort=${EFFORT[role]}` : null].filter(Boolean).join('+');
+  console.warn(`[llm] ${role} arms reasoning (${armed}) with max_tokens=${MAX_TOKENS[role]} — it will length-starve: raise ${env}_MAX_TOKENS to 1024+ or disarm ${env}_EFFORT/${env}_THINKING`);
+}

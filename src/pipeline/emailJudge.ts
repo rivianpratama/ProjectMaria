@@ -36,6 +36,7 @@ import { DEFAULT_TZ, inQuietHours } from './zonedTime.js';
 import { daypart, hourInZone } from './chatTime.js';
 import { indexEmailIntoIndex, indexMode } from './indexEmail.js';
 import { scopeHistoryToUser } from '../memory/transcript.js';
+import { reportError } from '../diagnostics/errorLog.js';
 
 const POLL_MAX = Number(process.env.EMAIL_POLL_MAX || 25);
 const BACKSTOP_INTERVAL_MS = Number(process.env.EMAIL_BACKSTOP_INTERVAL_MS || 60 * 60 * 1000); // hourly safety net
@@ -96,11 +97,13 @@ async function synthesizeDigest(
     // Only a validated envelope may ship: the bubble cap that keeps a digest from bursting the user's
     // phone lives in the envelope, and parseReply passes non-envelope prose straight through. A prose
     // slip gets ONE corrective retry (the convo/shared.ts pattern) and otherwise falls to fallbackDigest.
-    // No retry on stopReason 'length' — a truncated envelope just re-truncates.
+    // No retry when the reply was TRUNCATED — a re-ask under the same cap just re-truncates. Read via
+    // res.truncated, not the raw stop reason: the lanes spell it differently ('max_tokens' vs 'length'),
+    // and this guard was silently dead on the Anthropic side when it checked only the OpenRouter word.
     const reply = parseReply(res.text);
     const text = reply.wasEnvelope ? (reply.legacyText ?? '').trim() : '';
     if (text) return redactInternalTools(text);
-    if (!reply.wasEnvelope && res.text?.trim() && res.stopReason !== 'length') {
+    if (!reply.wasEnvelope && res.text?.trim() && !res.truncated) {
       console.warn(`[judge-daily] digest reply was not a JSON envelope — one corrective retry for ${handle}`);
       try {
         const retry = await callLLM({
@@ -119,6 +122,17 @@ async function synthesizeDigest(
         if (retriedText) return redactInternalTools(retriedText);
       } catch (err) {
         console.warn(`[judge-daily] digest corrective retry failed for ${handle}`, err);
+        // Last chance spent: the digest now drops to fallbackDigest (plain text, no voice), so the
+        // user still hears about their mail but not in Maria's words. Only the exhaustion is
+        // reported — a retried-and-recovered slip is noise.
+        reportError({
+          source: 'judge',
+          category: 'retry_exhausted',
+          severity: 'warn',
+          message: 'judge digest corrective retry failed — falling back to the plain-text digest',
+          err,
+          handle,
+        });
       }
     }
     console.warn(`[judge-daily] digest synthesis produced no usable envelope for ${handle}`);
@@ -406,6 +420,17 @@ async function runJudge(handle: string, sendFollowUp: SendFollowUp, opts: { back
       // Don't mark seen and don't advance past it — the next push/backstop retries this email,
       // so a transport hiccup can't silently swallow a critical flag (at-least-once delivery).
       console.error(`[judge] failed to surface email ${email.id} for ${handle}`, err);
+      // A held cursor is invisible from the outside: the run logs "surfaced 0" and looks idle. This
+      // is the row that says a judged-important email is still waiting on a retry.
+      reportError({
+        source: 'judge',
+        category: 'surfacing_failure',
+        message: `failed to surface email ${email.id}`,
+        err,
+        handle,
+        chatId: targetChat,
+        detail: { emailId: email.id, held: hold, severity: verdict.severity, suspectedFraud: verdict.suspectedFraud },
+      });
       hadFailure = true;
     }
   }

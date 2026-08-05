@@ -30,6 +30,7 @@ import {
 } from '../../pipeline/queries.js';
 import { describeDateVsToday, describeAgeDays, overdueDays } from '../../pipeline/dateAge.js';
 import { updateDealStatus, statusAuditLine } from '../../db/repositories/deals.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import type { DealStatus, Automation } from '../../db/types.js';
 
 export const ALL_OPS_TOOLS: Record<string, LlmToolDef> = {
@@ -965,6 +966,13 @@ export async function runOpsTool(name: string, input: Record<string, unknown>, t
   } catch (err) {
     if (err instanceof GmailReauthRequired) return { result: 'GMAIL_NOT_CONNECTED', needsAuth: true };
     console.error(`[ops] tool ${name} failed`, err);
+    // The error string goes back to the MODEL, which usually routes around it — so a route that is
+    // failing every call is invisible from the outside. Reported per failure; the sink folds repeats
+    // of the same tool+message into one counted row, so a wedged integration costs ~1 row/minute.
+    reportError({
+      source: 'ops', category: 'tool_failure', severity: 'warn', err,
+      detail: { tool: name }, chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+    });
     return { result: `tool ${name} error: ${(err as Error)?.message ?? 'unknown'}` };
   }
 }

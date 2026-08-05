@@ -14,6 +14,7 @@ import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { timestampLabel, conversationTimingLine } from '../../pipeline/chatTime.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import type { LlmMessage } from '../../llm/types.js';
 import { fallfirmFloor, type Outcome } from './floor.js';
 
@@ -61,6 +62,8 @@ function buildOutcomeBrief(o: Outcome, userMemory: string, timingLine?: string):
  * never delegates, never calls another agent (it IS the backstop — no recursion).
  */
 export async function voiceOutcome(o: Outcome, chatId: string, handle?: string): Promise<string> {
+  let cause = 'unknown';
+  let thrown: unknown;
   try {
     const [history, userCtx] = await Promise.all([
       getConversation(chatId),
@@ -79,8 +82,24 @@ export async function voiceOutcome(o: Outcome, chatId: string, handle?: string):
     const reply = parseReply(res.text);
     if (reply.legacyText) return redactInternalTools(reply.legacyText);
     console.warn('[fallfirm] empty reply — using the floor');
+    cause = res.truncated ? `empty reply (truncated, stop=${res.stopReason})` : 'empty reply';
   } catch (err) {
     console.error('[fallfirm] voicing failed — using the floor', err);
+    cause = (err as Error)?.message || String(err);
+    thrown = err;
   }
+  // Both paths above end with the user reading the only hardcoded copy left in the product. That is
+  // the LAST backstop firing, and it was previously visible only as a console line — so the one
+  // thing the floor exists to hide (a dead voicer) also hid itself. One row per cause, folded.
+  reportError({
+    source: 'fallfirm',
+    category: 'floor_engaged',
+    severity: 'warn',
+    message: `fallfirm floor engaged (${cause}) — the user got canned copy`,
+    err: thrown,
+    chatId,
+    handle,
+    detail: { kind: o.kind, cause },
+  });
   return fallfirmFloor(o);
 }

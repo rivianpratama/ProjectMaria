@@ -23,7 +23,7 @@ function makeResult(bubbles: string[], toolCalls: LlmToolCall[]): LlmResult {
     tool_calls: toolCalls.length ? toolCalls.map(c => ({ name: c.name, args: c.input })) : null,
     bubbles: bubbles.map(text => ({ text, re: null })),
   };
-  return { text: JSON.stringify(envelope), toolCalls, stopReason: 'end_turn', provider: 'anthropic', model: 'test' };
+  return { text: JSON.stringify(envelope), toolCalls, stopReason: 'end_turn', truncated: false, provider: 'anthropic', model: 'test' };
 }
 
 function directives(op: 'add' | 'update' | 'remove', opts: { text?: string; match?: string } = {}): LlmToolCall {

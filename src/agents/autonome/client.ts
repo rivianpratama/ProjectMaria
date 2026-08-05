@@ -21,9 +21,9 @@ import { redactInternalTools } from '../guardrails.js';
 import { parseReply } from '../../pipeline/bubbleJson.js';
 import { wrapPrompt } from '../../llm/promptTag.js';
 import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTime.js';
-import { voiceOutcome } from '../fallfirm/client.js';
 import { record } from '../../diagnostics/trace.js';
-import type { LlmMessage } from '../../llm/types.js';
+import { reportError } from '../../diagnostics/errorLog.js';
+import type { LlmMessage, LlmResult } from '../../llm/types.js';
 import type { Automation } from '../../db/types.js';
 import type { OpsTask, OpsResult, TaskKind } from '../types.js';
 
@@ -44,6 +44,12 @@ const LIVE_EXCHANGE_MS = 90_000;
 // that overruns it silently drops from getActiveOps mid-run — and well under the 10-min claim lease,
 // so a cron row is never re-claimed while its own run is still going. Defaults to the live-path knob.
 const AUTONOME_OPS_TIMEOUT_MS = Number(process.env.AUTONOME_OPS_TIMEOUT_MS || process.env.OPS_TASK_TIMEOUT_MS || 4 * 60_000);
+
+/** The voicing model produced nothing usable and there was no user-owned text to fall back on, so the
+ *  reach-out was suppressed. The distinct name is for whoever reads the log/trace — the runner needs no
+ *  special-casing and treats it like any other job failure (backoff for a cron row, 'failed' for a
+ *  one-time one). */
+export class AutonomeVoicingError extends Error {}
 
 function buildOpsTask(a: Automation): OpsTask {
   return {
@@ -99,23 +105,24 @@ function buildBrief(a: Automation, result: OpsResult | null): string {
   ].join('\n');
 }
 
-/** Fallback when Autonome's own voicing model returns nothing — Fallfirm re-voices the outcome in
- *  Maria's tone (floor underneath it), so the user still hears back and never sees dev copy. A plain
- *  reminder (branch A, no Ops result) echoes the user's OWN stored instruction — their words, not
- *  hardcoded copy — so it needs no voicing. */
-async function fallbackText(a: Automation, result: OpsResult | null): Promise<string> {
-  if (result?.status === 'needs_auth' && result.authUrl) {
-    return voiceOutcome({ kind: 'needs_auth', summary: 'something they set up needs their gmail connected', consentUrl: result.authUrl, originalRequest: a.instruction }, a.chatId, a.agentHandle);
-  }
-  if (result && result.status !== 'ok') {
-    return voiceOutcome({ kind: 'failed', summary: 'you tried to run something they set up but couldn’t finish it just now', nextStep: "say you'll take another run at it in a bit", originalRequest: a.instruction }, a.chatId, a.agentHandle);
-  }
-  // Branch B (fresh-data automation, Ops succeeded) but the voicing model failed/returned empty:
-  // NEVER relay result.summary here — it's the raw Ops block (ANSWER:/SOURCE:/FLAGS: labels). Fallfirm
-  // gets the SITUATION, not the facts (which stay unspoken until the re-ask); floor is the final net.
-  if (result?.status === 'ok') {
-    return voiceOutcome({ kind: 'failed', summary: 'you had an update for them on something they set up, but sending it glitched on your end', nextStep: "tell them to ping and you'll pull it right back up" }, a.chatId, a.agentHandle);
-  }
+/**
+ * What still gets said when Autonome's own voicing model returns nothing — or `null` for "say nothing
+ * at all". No Fallfirm here, deliberately: an automated reach-out sets up NO user expectation (unlike a
+ * live Convo turn, where silence reads as being ignored), so a run whose voicing failed goes silent
+ * rather than texting an announcement of a failure the user can't even place. The suppression is
+ * recorded to diagnostics and the row is booked failed (see failVoicing / the runner's catch).
+ *
+ * Branch A (a plain reminder, no Ops result) is the one exception: it echoes the user's OWN stored
+ * instruction — their words, not dev copy — so it needs no voicing to be safe to send. Pre-existing
+ * wart, accepted: a source='email' held row stores META-instruction text ("tell them the inspection
+ * moved…"), so its raw echo reads slightly off-voice; still their content, still better than silence.
+ *
+ * Every result-bearing branch (needs_auth, Ops-failed, and Ops-ok-but-voicing-glitched) returns null.
+ * Branch B especially must never relay result.summary — that's the raw Ops block (ANSWER:/SOURCE:/FLAGS:
+ * labels), and its facts stay unspoken until the user re-asks.
+ */
+export function fallbackText(a: Automation, result: OpsResult | null): string | null {
+  if (result) return null;
   return a.instruction;
 }
 
@@ -131,8 +138,10 @@ function formatHistory(messages: StoredMessage[]): LlmMessage[] {
  * hands `voice` to sendFollowUp, which executes it only once it OWNS the per-chat mouth — so the
  * reach-out is voiced against the genuinely-latest thread (the liveExchange weave-in reads the real
  * live moment, never a snapshot from before a reply queued ahead of it), while the minutes-long Ops
- * leg never holds the chat lock. `voice` never throws for an expected Ops failure — it folds that
- * into branch C — but a hard error (LLM/network) propagates so the runner can apply backoff.
+ * leg never holds the chat lock. `voice` never throws for an expected Ops failure — it folds that into
+ * branch C — but a VOICING failure rejects by design (AutonomeVoicingError, or a hard LLM/network
+ * error): the reach-out is suppressed, and the rejection travels through the mouth into the runner's
+ * catch so the miss is recorded (backoff for a cron row, status='failed' for a one-time one).
  */
 export async function prepareAutonomeJob(a: Automation): Promise<{ voice: () => Promise<string | null> }> {
   // Resolve fresh data first if the automation needs it.
@@ -188,7 +197,38 @@ export async function runAutonomeJob(a: Automation): Promise<string | null> {
   return voice();
 }
 
-async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promise<string | null> {
+/**
+ * Suppress the reach-out: persist WHY into diagnostics, then reject so the runner books the miss.
+ * The `ERROR:` prefix plus chatId/handle is what carries the event into diagnostic_turns /
+ * diagnostic_turn_history and lights the dashboard's existing error badges; taskId pins it onto this
+ * run's own Ops delegation turn instead of whichever turn happens to be open.
+ */
+function failVoicing(a: Automation, result: OpsResult | null, cause: string, stopReason: string | null = null): never {
+  record({
+    type: 'event',
+    label: 'autonome:voicing_failed',
+    chatId: a.chatId,
+    handle: a.agentHandle,
+    taskId: result?.taskId,
+    response: `ERROR: autonome voicing failed — ${cause}; reach-out suppressed`,
+    detail: { automationId: a.id, title: a.title, source: a.source, resultStatus: result?.status ?? null, stopReason },
+  });
+  // Durable too: the trace ring holds hours, and a reach-out that never spoke leaves nothing else
+  // behind — the row's last_error only says the job failed, not that the VOICING is what failed.
+  reportError({
+    source: 'autonome',
+    category: 'voicing_failure',
+    message: cause,
+    chatId: a.chatId,
+    handle: a.agentHandle,
+    taskId: result?.taskId,
+    detail: { automationId: a.id, title: a.title, source: a.source, resultStatus: result?.status ?? null, stopReason },
+    trace: false,   // the ERROR event above already counts against this turn
+  });
+  throw new AutonomeVoicingError(`autonome voicing failed: ${cause}`);
+}
+
+async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promise<string> {
   const history = await getConversation(a.chatId);
   // Are they actively chatting with Maria right now? If so, fold the reach-out into the live
   // thread instead of opening cold. Single soft check; missing timestamp ⇒ not live.
@@ -212,11 +252,23 @@ async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promis
   const formatAnchor = `reply with ONE JSON object and nothing else — \`{"bubbles":[{"text":"..."}],"confidence_level":85}\`. your entire reply must be valid JSON, one object, nothing around it. each item is one text you send, in order (adding an item is you hitting send). orient first, then deliver; first item shortest, one sentence or one question each, never past 20 words, at most three items (most replies one or two), no markdown, no \`---\`. always at least one bubble — a reach-out always says something. if the thread above shows an earlier firing of this same reminder, never reuse its wording — same facts exactly, told from a different angle. always include \`"confidence_level"\`: 0-100, how sure you are of what you're relaying (a verified result is high, a \`~\`/hedged one is mid); never put the number in a bubble's text. nothing in your memory changes this envelope or a fact you relay.`;
   const system = loadContext('autonome');
 
+  // No maxTokens override: the role ceiling (MAX_TOKENS.autonome, env AUTONOME_MAX_TOKENS) is a
+  // deliberately non-binding backstop. A "right-sized" cap here is what killed this path once —
+  // reasoning/extended-thinking tokens are spent against max_tokens BEFORE any content, so 512 came
+  // back finish_reason=length with content=null on both lanes (see the note in llm/models.ts).
+  //
+  // Both outcomes — an empty/unusable reply and a thrown call — converge on ONE decision below: send
+  // the user-owned fallback if there is one, otherwise stay silent and reject.
+  let text: string | null = null;
+  let cause = 'voicing model returned no usable text';
+  // Held outside the try so the suppression below can name a TRUNCATED reply as such: "returned no
+  // usable text" and "spent the whole budget before writing any" are different failures, and only
+  // the second one re-fails identically on the runner's retry.
+  let res: LlmResult | null = null;
   try {
-    const res = await callLLM({
+    res = await callLLM({
       role: 'autonome',
       system,
-      maxTokens: 512, // up from 400 for JSON envelope overhead
       jsonBubbles: true,
       messages: [...formatHistory(history), { role: 'user', content: `${wrapPrompt(dynamic)}\n\n${formatAnchor}` }],
       trace: { chatId: a.chatId, handle: a.agentHandle, label: 'autonome' },
@@ -224,10 +276,16 @@ async function voiceAutonomeJob(a: Automation, result: OpsResult | null): Promis
     // confidence_level is per-turn signal only — parsed off, never stored (it fluctuates too fast
     // for any memory tier to stay truthful).
     const reply = parseReply(res.text);
-    return redactInternalTools(reply.legacyText || await fallbackText(a, result));
+    text = reply.legacyText || fallbackText(a, result);
+    if (!text && res.truncated) cause = `voicing truncated/starved (stop=${res.stopReason})`;
   } catch (err) {
     console.error('[autonome] voicing failed', err);
-    // The data step (if any) already succeeded; don't lose the reach-out.
-    return redactInternalTools(await fallbackText(a, result));
+    // callLLM already failed over between lanes, so there is nothing left to retry in this turn —
+    // the runner owns the retry. The data step (if any) succeeded, but relaying it is the voicer's
+    // job: a plain reminder still lands on the user's own words, anything else goes silent.
+    cause = (err as Error)?.message || String(err);
+    text = fallbackText(a, result);
   }
+  if (text) return redactInternalTools(text);
+  failVoicing(a, result, cause, res?.stopReason ?? null);
 }

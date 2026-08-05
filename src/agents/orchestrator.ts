@@ -24,6 +24,7 @@ import { voiceInstant, type VoiceInstantOpts } from './fallfirm/voiceInstant.js'
 import { type PingBudget, ProgressGate, runPingCycle } from './progressGate.js';
 import { wrapPrompt, dataTag } from '../llm/promptTag.js';
 import { record } from '../diagnostics/trace.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import { peekPendingInbound, selectUnseenPending } from '../state/inboundGlance.js';
 import type { SpeakContent, SpeakOpts, SpeakResult } from '../state/mouth.js';
 import type { LlmMessage } from '../llm/types.js';
@@ -362,7 +363,13 @@ async function composeFollowUp(
       }
       if (n < 2) console.warn('[orchestrator] composer attempt failed, retrying once');
     }
-    // Both attempts came back empty / threw: hand off to the degraded path below.
+    // Both attempts came back empty / threw: hand off to the degraded path below. Reported HERE
+    // (not per attempt) — an intermediate retry that recovers is not an incident; a spent ladder is,
+    // because the user gets Fallfirm's generic beat instead of the answer Ops actually found.
+    reportError({
+      source: 'convo', category: 'retry_exhausted', severity: 'warn', err: lastErr,
+      detail: { stage: 'composer', attempts: 2, moment }, chatId, handle, taskId: result.taskId,
+    });
     throw lastErr;
   } catch (err) {
     console.error('[orchestrator] composeFollowUp failed — handing to Fallfirm', err);
@@ -497,6 +504,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         ? { ...sink.debrief, toolsRun: [...sink.debrief.toolsRun], corpus: [...sink.debrief.corpus], endedAt: Date.now(), failure: { cause: 'timeout' } }
         : undefined;
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'ops:timeout', detail: { ms: OPS_TASK_TIMEOUT_MS, steps: snap?.steps, tools: snap?.toolsRun.map(t => t.name) } });
+      // trace:false — the ops:timeout event above already carries the ERROR-side story for this turn.
+      reportError({
+        source: 'ops', category: 'timeout', message: `ops task ${task.id} exceeded its ${OPS_TASK_TIMEOUT_MS}ms deadline`,
+        detail: { timeoutMs: OPS_TASK_TIMEOUT_MS, kind: task.kind, steps: snap?.steps }, chatId: task.chatId, handle: task.agentHandle, taskId: task.id, trace: false,
+      });
       result = { taskId: task.id, kind: task.kind, status: 'error', summary: 'ran into a problem completing that', debrief: snap };
     }
     stopPrimary(); // freeze primary pings before triage; the escalation leg gets its own gate
@@ -551,8 +563,13 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
         try {
           result = await withDeadline(retryRun, OPS_TASK_TIMEOUT_MS, `ops retry ${task.id}`);
         } catch (err) {
-          // Retry died too (deadline or throw) — keep the FIRST result and its classification.
+          // Retry died too (deadline or throw) — keep the FIRST result and its classification. The
+          // transient ladder is spent here, so this is the incident, not the primary's own blip.
           console.warn('[orchestrator] retry run failed; keeping first result', err);
+          reportError({
+            source: 'ops', category: 'retry_exhausted', severity: 'warn', err,
+            detail: { stage: 'ops_retry', cause: triage.cause }, chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          });
           if (err instanceof DeadlineError) {
             retryAbort.abort();
             await Promise.race([retryRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
@@ -609,7 +626,12 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
           result = await withDeadline(escRun, OPS_ESCALATION_TIMEOUT_MS, `ops escalation ${task.id}`);
         } catch (err) {
           // Second look died too (deadline or throw) — keep the FIRST result and its classification.
+          // Terminal: no leg remains, so the user gets the first pass's miss/snag beat.
           console.warn('[orchestrator] escalation run failed; keeping first result', err);
+          reportError({
+            source: 'ops', category: 'retry_exhausted', severity: 'warn', err,
+            detail: { stage: 'ops_escalation', cause: triage.cause, model: escModel }, chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
+          });
           if (err instanceof DeadlineError) {
             escAbort.abort();
             await Promise.race([escRun.catch(() => {}), new Promise(r => setTimeout(r, 5000))]);
@@ -805,6 +827,11 @@ export async function runMmAndFollowUp(task: MmTask, sendFollowUp: SendFollowUp,
     } catch (err) {
       if (!(err instanceof DeadlineError)) throw err;
       record({ type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id, label: 'mm:timeout', detail: { ms: MM_TASK_TIMEOUT_MS } });
+      // trace:false — the mm:timeout event above is this turn's ERROR event.
+      reportError({
+        source: 'mm', category: 'timeout', message: `mm task ${task.id} exceeded its ${MM_TASK_TIMEOUT_MS}ms deadline`,
+        detail: { timeoutMs: MM_TASK_TIMEOUT_MS }, chatId: task.chatId, handle: task.agentHandle, taskId: task.id, trace: false,
+      });
       // A timeout is an infra snag, not a miss — cannotProcessSummary names the media kinds so the
       // user knows WHAT timed out, and the no-resend beat is voiced (the file was fine).
       result = { taskId: task.id, kind: 'media_read', status: 'error', summary: cannotProcessSummary(task) };

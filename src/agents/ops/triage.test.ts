@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { detectCause, decide, splitMiss, buildEscalationMetaPrompt } from './triage.js';
 import { looksLikeToolError } from './client.js';
+import { getTraces, clearTraces } from '../../diagnostics/trace.js';
 import type { OpsResult, OpsTask, OpsDebrief, TaskKind } from '../types.js';
 import type { LlmResult } from '../../llm/types.js';
 
@@ -27,7 +28,7 @@ function mkResult(over: Partial<OpsResult> = {}): OpsResult {
 }
 
 function fakeLlm(text: string | null): (req: unknown) => Promise<LlmResult> {
-  return async () => ({ text, toolCalls: [], stopReason: 'end_turn', provider: 'anthropic', model: 'test' });
+  return async () => ({ text, toolCalls: [], stopReason: 'end_turn', truncated: false, provider: 'anthropic', model: 'test' });
 }
 
 // ── detectCause ──────────────────────────────────────────────────────────────
@@ -130,6 +131,25 @@ test('splitMiss: garbage / null / throw all degrade to none', async () => {
   assert.equal((await splitMiss(mkResult(), mkTask(), fakeLlm(null) as never)).action, 'none');
   const thrower = (async () => { throw new Error('boom'); }) as never;
   assert.equal((await splitMiss(mkResult(), mkTask(), thrower)).action, 'none');
+});
+
+test('splitMiss: a TRUNCATED verdict still degrades to none, but records why', async () => {
+  // The 500-token cap can be spent on reasoning before the JSON is written. Behavior is unchanged
+  // ('none'), so without the event a token-starved verdict looks like a model that answered badly and
+  // the never-firing escalation has no visible cause.
+  clearTraces();
+  const truncatedLlm = async () => ({
+    text: '{"verdict":"RESEARCH_G', toolCalls: [], stopReason: 'length', truncated: true,
+    provider: 'openrouter' as const, model: 'test', usage: undefined,
+  });
+  const d = await splitMiss(mkResult(), mkTask(), truncatedLlm as never);
+  assert.equal(d.action, 'none');
+  const ev = getTraces().find(e => e.label === 'ops:triage_truncated');
+  assert.ok(ev, 'expected an ops:triage_truncated trace event');
+  assert.equal(ev!.taskId, 't1');
+  assert.match(String(ev!.response), /^ERROR: /);   // what countTurnErrors counts
+  assert.equal((ev!.detail as { stopReason?: string }).stopReason, 'length');
+  clearTraces();
 });
 
 test('splitMiss: missing fields are capped at 3 items and 120 chars each', async () => {

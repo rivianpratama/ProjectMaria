@@ -119,7 +119,7 @@ test('isImageDenial matches the sentinel (with trailing noise) but never a real 
 
 const PNG_1PX = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); // magic only — detect() needs no more
 const llmResult = (text: string | null): LlmResult =>
-  ({ text, toolCalls: [], stopReason: 'end_turn', provider: 'openrouter', model: 'test' });
+  ({ text, toolCalls: [], stopReason: 'end_turn', truncated: false, provider: 'openrouter', model: 'test' });
 
 function scriptedLlm(script: Array<{ expectRole: string; reply: string | null | Error }>) {
   const calls: Array<{ role: string; label?: string }> = [];

@@ -15,6 +15,7 @@ import { hasInFlightRequest } from '../state/opsCoordination.js';
 import { prepareAutonomeJob } from '../agents/autonome/client.js';
 import { runReflexionQueued, reflexionEnabled } from '../agents/reflexion/client.js';
 import { runDailyJudgePass } from './emailJudge.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import type { Automation } from '../db/types.js';
 
 /** Build + queue the silent Reflexion run for a claimed reflexion row. The row's schedule was
@@ -126,6 +127,21 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
     } catch (err) {
       const msg = (err as Error)?.message ?? 'job failed';
       console.error(`[autonome] automation ${a.id} failed`, err);
+      // One report covers all three bookkeeping branches below. last_error is per-row and
+      // latest-only, so a pattern ACROSS rows (every needsOps reach-out timing out, one chat's
+      // sends all failing) is invisible there — the durable log is where it shows up.
+      // trace:false: the failing leg already recorded its own ERROR event (autonome:voicing_failed,
+      // an LLM error row, a mouth drop), so counting this again would double the turn's errors.
+      reportError({
+        source: 'pipeline',
+        category: 'automation_failure',
+        message: msg,
+        err,
+        chatId: a.chatId,
+        handle: a.agentHandle,
+        detail: { automationId: a.id, attempts: a.attempts, scheduleKind: a.scheduleKind, source: a.source, needsOps: a.needsOps },
+        trace: false,
+      });
       if (a.scheduleKind === 'cron' && a.cron) {
         if (a.attempts + 1 < MAX_ATTEMPTS) {
           // Transient failure — back off and retry this occurrence.
@@ -134,9 +150,15 @@ export async function runAutonomeOnce(sendFollowUp: SendFollowUp): Promise<void>
           // Out of retries: skip this occurrence, reset the counter, keep the series alive.
           await failAutomation(a, msg, nextRunAt(a.cron, a.timezone, new Date()), true);
         }
+      } else {
+        // One-time rows were already retired ('done') by the atomic claim, so a failed send is NOT
+        // retried — they fire at most once, and a rare miss beats the repeat loop. Flipping them to
+        // 'failed' (no nextRetryAt ⇒ status='failed' + last_error) is what makes the miss DURABLE
+        // instead of a line in the logs: listFailedAutomations and the outreach_failures Ops tool
+        // read exactly that, so Maria can own the gap when the user asks. 'failed' rows are never
+        // re-claimable, so this can't resurrect the send.
+        await failAutomation(a, msg);
       }
-      // One-time rows were already retired ('done') by the atomic claim, so a failed
-      // send is NOT retried — they fire at most once. A rare miss beats the repeat loop.
     }
   }
 }

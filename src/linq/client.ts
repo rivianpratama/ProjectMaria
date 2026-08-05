@@ -1,5 +1,6 @@
 // Linq Blue V3 API Client
 // Ref: https://apidocs.linqapp.com/models
+import { reportError } from '../diagnostics/errorLog.js';
 
 const BASE_URL = process.env.LINQ_API_BASE_URL || 'https://api.linqapp.com/api/partner/v3';
 const API_TOKEN = process.env.LINQ_API_TOKEN;
@@ -17,6 +18,28 @@ function truncateError(text: string, maxLen = 100): string {
     return '[HTML error page - likely Linq backend issue]';
   }
   return text.length > maxLen ? text.slice(0, maxLen) + '...' : text;
+}
+
+/**
+ * Report-then-build for every non-2xx on a throwing call. Linq is the ONE channel Maria has: a
+ * failed send/reaction/rename is invisible to the user (the bubble simply never appears) and
+ * invisible to us once the console line scrolls, so each one gets a durable row keyed on
+ * method+endpoint — a per-endpoint 401/403/429 pattern is the shape worth catching. Returns the
+ * error rather than throwing it so the call sites keep their explicit `throw`.
+ * `endpoint` is the ROUTE, not the URL: ids stay out of the fingerprint (and out of the message).
+ * The typing indicators deliberately don't come through here — cosmetic, and they swallow their own.
+ */
+function apiError(method: string, endpoint: string, status: number, errorText: string, scope?: { chatId?: string; messageId?: string }): Error {
+  const body = truncateError(errorText);
+  console.error(`[linq] API error ${status}: ${body}`);
+  reportError({
+    source: 'linq',
+    category: 'send_failure',
+    message: `${method} ${endpoint} failed: ${status}`,
+    chatId: scope?.chatId,
+    detail: { status, endpoint, method, body, ...(scope?.messageId ? { messageId: scope.messageId } : {}) },
+  });
+  return new Error(`Linq API error: ${status} ${body}`);
 }
 
 // Chat info cache
@@ -58,9 +81,7 @@ export async function getChat(chatId: string): Promise<ChatInfo> {
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('GET', '/chats/{id}', response.status, await response.text(), { chatId });
   }
 
   const data = await response.json() as ChatInfo;
@@ -163,9 +184,7 @@ export async function sendMessage(chatId: string, text: string, effect?: Message
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('POST', '/chats/{id}/messages', response.status, await response.text(), { chatId });
   }
 
   const data = await response.json() as SendMessageResponse;
@@ -248,9 +267,7 @@ export async function renameGroupChat(chatId: string, displayName: string): Prom
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('PUT', '/chats/{id} (display_name)', response.status, await response.text(), { chatId });
   }
 
   console.log(`[linq] Chat renamed to "${displayName}"`);
@@ -277,9 +294,7 @@ export async function setGroupChatIcon(chatId: string, iconUrl: string): Promise
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('PUT', '/chats/{id} (group_chat_icon)', response.status, await response.text(), { chatId });
   }
 
   console.log(`[linq] Chat icon updated`);
@@ -302,9 +317,7 @@ export async function removeParticipant(chatId: string, handle: string): Promise
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('DELETE', '/chats/{id}/participants/{handle}', response.status, await response.text(), { chatId });
   }
 
   // Invalidate cache since participants changed
@@ -329,9 +342,7 @@ export async function shareContactCard(chatId: string): Promise<void> {
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('POST', '/chats/{id}/share_contact_card', response.status, await response.text(), { chatId });
   }
 
   console.log(`[linq] Contact card shared`);
@@ -354,9 +365,7 @@ export async function markAsRead(chatId: string): Promise<void> {
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('POST', '/chats/{id}/read', response.status, await response.text(), { chatId });
   }
 
   console.log(`[linq] Chat marked as read`);
@@ -507,9 +516,7 @@ export async function sendReaction(
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[linq] API error ${response.status}: ${truncateError(errorText)}`);
-    throw new Error(`Linq API error: ${response.status} ${truncateError(errorText)}`);
+    throw apiError('POST', '/messages/{id}/reactions', response.status, await response.text(), { messageId });
   }
 
   const data = await response.json() as SendReactionResponse;

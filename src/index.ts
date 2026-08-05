@@ -1,4 +1,9 @@
 import './loadEnv.js';   // MUST be first — loads deploy/app.env + local .env before anything reads process.env
+import { installProcessErrorHandlers, reportError } from './diagnostics/errorLog.js';
+// Before any other module-level work runs: an uncaughtException / unhandled rejection now
+// leaves a durable fatal row (flushed on the way out) instead of only a stdout line the
+// restart wipes.
+installProcessErrorHandlers();
 import express from 'express';
 import { createWebhookHandler } from './webhook/handler.js';
 import { sendMessage, markAsRead, startTyping, stopTyping, sendReaction, shareContactCard, getChat, renameGroupChat, setGroupChatIcon, removeParticipant } from './linq/client.js';
@@ -123,7 +128,7 @@ interface AgentChatResult {
 interface AgentClient {
   chat: (chatId: string, userMessage: string, media: IncomingMedia, chatContext?: unknown) => Promise<AgentChatResult>;
   getGroupChatAction: (message: string, sender: string, chatId: string) => Promise<{ action: 'respond' | 'react' | 'ignore'; reaction?: Reaction }>;
-  getTextForEffect: (effectName: string) => Promise<string>;
+  getTextForEffect: (effectName: string, chatId?: string) => Promise<string>;
   generateImage: (prompt: string) => Promise<string | null>;
 }
 
@@ -275,6 +280,8 @@ async function processPendingChat(chatId: string) {
         );
       } catch (error) {
         console.error(`[main] Error processing run for ${merged.from} in chat ${chatId}:`, error);
+        // A turn that dies here answered nobody — the user is left on read. Durable, not just logged.
+        reportError({ source: 'convo', category: 'turn_failure', err: error, chatId, handle: merged.from });
       } finally {
         // This run's texts (including drained lates — same object identities) are recorded now:
         // stop advertising them to the pending-inbound glance while later runs process.
@@ -286,6 +293,7 @@ async function processPendingChat(chatId: string) {
     }
   } catch (error) {
     console.error(`[main] Error processing debounced chat ${chatId}:`, error);
+    reportError({ source: 'convo', category: 'turn_failure', err: error, chatId, detail: { scope: 'debouncedBatch' } });
   } finally {
     pending.isProcessing = false;
     pending.inFlightBatch = null;
@@ -699,7 +707,7 @@ async function processMessage(agentClient: AgentClient, chatId: string, from: st
   let finalText = responseText;
   if (!finalText && effect) {
     console.log(`[main] Agent sent effect without text, getting message...`);
-    finalText = await agentClient.getTextForEffect(effect.name);
+    finalText = await agentClient.getTextForEffect(effect.name, chatId);
     console.log(`[timing] effect text followup: ${Date.now() - start}ms`);
   }
 

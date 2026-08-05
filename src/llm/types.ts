@@ -121,6 +121,12 @@ export interface LlmResult {
   text: string | null;
   toolCalls: LlmToolCall[];
   stopReason: string | null;
+  /** The completion hit its max_tokens cap — normalized across the lanes' different spellings
+   *  ('max_tokens' on Anthropic, 'length' on OpenRouter; see llm/truncation.isTruncatedStop).
+   *  Required, not optional: a guard that reads `stopReason === 'length'` is silently dead on the
+   *  Anthropic lane, which is exactly how truncated dossiers and downgraded urgent mail happened.
+   *  Callers whose output persists or is user-visible must check this before trusting the result. */
+  truncated: boolean;
   provider: LlmProvider;
   model: string;
   usage?: LlmUsage;          // optional: not every provider path reports usage

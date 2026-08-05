@@ -19,6 +19,7 @@
 // (the user naming an address doesn't make a price real), never currency/date/phone/email.
 
 import { callLLM } from '../../llm/callLLM.js';
+import type { TraceTag } from '../../llm/types.js';
 
 export type FactFamily = 'currency' | 'date' | 'phone' | 'email' | 'address' | 'name' | 'identifier';
 
@@ -311,22 +312,32 @@ export function corpusWindow(corpus: string): string {
   return corpus.length > 20_000 ? `${corpus.slice(0, 12_000)}\n…\n${corpus.slice(-8_000)}` : corpus;
 }
 
-async function rescueWithClassify(ungrounded: AtomicFact[], corpus: string): Promise<Set<string>> {
+/** `trace` is attribution only: this call had NO trace object at all, so a Layer-2 failure was an
+ *  untagged `classify` row that no turn (and no suppressed answer) could be traced back to. */
+async function rescueWithClassify(ungrounded: AtomicFact[], corpus: string, trace: TraceTag = {}): Promise<Set<string>> {
   // Returns the norms Layer 2 judges as actually supported (to remove from the ungrounded set).
   if (!ungrounded.length) return new Set();
   const list = ungrounded.map((f, i) => `${i}. [${f.family}] ${f.raw}`).join('\n');
   const system = 'You verify whether specific facts are supported by SOURCE text. A fact is SUPPORTED if the SOURCE states it, even paraphrased or in a different format (e.g. "$489k" vs "489,000", "July 21 2026" vs "2026-07-21", "in 6 days" vs an explicit date the source implies). Reply with ONLY a JSON array of the numbers of facts that ARE supported. If none, reply [].';
   const user = `SOURCE:\n${corpusWindow(corpus)}\n\nFACTS:\n${list}\n\nWhich are supported by the SOURCE? JSON array of numbers only.`;
+  // Read in both no-verdict branches below (regex miss, unparseable array): behavior is unchanged —
+  // Layer 1's verdict stands — but the 100-token cap stops being an invisible cause of a suppression.
+  let truncated = false;
   try {
-    const res = await callLLM({ role: 'classify', system, maxTokens: 100, messages: [{ role: 'user', content: user }] });
+    const res = await callLLM({ role: 'classify', system, maxTokens: 100, messages: [{ role: 'user', content: user }], trace: { ...trace, label: 'fidelity:l2' } });
+    truncated = res.truncated;
     const m = (res.text || '').match(/\[[\d,\s]*\]/);
-    if (!m) return new Set();
+    if (!m) {
+      if (truncated) console.warn('[fidelity] Layer 2 reply truncated (max_tokens=100) — keeping Layer 1 verdict');
+      return new Set();
+    }
     const idxs = JSON.parse(m[0]) as number[];
     const supported = new Set<string>();
     for (const i of idxs) if (ungrounded[i]) supported.add(ungrounded[i].norm);
     return supported;
   } catch (err) {
     // Fail toward suppression: keep Layer 1's stricter verdict (the user chose zero-fabrication).
+    if (truncated) console.warn('[fidelity] Layer 2 reply truncated (max_tokens=100) — keeping Layer 1 verdict');
     console.warn('[fidelity] Layer 2 classify failed; keeping Layer 1 verdict', err);
     return new Set();
   }
@@ -360,7 +371,9 @@ export async function groundOrDowngrade(
   corpus: string,
   softGround: string,
   // `rescue` is an internal test seam (defaults to the real Layer-2 classify); production never sets it.
-  opts: { enforce: boolean; useLayer2?: boolean; label?: string; rescue?: typeof rescueWithClassify },
+  // chatId/taskId are diagnostics attribution for the Layer-2 call — omitted, its trace event still
+  // carries the 'fidelity:l2' label but lands on no turn.
+  opts: { enforce: boolean; useLayer2?: boolean; label?: string; chatId?: string; taskId?: string; rescue?: typeof rescueWithClassify },
 ): Promise<GroundResult> {
   const trimmed = (summary ?? '').trim();
   const lower = trimmed.toLowerCase();
@@ -399,7 +412,7 @@ export async function groundOrDowngrade(
   // Layer 2 rescue for the enforced misses (paraphrase/relative-date/format Layer 1 couldn't parse).
   let stillUngrounded = report.ungrounded;
   if (opts.useLayer2 !== false && process.env.FIDELITY_LAYER2 !== 'off') {
-    const supported = await (opts.rescue ?? rescueWithClassify)(report.ungrounded, corpus);
+    const supported = await (opts.rescue ?? rescueWithClassify)(report.ungrounded, corpus, { chatId: opts.chatId, taskId: opts.taskId });
     stillUngrounded = report.ungrounded.filter(f => !supported.has(f.norm));
   }
 

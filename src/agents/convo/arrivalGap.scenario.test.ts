@@ -75,7 +75,7 @@ test('scenario: the model stands down with a reaction-only envelope → tapback 
   const toolCalls: LlmToolCall[] = [{ name: 'send_reaction', input: { type: 'like' } }];
   const res: LlmResult = {
     text: JSON.stringify({ confidence_level: 90, tool_calls: [{ name: 'send_reaction', args: { type: 'like' } }], bubbles: [] }),
-    toolCalls, stopReason: 'end_turn', provider: 'anthropic', model: 'test',
+    toolCalls, stopReason: 'end_turn', truncated: false, provider: 'anthropic', model: 'test',
   };
   const chatContext = ctx([{ receivedAt: 3500, sendsAfterArrival: 2 }]);
   const out = await processConvoResult({ chatId: randomUUID(), handle: chatContext.senderHandle!, chatContext, history, media: emptyMedia(), res, textToSend: 'how' });

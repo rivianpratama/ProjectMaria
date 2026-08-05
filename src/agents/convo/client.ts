@@ -21,6 +21,7 @@ import { getActiveOps } from '../../state/opsCoordination.js';
 import { getConversation, addMessage, clearConversation, clearUserProfile } from '../../state/conversation.js';
 import { timestampLabel } from '../../pipeline/chatTime.js';
 import { hasMedia, type IncomingMedia } from '../../webhook/types.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import type { LlmMessage, LlmToolDef } from '../../llm/types.js';
 import { buildSystemPrompt, convoPersonaChars, processConvoResult, formatHistory, emptyExtras, callConvoLLM, annotateTappedReply } from './shared.js';
 import { voiceOutcome } from '../fallfirm/client.js';
@@ -219,17 +220,23 @@ export async function getGroupChatAction(message: string, sender: string, chatId
     return { action: 'ignore' };
   } catch (error) {
     console.error('[convo] groupChatAction error:', error);
+    // 'ignore' is the safe default, but it is indistinguishable from a deliberate stay-out: a
+    // classifier that fails every call makes Maria go silently mute in the room with nothing durable
+    // saying why. Reported so the mute is visible.
+    reportError({ source: 'convo', category: 'classifier_failure', severity: 'warn', err: error, chatId });
     return { action: 'ignore' };
   }
 }
 
-export async function getTextForEffect(effectName: string): Promise<string> {
+/** `chatId` is attribution only (optional so the AgentClient contract in index.ts still matches):
+ *  without it a failure here lands as an unattributed classify error and no turn shows the miss. */
+export async function getTextForEffect(effectName: string, chatId?: string): Promise<string> {
   try {
     const res = await callLLM({
       role: 'classify',
       maxTokens: 60,
       messages: [{ role: 'user', content: `Write a very short, warm message (under 10 words) to send with a ${effectName} iMessage effect. Just the message.` }],
-      trace: { label: 'classify:effect' },
+      trace: { chatId, label: 'classify:effect' },
     });
     return res.text || effectLabelFloor(effectName);
   } catch {

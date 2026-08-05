@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { shouldFallback, isNonFallbackable } from './fallbackPolicy.js';
+import { starvedError } from './truncation.js';
 
 function withStatus(status: number, message?: string): Error {
   const err = new Error(message ?? `http ${status}`) as Error & { status: number };
@@ -70,6 +71,19 @@ test('a nonFallbackable error carrying a retryable status STILL fails loud (orde
   err.nonFallbackable = true;
   assert.equal(shouldFallback(err, 'anthropic'), false);
   assert.equal(shouldFallback(err, 'openrouter'), false);
+});
+
+test('a starvedError is fallbackable toward BOTH lanes (the starved-retry salvage depends on it)', () => {
+  // Both providers can starve now (Anthropic 'max_tokens', OpenRouter 'length'), so the salvage has
+  // to work in either direction — and it works ONLY because starvedError is statusless and not
+  // marked nonFallbackable. callLLM then retries the other lane on a bumped budget; a status here
+  // (or a nonFallbackable marker) would fail the turn loud instead.
+  for (const provider of ['anthropic', 'openrouter'] as const) {
+    const err = starvedError(provider, 'some/model', 900);
+    assert.equal(isNonFallbackable(err), false);
+    assert.equal(shouldFallback(err, 'anthropic'), true);
+    assert.equal(shouldFallback(err, 'openrouter'), true);
+  }
 });
 
 test('statusless network errors fall back (the length-starved salvage path depends on this)', () => {

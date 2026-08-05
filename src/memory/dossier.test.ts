@@ -7,7 +7,7 @@ process.env.TZ = 'UTC';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DOSSIER_SYSTEM_PROMPT, buildDossierTranscript } from './dossier.js';
+import { DOSSIER_SYSTEM_PROMPT, buildDossierTranscript, dossierUpdateUsable } from './dossier.js';
 
 test('dossier prompt harvests both fact families', () => {
   assert.ok(DOSSIER_SYSTEM_PROMPT.includes('OPERATIONAL:'));
@@ -56,4 +56,17 @@ test('buildDossierTranscript labels the user lines with their handle', () => {
 test('buildDossierTranscript falls back to the target handle for legacy null-handle rows', () => {
   const out = buildDossierTranscript('+15550001111', [{ role: 'user', content: 'old row' }]);
   assert.equal(out, 'user (+15550001111): old row');
+});
+
+// ── Persist guard (the truncated-rewrite corruption fix) ─────────────────────
+// The updater returns the WHOLE merged document, so a cut-off reply doesn't lose the newest fact —
+// it loses the tail sections the eviction order puts last (## Their world, ## Running jokes). Saving
+// it deletes durable memory, and the next pass merges into the mutilated copy. Stale beats corrupted.
+
+test('dossierUpdateUsable rejects a truncated rewrite, however plausible the text looks', () => {
+  assert.equal(dossierUpdateUsable({ truncated: true }), false);
+});
+
+test('dossierUpdateUsable accepts a clean rewrite', () => {
+  assert.equal(dossierUpdateUsable({ truncated: false }), true);
 });

@@ -9,6 +9,7 @@ import { findHandleByGoogleEmail } from '../db/repositories/tokens.js';
 import { listConnectedHandles } from '../db/repositories/tokens.js';
 import { getMemory, setPreference } from '../db/repositories/memory.js';
 import { judgeNewEmailsForHandle } from '../pipeline/emailJudge.js';
+import { reportError } from '../diagnostics/errorLog.js';
 
 export interface GmailPushDeps {
   // Return widened to unknown: the sender is the mouth (state/mouth.ts), which reports 'sent'/'dropped'.
@@ -70,14 +71,26 @@ export function createGmailPushRouter(deps: GmailPushDeps): Router {
     if (!emailAddress) return;
 
     void (async () => {
+      // Hoisted so the catch can attribute the drop to a handle (the resolve may itself be what failed).
+      let handle: string | null = null;
       try {
-        const handle = await resolveHandle(emailAddress!);
+        handle = await resolveHandle(emailAddress!);
         if (!handle) { console.warn(`[gmail-push] no connected handle for ${emailAddress}`); return; }
         // Liveness stamp for the watch-staleness watchdog (backstop compares against this).
         void setPreference(handle, 'gmail_last_push_at', Date.now()).catch(() => {});
         await judgeNewEmailsForHandle(handle, deps.sendFollowUp, { trigger: 'push' });
       } catch (err) {
         console.error('[gmail-push] judging notification failed', err);
+        // We already acked 204, so Pub/Sub considers this notification delivered and will NEVER
+        // redeliver it: whatever it carried is now only recoverable by the hourly backstop poll.
+        // That makes this the one webhook failure that has to be durable on its own.
+        reportError({
+          source: 'webhook',
+          category: 'push_dropped',
+          err,
+          handle: handle ?? undefined,
+          detail: { emailAddress, acked: true },
+        });
       }
     })();
   });

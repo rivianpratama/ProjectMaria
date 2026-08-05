@@ -4,6 +4,7 @@ import { loadContext } from '../loadContext.js';
 import { describeAge } from '../convo/mediaRecall.js';
 import { fetchVerified, type LostFile, type LostReason, type MediaKind } from './fetchMedia.js';
 import { record } from '../../diagnostics/trace.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { MM_ENVELOPE_SCHEMA, parseMmReply, type MmParsedReply } from '../../pipeline/bubbleJson.js';
 import { buildUserMemory } from '../../memory/wrappers.js';
@@ -286,9 +287,11 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
     let parsed = parseMmReply(res.text);
 
     // One corrective retry on a prose slip (a provider that silently dropped response_format).
-    // Skip on 'length': a truncated envelope re-truncates identically, and tier-4 repair already
-    // rescued whatever prefix was rescuable. Nothing was sent before the retry, so no double effects.
-    if (!parsed.wasEnvelope && res.text?.trim() && res.stopReason !== 'length') {
+    // Skip when TRUNCATED (res.truncated covers both lanes' spellings — 'max_tokens' on Anthropic,
+    // 'length' on OpenRouter; the old stopReason check was dead on the Anthropic lane): a truncated
+    // envelope re-truncates identically, and tier-4 repair already rescued whatever prefix was
+    // rescuable. Nothing was sent before the retry, so no double effects.
+    if (!parsed.wasEnvelope && res.text?.trim() && !res.truncated) {
       console.warn('[mm] reply was not the MM JSON envelope — one corrective retry');
       record({
         type: 'event', chatId: task.chatId, handle: task.agentHandle, taskId: task.id,
@@ -314,6 +317,9 @@ export async function runMmTask(task: MmTask, signal?: AbortSignal): Promise<MmR
         else console.warn('[mm] corrective retry still not an envelope — degrading to the snag floor');
       } catch (err) {
         console.warn('[mm] corrective retry failed — degrading to the snag floor', err);
+        // Ladder spent: the read is discarded and the user gets the transient snag beat instead of
+        // what MM actually saw in the file.
+        reportError({ source: 'mm', category: 'retry_exhausted', severity: 'warn', err, chatId: task.chatId, handle: task.agentHandle, taskId: task.id });
       }
     }
 

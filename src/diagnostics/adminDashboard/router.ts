@@ -5,6 +5,7 @@ import { buildAppPage } from './assemble.js';
 import { registerTurnRoutes } from './api/turns.js';
 import { registerOverviewRoutes } from './api/overview.js';
 import { registerAnalyticsRoutes } from './api/analytics.js';
+import { registerErrorRoutes } from './api/errors.js';
 import { registerMemoryRoutes } from './api/memory.js';
 import { registerUserRoutes } from './api/users.js';
 import { registerDealRoutes } from './api/deals.js';
@@ -13,8 +14,9 @@ import { registerTurncostRoutes } from './api/turncost.js';
 // ---------------------------------------------------------------------------
 // /dashboard — password-gated admin GUI. Views: system-health Overview, the
 // ORCHESTRATION GRAPH (every prompt sent/received between the agents, rendered
-// as a live flow diagram with full payload drill-down), LLM analytics, user
-// roster, full turn history + search, and a per-user memory inspector.
+// as a live flow diagram with full payload drill-down), LLM analytics, the
+// agent-wide error log, user roster, full turn history + search, and a per-user
+// memory inspector.
 // Every turn is persisted (diagnosticTurnHistory) so history survives restarts.
 // ---------------------------------------------------------------------------
 
@@ -39,6 +41,7 @@ export function createAdminDashboardRouter(): Router {
   registerTurnRoutes(router);
   registerOverviewRoutes(router);
   registerAnalyticsRoutes(router);
+  registerErrorRoutes(router);
   registerMemoryRoutes(router);
   registerUserRoutes(router);
   registerDealRoutes(router);

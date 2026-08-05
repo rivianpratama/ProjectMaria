@@ -10,6 +10,8 @@ import { record } from '../diagnostics/trace.js';
 import { recordTokenUsage } from '../db/repositories/tokenUsage.js';
 import { fromAnthropicContent, fromOpenRouterMessage } from './serverToolText.js';
 import { shouldFallback } from './fallbackPolicy.js';
+import { isTruncatedStop, starvedError, isStarvedError, bumpStarvedBudget } from './truncation.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import { checkCallBudgets, reportTaskUsage } from './budget.js';
 import type { LlmRequest, LlmResult, LlmContentBlock, LlmProvider } from './types.js';
 
@@ -96,6 +98,9 @@ export function buildAnthropicSystem(
 
 async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const model = req.modelOverride || MODELS[req.role].anthropic;
+  // The cap actually sent: a per-call override BINDS over the role ceiling (the 20/100/500/900
+  // hardcoded caps), and it is what the starvation guard and the ledger must report.
+  const maxTokensSent = req.maxTokens ?? MAX_TOKENS[req.role];
   // toolsViaJson: tools travel inside the envelope schema + prompt docs, never as the native param
   // (same either/or as the OpenRouter path — both channels at once risks double-dispatch).
   const tools: Anthropic.Tool[] = req.toolsViaJson ? [] : (req.tools ?? []).map(t => ({
@@ -154,7 +159,7 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
   const create = async (outputConfig: Record<string, unknown> | undefined = buildOutputConfig(true)) => {
     const stream = anthropic.messages.stream({
       model,
-      max_tokens: req.maxTokens ?? MAX_TOKENS[req.role],
+      max_tokens: maxTokensSent,
       ...(sendTemp ? { temperature: temp } : {}),
       ...(systemParam !== undefined ? { system: systemParam } : {}),
       ...(thinking ? { thinking: { type: 'adaptive' } } : {}),
@@ -192,6 +197,14 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     // (mixing native tools back in is the one way to double-dispatch the same action).
     if (req.jsonBubbles && (err as { status?: number })?.status === 400) {
       console.warn('[llm] output_config rejected on Anthropic — retrying without schema enforcement or effort (prompt-level JSON only)');
+      // The turn survives, but it survives UNENFORCED (prompt-level JSON only) — a standing
+      // model/schema misconfig otherwise leaves no trail beyond this line.
+      reportError({
+        source: 'llm', category: 'degraded', severity: 'warn',
+        message: 'output_config rejected on Anthropic — degraded to prompt-only JSON',
+        detail: { model, role: req.role },
+        chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+      });
       resp = await create(buildOutputConfig(false, false));
     } else {
       throw err;
@@ -238,10 +251,22 @@ async function callAnthropic(req: LlmRequest): Promise<LlmResult> {
     break;
   }
 
+  const text = textParts.length ? textParts.join('\n') : null;
+  // Reasoning starvation, the Anthropic twin of the OpenRouter guard below (isLengthStarved):
+  // adaptive thinking / output_config.effort spend against max_tokens, so the whole budget can go
+  // to reasoning and the reply arrive with stop_reason 'max_tokens' and NOTHING in it. Returned as
+  // a normal result it reads as an "empty reply" and callers retry with identical params (starving
+  // identically). Throw instead — statusless, so shouldFallback salvages the turn on the other
+  // lane, and callLLM retries there with a BIGGER budget (bumpStarvedBudget).
+  if (isTruncatedStop(resp.stop_reason) && !text?.trim() && !toolCalls.length) {
+    throw starvedError('anthropic', model, maxTokensSent);
+  }
+
   return {
-    text: textParts.length ? textParts.join('\n') : null,
+    text,
     toolCalls,
     stopReason: resp.stop_reason ?? null,
+    truncated: isTruncatedStop(resp.stop_reason),
     provider: 'anthropic',
     model,
     usage,
@@ -271,8 +296,10 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
   // downstream and callers would retry with identical params (starving identically). Throw instead —
   // a status-less error is retryable per shouldFallback, so callLLM salvages the turn on the
   // Anthropic fallback lane, and the message lands in traces via the ERROR record path.
+  // starvedError also MARKS the error, which is how callLLM knows to retry with a BIGGER budget
+  // rather than re-sending the same cap to a second model that would starve on it too.
   if (isLengthStarved(choice)) {
-    throw new Error(`openrouter length-starved: model=${model} max_tokens=${params.max_tokens} spent the completion budget (likely on reasoning) with no content`);
+    throw starvedError('openrouter', model, params.max_tokens ?? MAX_TOKENS[req.role]);
   }
   const toolCalls: LlmResult['toolCalls'] = [];
   for (const tc of choice.message.tool_calls ?? []) {
@@ -288,6 +315,7 @@ async function callOpenRouter(req: LlmRequest): Promise<LlmResult> {
     text: choice.message.content || null,
     toolCalls,
     stopReason: choice.finish_reason ?? null,
+    truncated: isTruncatedStop(choice.finish_reason),
     provider: 'openrouter',
     model,
     usage: u
@@ -302,22 +330,36 @@ function runOn(provider: LlmProvider, req: LlmRequest): Promise<LlmResult> {
   return provider === 'openrouter' ? callOpenRouter(req) : callAnthropic(req);
 }
 
-/** A failed call must leave BOTH trails: an ERROR trace event (with the provider that
- *  failed — the dashboard renders it) and a status='error' row in the durable ledger. */
+/** A failed call must leave ALL THREE trails: an ERROR trace event (with the provider that
+ *  failed — the dashboard renders it), a status='error' row in the durable ledger, and an
+ *  error_log row (the cross-agent view, where a dead lane or a starving cap reads as a pattern
+ *  instead of one row per role). `req` is the request as SENT — the starved-fallback leg passes
+ *  its bumped copy, so maxTokensSent reports the budget that actually failed. */
 function recordLlmError(req: LlmRequest, provider: LlmProvider, err: unknown, start: number): void {
   const message = String((err as Error)?.message ?? err);
+  const model = req.modelOverride || MODELS[req.role][provider];
+  const maxTokensSent = req.maxTokens ?? MAX_TOKENS[req.role];
   record({
     type: 'llm', role: req.role, label: req.trace?.label,
     chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
-    provider, model: req.modelOverride || MODELS[req.role][provider],
+    provider, model,
     system: req.system, messages: req.messages, response: `ERROR: ${message}`,
     latencyMs: Date.now() - start,
+  });
+  // trace:false — the ERROR llm record above is already this turn's error event; a mirror here
+  // would double-count it in error_count.
+  reportError({
+    source: req.role, category: 'llm_error', err,
+    chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+    detail: { provider, model, label: req.trace?.label, maxTokensSent },
+    trace: false,
   });
   void recordTokenUsage({
     handle: req.trace?.handle, chatId: req.trace?.chatId, taskId: req.trace?.taskId,
     role: req.role, label: req.trace?.label,
-    provider, model: req.modelOverride || MODELS[req.role][provider],
+    provider, model,
     latencyMs: Date.now() - start, status: 'error', error: message,
+    maxTokensSent,
   }).catch(() => { /* swallow: never surface analytics failures */ });
 }
 
@@ -330,6 +372,11 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
   const start = Date.now();
   const primary: LlmProvider = req.providerOverride ?? PROVIDERS[req.role];
   const fallback: LlmProvider = primary === 'openrouter' ? 'anthropic' : 'openrouter';
+  // The cap sent to the PRIMARY lane, and (separately) the cap that actually produced the result —
+  // they differ when a starved primary fell back on a bumped budget. The ledger records the served
+  // one, so "output_tokens == max_tokens_sent" stays a reliable truncation signature.
+  const maxTokensSent = req.maxTokens ?? MAX_TOKENS[req.role];
+  let servedMaxTokens = maxTokensSent;
   // Budget gates run BEFORE any provider dispatch. BudgetExceededError is nonFallbackable (see
   // fallbackPolicy) — a tripped breaker must fail loud, never re-bill on the other lane. Recorded
   // like any failed call so the trip is visible in traces + the ledger.
@@ -364,7 +411,15 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
       throw err;
     }
     if (fallbackUsable && shouldFallback(err, fallback)) {
-      console.warn(`[llm] ${primary} call failed (${(err as { status?: number })?.status ?? 'network'}), falling back to ${fallback}`);
+      const status = (err as { status?: number })?.status ?? 'network';
+      console.warn(`[llm] ${primary} call failed (${status}), falling back to ${fallback}`);
+      // A starved primary must NOT be retried on the same budget: the whole cap went to reasoning,
+      // and the other lane's model would spend it the same way. Double it (floored 1024, clamped to
+      // the role ceiling) so the retry has room for actual content. Only the tiny per-call caps
+      // really grow — a call already at its ceiling gets the same number back.
+      const starved = isStarvedError(err);
+      const retryMaxTokens = starved ? bumpStarvedBudget(maxTokensSent, MAX_TOKENS[req.role]) : undefined;
+      const fbReq = retryMaxTokens !== undefined ? { ...req, maxTokens: retryMaxTokens } : req;
       // Make the lane switch visible: it shows in the orchestration graph and feeds
       // the health overview's fallback counter (console.warn alone hid every one).
       record({
@@ -372,16 +427,34 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
         chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
         detail: {
           from: primary, to: fallback,
-          status: (err as { status?: number })?.status ?? 'network',
+          status,
           message: String((err as Error)?.message ?? err).slice(0, 300),
+          ...(starved ? { reason: 'length_starved', maxTokensSent, retryMaxTokens } : {}),
         },
       });
+      // Durable trail for EVERY lane switch, not just starvation: a lane that keeps failing is a
+      // provider-health pattern, and the trace ring loses it on restart. No token_usage row for the
+      // failed primary — status='error' there would double-count the call in llm_role_stats, which
+      // already counts the (successful) fallback row. trace:false: the event above is the trail.
+      reportError({
+        source: req.role, category: 'llm_fallback', severity: 'warn',
+        message: `${primary} lane failed (${status}) — falling back to ${fallback}`,
+        detail: {
+          from: primary, to: fallback, status,
+          reason: starved ? 'length_starved' : 'transient',
+          ...(starved ? { maxTokensSent, retryMaxTokens } : {}),
+        },
+        chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+        trace: false,
+      });
       try {
-        result = await runOn(fallback, req);
+        result = await runOn(fallback, fbReq);
         fellBack = true;
+        if (retryMaxTokens !== undefined) servedMaxTokens = retryMaxTokens;
       } catch (fbErr) {
-        // The fallback lane failing was previously recorded NOWHERE — leave both trails.
-        recordLlmError(req, fallback, fbErr, start);
+        // The fallback lane failing was previously recorded NOWHERE — leave both trails. fbReq, not
+        // req: the bumped budget is what this leg actually sent.
+        recordLlmError(fbReq, fallback, fbErr, start);
         throw fbErr;
       }
     } else {
@@ -417,6 +490,33 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
     raw: result.raw,
     latencyMs: Date.now() - start,
   });
+  // The ONE seam where truncation-with-content is visible: the starvation guards above only catch
+  // the empty case, and a reply that got cut off mid-sentence throws nothing at all — it just
+  // returns short, so half-written dossiers persist and Judge verdicts lose their tool call. Every
+  // lane and both fallback outcomes pass through here, so one report covers them; callers that must
+  // fail CLOSED on a partial answer read result.truncated themselves.
+  if (result.truncated) {
+    const truncDetail = {
+      provider: result.provider, model: result.model, stopReason: result.stopReason,
+      maxTokensSent: servedMaxTokens,
+      outputTokens: result.usage?.outputTokens ?? null,
+      hasText: !!result.text?.trim(), toolCalls: result.toolCalls.length,
+      ...(fellBack ? { fallbackFrom: primary } : {}),
+    };
+    record({
+      type: 'event', label: 'llm:truncated', role: req.role,
+      chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+      detail: truncDetail,
+    });
+    reportError({
+      source: req.role, category: 'truncation', severity: 'warn',
+      message: `${result.model} cut off at the completion cap (stop_reason=${result.stopReason}, `
+        + `output=${result.usage?.outputTokens ?? '?'}/${servedMaxTokens})`,
+      detail: truncDetail,
+      chatId: req.trace?.chatId, handle: req.trace?.handle, taskId: req.trace?.taskId,
+      trace: false,   // the llm:truncated event above is the trail
+    });
+  }
   // Persist the call in the durable ledger (per-call, bound to the phone number via
   // trace.handle). Recorded even when the provider returned no usage (zeros) so call
   // counts stay complete. Fire-and-forget: analytics must never break a reply.
@@ -427,6 +527,11 @@ export async function callLLM(req: LlmRequest): Promise<LlmResult> {
     latencyMs: Date.now() - start,
     fallbackFrom: fellBack ? primary : undefined,
     status: 'ok',
+    // Truncated calls stay status='ok' (a third status would drop them from llm_role_stats /
+    // llm_hourly, which count status in ('ok','error')) — the flag is how they're found.
+    stopReason: result.stopReason ?? undefined,
+    maxTokensSent: servedMaxTokens,
+    truncated: result.truncated,
   }).catch(() => { /* swallow: never surface analytics failures */ });
   return result;
 }

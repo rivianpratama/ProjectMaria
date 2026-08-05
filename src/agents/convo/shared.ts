@@ -28,6 +28,7 @@ import { timestampLabel, renderConversationTiming } from '../../pipeline/chatTim
 import { wrapPrompt, dataTag } from '../../llm/promptTag.js';
 import { callLLM } from '../../llm/callLLM.js';
 import { record } from '../../diagnostics/trace.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import { voiceOutcome, type Outcome } from '../fallfirm/client.js';
 import { voiceInstant, type VoiceInstantEta } from '../fallfirm/voiceInstant.js';
 import { recallMedia, MEDIA_RECALL_TTL_MS } from './mediaRecall.js';
@@ -273,7 +274,7 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
   };
 
   const addAsNew = async (t: string): Promise<{ note: Outcome | null; acted: boolean }> => {
-    const v = await validateDirective(t);
+    const v = await validateDirective(t, handle);
     if (!v.ok) return { note: { kind: 'failed', summary: `you can't take that one on because it ${v.reason}`, nextStep: 'note you can still tweak how you talk or what you flag' }, acted: false };
     await addDirective(handle, t); // dedupes a restated ask silently; the acknowledgment beat stands
     return { note: null, acted: true };
@@ -301,7 +302,7 @@ async function handleUpdateDirectives(input: Record<string, unknown>, handle: st
       // No old rule to change? They just told us the new one — take it as new.
       if (hits.length === 0) return await addAsNew(text);
       if (hits.length > 1) return { note: { kind: 'failed', summary: "they've asked you for a few different things and it's not clear which one they want changed", nextStep: 'ask which one they mean, in plain behavior terms' }, acted: false };
-      const v = await validateDirective(text);
+      const v = await validateDirective(text, handle);
       if (!v.ok) return { note: { kind: 'failed', summary: `that change can't be made because it ${v.reason}` }, acted: false };
       const ok = await updateDirective(handle, hits[0].id, text);
       return ok ? { note: null, acted: true } : { note: snag, acted: false };
@@ -725,13 +726,15 @@ export function formatHistory(messages: StoredMessage[], isGroupChat: boolean): 
  * fallfirm/autonome/composer also set jsonBubbles, and those are failure/voicing paths where a
  * hidden retry stacks latency onto already-degraded turns.
  *
- * No retry on stopReason 'length': a truncated envelope re-truncates on retry, and tier-4 repair
- * already rescues the prefix. Nothing has been dispatched before the retry, so no double effects;
+ * No retry on a TRUNCATED reply (res.truncated — 'max_tokens' on Anthropic, 'length' on OpenRouter;
+ * the old stopReason check saw only the OpenRouter spelling, so an Anthropic cut-off bought a second
+ * identically-cut-off call): a truncated envelope re-truncates on retry, and tier-4 repair already
+ * rescues the prefix. Nothing has been dispatched before the retry, so no double effects;
  * the bad draft never reaches history. Both attempts are traced (label ':json_retry').
  */
 export async function callConvoLLM(req: LlmRequest): Promise<LlmResult> {
   const res = await callLLM(req);
-  const needsRetry = !parseReply(res.text).wasEnvelope && !!res.text?.trim() && res.stopReason !== 'length';
+  const needsRetry = !parseReply(res.text).wasEnvelope && !!res.text?.trim() && !res.truncated;
   if (!needsRetry) return res;
 
   const label = req.trace?.label ?? req.role;
@@ -751,6 +754,9 @@ export async function callConvoLLM(req: LlmRequest): Promise<LlmResult> {
     console.warn(`[convo] corrective retry still not an envelope — keeping the original reply (${label})`);
   } catch (err) {
     console.warn(`[convo] corrective retry failed — keeping the original reply (${label})`, err);
+    // The ladder is spent: the turn ships whatever the first (non-envelope) reply was, so the user
+    // gets a degraded bubble split with nothing in the logs tying it to this failure.
+    reportError({ source: 'convo', category: 'retry_exhausted', severity: 'warn', err, detail: { attempts: 2 }, chatId: req.trace?.chatId });
   }
   return res;
 }

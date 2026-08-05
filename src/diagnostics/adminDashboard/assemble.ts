@@ -4,6 +4,7 @@ import { ORCH_CSS, ORCH_HTML, ORCH_JS } from './views/orchestration.js';
 import { TURNCOST_CSS, TURNCOST_HTML, TURNCOST_JS } from './views/turncost.js';
 import { OVERVIEW_CSS, OVERVIEW_HTML, OVERVIEW_JS } from './views/overview.js';
 import { LLM_CSS, LLM_HTML, LLM_JS } from './views/llm.js';
+import { ERRORS_CSS, ERRORS_HTML, ERRORS_JS } from './views/errors.js';
 import { USERS_CSS, USERS_HTML, USERS_JS } from './views/users.js';
 import { DEALS_CSS, DEALS_HTML, DEALS_JS } from './views/deals.js';
 import { HISTORY_CSS, HISTORY_HTML, HISTORY_JS } from './views/history.js';
@@ -27,6 +28,7 @@ export const VIEWS: ViewDef[] = [
   { id: 'orch',     label: 'Orchestration', nopad: true,  css: ORCH_CSS,     html: ORCH_HTML,     js: ORCH_JS },
   { id: 'turncost', label: 'Turn cost',     nopad: true,  css: TURNCOST_CSS, html: TURNCOST_HTML, js: TURNCOST_JS },
   { id: 'llm',      label: 'LLM',           nopad: false, css: LLM_CSS,      html: LLM_HTML,      js: LLM_JS },
+  { id: 'errors',   label: 'Errors',        nopad: false, css: ERRORS_CSS,   html: ERRORS_HTML,   js: ERRORS_JS },
   { id: 'users',    label: 'Users',         nopad: false, css: USERS_CSS,    html: USERS_HTML,    js: USERS_JS },
   { id: 'deals',    label: 'Pipeline',      nopad: false, css: DEALS_CSS,    html: DEALS_HTML,    js: DEALS_JS },
   { id: 'history',  label: 'History',       nopad: false, css: HISTORY_CSS,  html: HISTORY_HTML,  js: HISTORY_JS },

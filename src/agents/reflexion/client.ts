@@ -20,6 +20,7 @@ import { countWakesToday } from '../../db/repositories/automations.js';
 import { wrapPrompt } from '../../llm/promptTag.js';
 import { DEFAULT_TZ } from '../../pipeline/zonedTime.js';
 import { record } from '../../diagnostics/trace.js';
+import { reportError } from '../../diagnostics/errorLog.js';
 import { REFLEXION_TOOLS, dispatchReflexionTool, type ReflexionRunCtx } from './tools.js';
 import { buildDealPipelineSeed, hasHygieneWork, DEAL_HYGIENE_ENABLED } from './pipelineHygiene.js';
 import { buildReflexionSeed } from './seedBuilder.js';
@@ -239,6 +240,21 @@ async function runReflexion(task: ReflexionTask): Promise<void> {
     // partial run leaves a consistent store and the next daily pass reconciles the remainder.
     console.error(`[reflexion] run aborted for ${handle} (${task.trigger})`, err);
     record({ type: 'event', chatId: task.chatId, handle, taskId: task.id, label: 'reflexion:aborted', detail: { trigger: task.trigger, writes: ctx.writes, dealWrites: ctx.dealWrites, error: String(err).slice(0, 300) } });
+    // Reflexion is fully silent, so an aborted pass has no user-visible symptom at all: memory just
+    // quietly stops accruing. The durable row is the only place a run of these becomes a pattern
+    // (an Opus tier consistently overrunning TASK_TIMEOUT_MS reads as "memory works fine").
+    reportError({
+      source: 'reflexion',
+      category: 'timeout',
+      err,
+      chatId: task.chatId,
+      handle,
+      taskId: task.id,
+      detail: { trigger: task.trigger, writes: ctx.writes, dealWrites: ctx.dealWrites, ms: Date.now() - startedAt, timeoutMs: TASK_TIMEOUT_MS },
+      // trace:false — the reflexion:aborted event above is already this run's trace entry, and a
+      // partial pass leaves a consistent store, so it deliberately stays off the error badge.
+      trace: false,
+    });
   }
 
   await markRunComplete(handle, task.trigger).catch(err => console.error('[reflexion] markRunComplete failed', err));

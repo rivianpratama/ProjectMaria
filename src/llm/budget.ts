@@ -1,4 +1,5 @@
 import { getLlmRoleStats } from '../db/repositories/tokenUsage.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import type { LlmRequest, LlmResult } from './types.js';
 
 // Token budget guards — the circuit breakers the July 24 incident lacked. Three layers:
@@ -103,7 +104,17 @@ function utcDayKey(now: number): string {
 
 async function fetchDailySpend(now: number, fetchStats: typeof getLlmRoleStats): Promise<DailySpend> {
   const midnight = Date.parse(`${utcDayKey(now)}T00:00:00Z`);
-  const stats = await fetchStats(midnight).catch(() => []);
+  const stats = await fetchStats(midnight).catch((err: unknown) => {
+    // Fail-open is deliberate (see checkDailyBudget) but it was also SILENT, which made a wedged
+    // ledger read indistinguishable from a day comfortably under budget — the one failure mode
+    // that lets a runaway keep billing with every cap armed.
+    reportError({
+      source: 'budget', category: 'budget', severity: 'warn',
+      message: 'daily spend read failed — token caps fail OPEN until the next fetch',
+      err, detail: { since: new Date(midnight).toISOString(), cacheMs: STATS_CACHE_MS },
+    });
+    return [];
+  });
   let ops = 0;
   let judge = 0;
   let total = 0;
@@ -135,7 +146,19 @@ export async function checkDailyBudget(
   const nearing = (spent: number, cap: number) => cap > 0 && spent >= cap * 0.8 && spent < cap;
   if ((nearing(cache.ops, OPS_DAILY_TOKEN_CAP) || nearing(cache.judge, JUDGE_DAILY_TOKEN_CAP) || nearing(cache.total, LLM_DAILY_TOKEN_CAP)) && warnedDayKey !== cache.dayKey) {
     warnedDayKey = cache.dayKey;
-    console.warn(`[budget] daily token spend at 80%+ of cap (ops=${cache.ops}/${OPS_DAILY_TOKEN_CAP || '∞'}, judge=${cache.judge}/${JUDGE_DAILY_TOKEN_CAP || '∞'}, total=${cache.total}/${LLM_DAILY_TOKEN_CAP || '∞'})`);
+    const line = `daily token spend at 80%+ of cap (ops=${cache.ops}/${OPS_DAILY_TOKEN_CAP || '∞'}, judge=${cache.judge}/${JUDGE_DAILY_TOKEN_CAP || '∞'}, total=${cache.total}/${LLM_DAILY_TOKEN_CAP || '∞'})`;
+    console.warn(`[budget] ${line}`);
+    // Once-per-day, sharing warnedDayKey with the console line above: the near-miss is the only
+    // warning before a cap trip kills the role, so it needs to outlive the log buffer.
+    reportError({
+      source: 'budget', category: 'budget', severity: 'warn', message: line,
+      detail: {
+        ops: cache.ops, opsCap: OPS_DAILY_TOKEN_CAP || null,
+        judge: cache.judge, judgeCap: JUDGE_DAILY_TOKEN_CAP || null,
+        total: cache.total, totalCap: LLM_DAILY_TOKEN_CAP || null,
+        dayKey: cache.dayKey,
+      },
+    });
   }
   if (LLM_DAILY_TOKEN_CAP > 0 && cache.total >= LLM_DAILY_TOKEN_CAP) {
     throw new BudgetExceededError(`daily global token cap exhausted (${cache.total}/${LLM_DAILY_TOKEN_CAP})`);

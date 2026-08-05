@@ -28,7 +28,16 @@ export function getSupabase(): SupabaseClient | null {
   return _client;
 }
 
+// Filled by src/diagnostics/errorLog.ts at module load — one slot instead of touching the
+// 110+ logDbError call sites, and no import cycle (this module never imports the sink).
+let dbErrorSink: ((scope: string, error: unknown) => void) | null = null;
+
+export function setDbErrorSink(fn: (scope: string, error: unknown) => void): void {
+  dbErrorSink = fn;
+}
+
 /** Convenience: true when a transient Supabase error should fall back to memory. */
 export function logDbError(scope: string, error: unknown): void {
   console.error(`[db] ${scope} failed, falling back to in-memory store.`, error);
+  try { dbErrorSink?.(scope, error); } catch { /* never let telemetry break a repository */ }
 }

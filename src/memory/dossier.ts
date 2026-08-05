@@ -15,6 +15,8 @@ import { renderUserMemory } from './wrappers.js';
 import { scopeHistoryToUser } from './transcript.js';
 import { isGroupHandle } from './identity.js';
 import { describeDateVsToday } from '../pipeline/dateAge.js';
+import { record } from '../diagnostics/trace.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import type { StoredMessage, UserProfile } from '../db/types.js';
 
 // stripScopeSections now lives in userContext.ts (so the shared renderer can reuse it without a
@@ -25,6 +27,10 @@ export { RECENT_RESEARCH_TTL_MS, RECENT_RESEARCH_MAX_CHARS, PENDING_EMAIL_TTL_MS
 
 const THROTTLE_MS = 2 * 60 * 1000; // refresh a dossier at most this often
 const lastUpdate = new Map<string, number>();
+// The rewrite is a FULL-document merge, so the cap has to fit the whole ~400-word dossier plus
+// whatever is being merged in — a cut-off reply is a truncated document, not a shorter one
+// (see dossierUpdateUsable).
+const DOSSIER_MAX_TOKENS = 900;
 
 // How long a "Maria asked a steering question after a thin look" marker stays live. The agent's
 // reply within this window is treated as the answer to that question (Convo re-delegates a refined
@@ -207,6 +213,18 @@ export function buildDossierTranscript(handle: string, recent: StoredMessage[]):
 }
 
 /**
+ * May this rewrite be PERSISTED? The updater returns the whole merged document, so a truncated
+ * reply is not a shorter dossier — it is a document that stops mid-merge, and the canonical order
+ * ("later sections are dropped first") means the tail — ## Their world, ## Running jokes — is
+ * simply gone. Saving it silently DELETES durable memory, and the next pass then merges into the
+ * mutilated version, so the loss compounds. Stale beats corrupted: reject and let the next pass
+ * (≥THROTTLE_MS out) redo the merge from the intact doc. Pure — pinned by dossier.test.ts.
+ */
+export function dossierUpdateUsable(res: { truncated: boolean }): boolean {
+  return !res.truncated;
+}
+
+/**
  * Refresh the durable dossier from recent conversation. Async + throttled; never
  * blocks a turn. A cheap Haiku pass merges new durable facts into the existing doc.
  */
@@ -227,7 +245,7 @@ export async function updateDossier(handle: string, recent: StoredMessage[]): Pr
 
     const res = await callLLM({
       role: 'classify',
-      maxTokens: 900,
+      maxTokens: DOSSIER_MAX_TOKENS,
       system: DOSSIER_SYSTEM_PROMPT,
       messages: [{
         role: 'user',
@@ -237,6 +255,29 @@ export async function updateDossier(handle: string, recent: StoredMessage[]): Pr
     });
 
     const updated = (res.text ?? '').trim();
+    if (!dossierUpdateUsable(res)) {
+      // Guard BEFORE both writers (legacy dossier_md + the versioned long tier): a half-merged doc
+      // must not become the base revision either. The ERROR event carries the miss into
+      // diagnostic_turns so the dashboard shows WHY memory stopped growing for this user.
+      console.warn(`[memory] dossier rewrite truncated (stop=${res.stopReason}) — NOT persisting`);
+      record({
+        type: 'event',
+        label: 'memory:dossier_truncated',
+        handle,
+        response: 'ERROR: dossier rewrite truncated — persist skipped (durable memory protected)',
+        detail: { stopReason: res.stopReason, chars: updated.length, maxTokens: DOSSIER_MAX_TOKENS },
+      });
+      reportError({
+        source: 'memory',
+        category: 'truncation',
+        severity: 'warn',
+        message: 'dossier rewrite truncated — persist skipped (durable memory protected)',
+        handle,
+        detail: { stopReason: res.stopReason, chars: updated.length, maxTokens: DOSSIER_MAX_TOKENS },
+        trace: false,   // the ERROR event above already counts against this turn
+      });
+      return;
+    }
     if (updated && updated !== (memory?.dossierMd ?? '').trim()) {
       await saveDossier(handle, updated);
       console.log(`[memory] dossier updated for ${handle} (${updated.length} chars)`);

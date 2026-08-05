@@ -19,7 +19,8 @@
 // `priority: 'critical'` (suspected fraud) bypasses the lock entirely — the one deliberate
 // exception, where interleaving a live reply is better than delaying an emergency.
 import { withChatLock } from './sendQueue.js';
-import { withDeadline } from '../agents/deadline.js';
+import { withDeadline, DeadlineError } from '../agents/deadline.js';
+import { reportError } from '../diagnostics/errorLog.js';
 import type { ReplyTo } from '../webhook/types.js';
 
 /** Static text, or a voicer thunk run INSIDE the chat lock (fresh-history guarantee). A thunk
@@ -75,7 +76,20 @@ export function createMouth(deps: MouthDeps) {
         // Deadline INSIDE the typing wrapper: on a timeout the wrapper's finally clears the dots
         // even though the abandoned thunk may never settle — dots must never outlive the delivery.
         const voiced = withDeadline(content(), voiceTimeoutMs, `follow-up voice for ${chatId}`);
-        text = await (deps.keepTypingAlive ? deps.keepTypingAlive(chatId, voiced) : voiced);
+        try {
+          text = await (deps.keepTypingAlive ? deps.keepTypingAlive(chatId, voiced) : voiced);
+        } catch (err) {
+          // Re-thrown unchanged — the caller's failure path voices the snag. The report exists
+          // because a voicer that hangs past the deadline holds the chat's mouth for the whole
+          // window, and today that shows up only as the user's missing follow-up.
+          if (err instanceof DeadlineError) {
+            reportError({
+              source: 'pipeline', category: 'timeout', severity: 'warn',
+              message: 'follow-up voicing timed out', detail: { timeoutMs: voiceTimeoutMs }, chatId,
+            });
+          }
+          throw err;
+        }
       } else {
         text = content;
       }
