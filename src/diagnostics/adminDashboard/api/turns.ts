@@ -57,23 +57,35 @@ export function registerTurnRoutes(router: Router): void {
       });
 
       const countsByKey = new Map<string, number>();
-      const chats: Array<TurnMeta & { live: boolean; turnCount: number }> = [];
+      // Per-key count of user-sourced turns — lets the Turn cost picker keep a chat the
+      // user has messaged even when its NEWEST (representative) turn is an automation or
+      // system sweep. The Orchestration view ignores this field.
+      const userCountsByKey = new Map<string, number>();
+      const chats: Array<TurnMeta & { live: boolean; turnCount: number; userTurnCount: number }> = [];
       if (seed.kind === 'history') {
-        for (const k of seed.keys) countsByKey.set(k.key, k.turnCount);
+        for (const k of seed.keys) { countsByKey.set(k.key, k.turnCount); userCountsByKey.set(k.key, k.userTurnCount); }
         for (const k of seed.keys) {
           if (liveKeys.has(k.key)) continue;
-          chats.push({ ...historyToMeta(k), live: false, turnCount: k.turnCount });
+          chats.push({ ...historyToMeta(k), live: false, turnCount: k.turnCount, userTurnCount: k.userTurnCount });
         }
       } else {
         for (const row of seed.rows) {
           if (liveKeys.has(row.key)) continue;
           if (!row.turn || typeof row.turn !== 'object') continue;
-          chats.push({ ...toMeta(row.turn), live: false, turnCount: 1 });
+          const meta = toMeta(row.turn);
+          // Legacy seed carries only the latest turn — best-effort user gate off its source.
+          chats.push({ ...meta, live: false, turnCount: 1, userTurnCount: meta.source === 'user' ? 1 : 0 });
         }
       }
       for (const t of live) {
-        const liveCount = getTurns(t.key).length;
-        chats.push({ ...toMeta(t), live: true, turnCount: Math.max(liveCount, countsByKey.get(t.key) ?? 0) });
+        const liveTurns = getTurns(t.key);
+        const liveUserCount = liveTurns.reduce((n, x) => n + (x.source === 'user' ? 1 : 0), 0);
+        chats.push({
+          ...toMeta(t),
+          live: true,
+          turnCount: Math.max(liveTurns.length, countsByKey.get(t.key) ?? 0),
+          userTurnCount: Math.max(liveUserCount, userCountsByKey.get(t.key) ?? 0),
+        });
       }
       chats.sort((a, b) => b.lastAt - a.lastAt);
       res.json({ enabled: diagnosticsEnabled, now: Date.now(), chats });

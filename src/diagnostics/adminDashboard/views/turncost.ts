@@ -74,11 +74,18 @@ export const TURNCOST_JS = `
     for (var i=0;i<S.chats.length;i++) if (S.chats[i].key===key) return S.chats[i];
     return null;
   }
-  // Only user-initiated conversations belong in the picker. A turn is user-sourced
-  // only when a user message opened it (turn:start always carries a chatId), which
-  // excludes judge (email, handle-keyed), automation, and reflexion/system turns.
+  // Only user-initiated conversations belong in the picker. Gate on whether the user
+  // has EVER messaged this chat (userTurnCount), NOT on the newest turn's source: on a
+  // real chat the latest turn is often an automation (Autonome proactive send) or a
+  // reflexion/system sweep, which used to hide the whole chat. Judge (email) lives on
+  // handle:<phone> keys with no chatId, so it still never appears. Fall back to the
+  // key as chatId (a non-handle key IS the chatId) and to source==='user' when the
+  // pre-migration seed didn't supply a count.
+  function chatIdOf(c){ return c.chatId || (String(c.key).indexOf('handle:')===0 ? null : c.key); }
   function userChats(){
-    return S.chats.filter(function(c){ return c.source === 'user' && c.chatId; });
+    return S.chats.filter(function(c){
+      return chatIdOf(c) && ((c.userTurnCount||0) > 0 || c.source === 'user');
+    });
   }
 
   // ---------- sidebar (same roster + markup the Orchestration rail uses) ----------
@@ -92,10 +99,14 @@ export const TURNCOST_JS = `
       Object.keys(byUser).forEach(function(u){
         html += '<div class="userhead">'+M.esc(u)+'</div>';
         byUser[u].forEach(function(c){
-          var name = c.chatId ? ('chat '+c.chatId.slice(0,10)) : u;
+          var cid = chatIdOf(c);
+          var name = cid ? ('chat '+cid.slice(0,10)) : u;
           var turns = c.turnCount>1 ? ' \\u00B7 '+c.turnCount+' turns' : '';
+          // Every entry here is a user conversation (userChats gate), so always show the
+          // chat glyph — the representative source may be an automation/system sweep that
+          // merely happened to be this chat's newest turn.
           html += '<div class="chat'+(c.key===S.selKey?' sel':'')+'" data-key="'+M.esc(c.key)+'">'
-            + '<div class="row1"><span class="src">'+M.srcIcon(c.source)+'</span><span class="dot'+(c.live?'':' cold')+'"></span>'
+            + '<div class="row1"><span class="src">'+M.srcIcon('user')+'</span><span class="dot'+(c.live?'':' cold')+'"></span>'
             + '<span class="name">'+M.esc(name)+'</span><span class="when">'+M.ago(c.lastAt)+'</span></div>'
             + '<div class="trig">'+M.esc(c.trigger||(c.agents||[]).join(' \\u00B7 ')||'\\u2014')+turns+'</div></div>';
         });
@@ -172,7 +183,9 @@ export const TURNCOST_JS = `
       empty.hidden = true; phone.hidden = false;
 
       var c = findChat(d.key);
-      document.getElementById('tcsrc').textContent = M.srcIcon(c ? c.source : (d.cards.length ? d.cards[d.cards.length-1].source : 'user'));
+      // This pane only ever renders a user conversation — keep the chat glyph regardless
+      // of whether the latest turn happened to be an automation/system sweep.
+      document.getElementById('tcsrc').textContent = M.srcIcon('user');
       var name = (c && c.handle) ? c.handle : d.key;
       document.getElementById('tcname').textContent = name + (d.key.indexOf('handle:')===0 ? ' (no chat \\u2014 email/judge)' : '');
       document.getElementById('tcledger').hidden = d.usageAvailable;

@@ -31,6 +31,7 @@ export interface HistoryTurnMeta {
 
 export interface HistoryKeyRow extends HistoryTurnMeta {
   turnCount: number;
+  userTurnCount: number;   // turns on this key whose source is 'user' (the picker gate)
 }
 
 const toMs = (ts: unknown): number => (typeof ts === 'string' ? Date.parse(ts) : 0);
@@ -168,10 +169,19 @@ export async function listHistoryKeys(limit = 300): Promise<HistoryKeyRow[]> {
   try {
     const { data, error } = await supabase.rpc('diagnostic_history_keys', { p_limit: limit, p_offset: 0 });
     if (error) throw error;
-    return ((data ?? []) as Record<string, unknown>[]).map(r => ({
-      ...rowToMeta(r),
-      turnCount: Number(r.turn_count ?? 1),
-    }));
+    return ((data ?? []) as Record<string, unknown>[]).map(r => {
+      const meta = rowToMeta(r);
+      // The representative (latest) turn may be an automation/system event that carried
+      // no handle/chatId; fall back to the partition-wide value so the chat still shows
+      // under its user and scopes usage correctly. any_* are null pre-migration → no-op.
+      return {
+        ...meta,
+        handle: meta.handle ?? ((r.any_handle as string | null) ?? null),
+        chatId: meta.chatId ?? ((r.any_chat_id as string | null) ?? null),
+        turnCount: Number(r.turn_count ?? 1),
+        userTurnCount: Number(r.user_turn_count ?? (meta.source === 'user' ? 1 : 0)),
+      };
+    });
   } catch (error) {
     logDbError('listHistoryKeys', error);
     return [];
