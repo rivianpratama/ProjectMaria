@@ -12,7 +12,7 @@ set -euo pipefail
 PROJECT_ID="YOUR_PROJECT_ID"        # the client's GCP project id
 REGION="us-central1"                # keep a free-tier region (us-central1/us-east1/us-west1)
 ZONE="us-central1-a"
-GITHUB_REPO="rivianpratama/Project-Maria"
+GITHUB_REPO="rivianpratama/ProjectMaria"
 MACHINE="e2-micro"                  # free-tier eligible; use e2-small if the app gets RAM-tight
 # ======================================================
 

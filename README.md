@@ -119,8 +119,8 @@ Each persona lives in a `Context.md` file under `src/agents/<role>/` (plus `Prog
 ### 1. Install dependencies
 
 ```bash
-git clone https://github.com/rivianpratama/Project-Maria.git
-cd Project-Maria
+git clone https://github.com/rivianpratama/ProjectMaria.git
+cd ProjectMaria
 npm install
 ```
 

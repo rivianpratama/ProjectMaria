@@ -40,7 +40,7 @@ Project Maria isn't just a webhook that wakes up when a message arrives. It runs
 You need all of these before you start.
 
 - [ ] **A Google Cloud project with billing enabled**, and your account has **Owner** on it. (Billing must be on even though the bill is tiny — Compute Engine won't create a VM otherwise.)
-- [ ] **Push access to the GitHub repo** `rivianpratama/Project-Maria`.
+- [ ] **Push access to the GitHub repo** `rivianpratama/ProjectMaria`.
 - [ ] **A Linq Blue `LINQ_API_TOKEN`** (from the Linq Blue dashboard) and the bot's phone number(s) in E.164 format, e.g. `+15551234567`.
 - [ ] **API keys** you'll paste into the VM later. Four are **required**: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LINQ_API_TOKEN`, and `LINQ_AGENT_BOT_NUMBERS` (comma-separated E.164). These four are exactly what the setup script's closing message tells you to fill in. Optional integrations (Supabase, Gmail OAuth, DealMachine, OpenAI) can be added later.
 
@@ -255,14 +255,14 @@ You did the hard part in Step 1 (opening Cloud Shell and logging into `gh`). Thi
 ### 2.1 Clone the repo and step into it — *Cloud Shell*
 
 ```bash
-gh repo clone rivianpratama/Project-Maria && cd Project-Maria
+gh repo clone rivianpratama/ProjectMaria && cd ProjectMaria
 ```
 
 Because you ran `gh auth login` in Step 1, `gh repo clone` uses that auth automatically — no password, no SSH-key setup. Cloud Shell already has `git`, `gh`, and `gcloud` preinstalled, so there's nothing else to install.
 
-**What success looks like:** `gh` prints `Cloning into 'Project-Maria'...`, and your prompt now ends in `.../Project-Maria (main)`. Run `ls deploy/` and you should see at least `gcp-setup.sh`, `vm-bootstrap.sh`, `docker-compose.yml`, `Caddyfile`, and `env.vm.example` (there may be other files too). Those files need to be local so the script can copy them up to the VM.
+**What success looks like:** `gh` prints `Cloning into 'ProjectMaria'...`, and your prompt now ends in `.../ProjectMaria (main)`. Run `ls deploy/` and you should see at least `gcp-setup.sh`, `vm-bootstrap.sh`, `docker-compose.yml`, `Caddyfile`, and `env.vm.example` (there may be other files too). Those files need to be local so the script can copy them up to the VM.
 
-> Note: If your Cloud Shell session timed out between steps, just re-run `gh auth login` and `cd Project-Maria` (the clone persists in your Cloud Shell home directory).
+> Note: If your Cloud Shell session timed out between steps, just re-run `gh auth login` and `cd ProjectMaria` (the clone persists in your Cloud Shell home directory).
 
 ### 2.2 Edit the 5 values at the top of the setup script — *Cloud Shell*
 
@@ -278,14 +278,14 @@ Right at the top, under `# ===================== EDIT THESE ====================
 PROJECT_ID="YOUR_PROJECT_ID"        # the client's GCP project id
 REGION="us-central1"                # keep a free-tier region (us-central1/us-east1/us-west1)
 ZONE="us-central1-a"
-GITHUB_REPO="rivianpratama/Project-Maria"
+GITHUB_REPO="rivianpratama/ProjectMaria"
 MACHINE="e2-micro"                  # free-tier eligible; use e2-small if the app gets RAM-tight
 ```
 
 - **`PROJECT_ID`** — your Google Cloud **project ID**, not its display name. Find it on the console home page (top of the screen, under the project picker) or run `gcloud config get-value project`. It's lowercase with dashes, like `maria-prod-471203`. This is the one value you must get exactly right.
 - **`REGION`** — this drives where your **Artifact Registry** (the image store) lives, and the VM pulls its image from the matching `<region>-docker.pkg.dev` host. Leave it `us-central1` unless you have a reason.
 - **`ZONE`** — a specific datacenter inside that region, and the value that actually determines **free-tier eligibility**. Google's always-free e2-micro only counts when it runs in `us-west1`, `us-central1`, or `us-east1`, so keep `ZONE` inside one of those regions (zone `us-central1-a` lives in region `us-central1`). The script does **not** check this for you — if you pick a free `REGION` but a `ZONE` in a different region, you can quietly lose the free tier. Easiest safe rule: keep `REGION` and `ZONE` in the same free region.
-- **`GITHUB_REPO`** — leave as `rivianpratama/Project-Maria` unless you forked it; this is the repo whose Actions secret/variables get wired.
+- **`GITHUB_REPO`** — leave as `rivianpratama/ProjectMaria` unless you forked it; this is the repo whose Actions secret/variables get wired.
 - **`MACHINE`** — the VM size. **`e2-micro` is free-tier eligible** and is the right default — the bootstrap adds a 2 GB swapfile so it holds up. Only switch to `e2-small` (~$15/mo) if you later see out-of-memory kills in the logs. You can change this later, but resizing requires a brief **stop → `set-machine-type e2-small` → start** of the VM (a short downtime, not a live resize), so you don't have to decide perfectly now.
 
 Save and exit (in `nano`: `Ctrl+O`, `Enter`, then `Ctrl+X`).
@@ -730,7 +730,7 @@ git push origin main
 
 That's it. The push triggers `.github/workflows/deploy.yml`, which builds the image, pushes it to Artifact Registry (tagged with both `latest` and the commit SHA), ships `docker-compose.yml` + `Caddyfile` to the VM over the IAP SSH tunnel, then on the VM runs `sudo docker compose pull && sudo docker compose up -d --wait --wait-timeout 120`.
 
-**What success looks like:** a green check on the **Actions** tab at `github.com/rivianpratama/Project-Maria/actions`. That final `up -d --wait --wait-timeout 120` is the key bit: it waits up to 120 seconds for the container to come up *and* pass `/health`, and if it times out the job prints the last 50 app log lines (`docker compose logs --tail=50 app`) and fails red. So a green run means the new code is genuinely live, not just "pushed." A quick confirmation from anywhere:
+**What success looks like:** a green check on the **Actions** tab at `github.com/rivianpratama/ProjectMaria/actions`. That final `up -d --wait --wait-timeout 120` is the key bit: it waits up to 120 seconds for the container to come up *and* pass `/health`, and if it times out the job prints the last 50 app log lines (`docker compose logs --tail=50 app`) and fails red. So a green run means the new code is genuinely live, not just "pushed." A quick confirmation from anywhere:
 
 ```bash
 curl https://<VM_IP>.nip.io/health
@@ -854,13 +854,13 @@ When the project ends, the goal is to leave the client fully self-sufficient and
 
 ```bash
 # Work in a FRESH clone so filter-repo will run without complaint:
-git clone https://github.com/rivianpratama/Project-Maria scrub && cd scrub
+git clone https://github.com/rivianpratama/ProjectMaria scrub && cd scrub
 
 # Purge .env from all history (install git-filter-repo first if needed):
 git filter-repo --path .env --invert-paths
 
 # filter-repo dropped the remote — add it back, then force-push the rewritten history:
-git remote add origin https://github.com/rivianpratama/Project-Maria
+git remote add origin https://github.com/rivianpratama/ProjectMaria
 git push --force origin main
 ```
 
@@ -873,7 +873,7 @@ git push --force origin main
 
 ```bash
 gh auth login
-gh repo clone <client-org>/Project-Maria && cd Project-Maria
+gh repo clone <client-org>/ProjectMaria && cd ProjectMaria
 nano deploy/gcp-setup.sh      # set their PROJECT_ID / REGION / ZONE / GITHUB_REPO / MACHINE
 bash deploy/gcp-setup.sh      # idempotent — re-wires GCP_SA_KEY + GCP_* variables
 ```
@@ -885,7 +885,7 @@ bash deploy/gcp-setup.sh      # idempotent — re-wires GCP_SA_KEY + GCP_* varia
 ```bash
 gcloud iam service-accounts keys create /tmp/gh-deployer-key.json \
   --iam-account gh-deployer@YOUR_PROJECT_ID.iam.gserviceaccount.com
-gh secret set GCP_SA_KEY --repo <client-org>/Project-Maria < /tmp/gh-deployer-key.json
+gh secret set GCP_SA_KEY --repo <client-org>/ProjectMaria < /tmp/gh-deployer-key.json
 rm -f /tmp/gh-deployer-key.json
 # then list keys and delete the old one by id:
 gcloud iam service-accounts keys list \

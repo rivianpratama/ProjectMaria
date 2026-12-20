@@ -31,7 +31,7 @@ The only other place you act is your repo on github.com (push) and a one-time ed
 ## Prerequisites
 
 - Access to the client's GCP project as **Owner**, with **billing enabled**. (Editor alone can't grant IAM roles — if you must use Editor, also get `roles/resourcemanager.projectIamAdmin`, or `gcp-setup.sh` fails at the role-binding step.)
-- The GitHub repo `rivianpratama/Project-Maria` (you have push access).
+- The GitHub repo `rivianpratama/ProjectMaria` (you have push access).
 - **Linq Blue** dashboard access + your `LINQ_API_TOKEN`.
 - API keys for `/opt/maria/.env`: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LINQ_API_TOKEN`
   (required); Supabase / Gmail-OAuth / DealMachine / OpenAI (optional, add later).
@@ -49,7 +49,7 @@ Open [Cloud Shell](https://shell.cloud.google.com), then:
 
 ```bash
 gh auth login                                   # once, so the script can set the GitHub secret/vars
-gh repo clone rivianpratama/Project-Maria && cd Project-Maria
+gh repo clone rivianpratama/ProjectMaria && cd ProjectMaria
 nano deploy/gcp-setup.sh                         # set PROJECT_ID, REGION, ZONE, GITHUB_REPO, MACHINE
 bash deploy/gcp-setup.sh
 ```
