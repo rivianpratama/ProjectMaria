@@ -75,7 +75,7 @@ gcloud compute ssh project-maria --zone us-central1-a --tunnel-through-iap \
 ```
 
 Set `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LINQ_API_TOKEN`, and `LINQ_AGENT_BOT_NUMBERS`
-(comma-separated E.164, e.g. `+14158707772`). Leave optional integrations blank for now.
+(comma-separated E.164, e.g. `+15551234567`). Leave optional integrations blank for now.
 
 ## 3. Deploy — *local machine or Cloud Shell*
 
@@ -129,8 +129,8 @@ git push origin main      # builds, ships, restarts, and health-checks automatic
 ```
 
 **Config vs secrets — what to edit where:**
-- **Non-secret config** (models, pacing, `SWEEP_*`/`EMAIL_*`, `LINQ_AGENT_BOT_NUMBERS`, feature flags) lives in **`deploy/app.env`** — edit in your IDE, commit, push. The deploy ships it to `/opt/maria/app.env` and restarts. No SSH.
-- **Secrets** (API keys, `SUPABASE_*`, OAuth client secret, `TOKEN_ENCRYPTION_KEY`) live **only** in `/opt/maria/.env` on the VM. A deploy never touches that file, so a push can't clobber your keys — edit them over SSH (Step 2) only when a key changes.
+- **Non-secret config** (models, pacing, `AUTONOME_*`/`EMAIL_*`, feature flags) lives in **`deploy/app.env`** — edit in your IDE, commit, push. The deploy ships it to `/opt/maria/app.env` and restarts. No SSH.
+- **Secrets & deployment-specific values** (API keys, `LINQ_AGENT_BOT_NUMBERS`, `SUPABASE_*`, OAuth client secret, `TOKEN_ENCRYPTION_KEY`, `DASHBOARD_PASSWORD`) live **only** in `/opt/maria/.env` on the VM. A deploy never touches that file, so a push can't clobber your keys — edit them over SSH (Step 2) only when a key changes.
 - On any overlapping key, `app.env` wins, so the committed config is authoritative.
 
 **Logs / rollback** (from Cloud Shell or local, over IAP):

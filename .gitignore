@@ -1,22 +1,26 @@
 node_modules/
 dist/
 *.log
+.DS_Store
+__pycache__/
+*.pyc
+.~lock.*
 
 # Secrets — NEVER commit. Use .env.example as the template.
 .env
 .env.*
 !.env.example
 
-# Local dev notes (contains internal ARNs, phone numbers, etc.)
+# Local dev notes & IDE / agent state
 CLAUDE.md
-
-# Codex local configuration
+.claude/
 .codex/
 
 # OpenAPI spec (get latest from https://apidocs.linqapp.com)
 linqV3api.yaml
 
 /reference
+/scratch
 
 # Deal-index extraction cache (local, regenerable)
 scripts/.index-cache.json
@@ -25,6 +29,7 @@ scripts/.index-cache.json
 scripts/mock-mailer/accounts.local.json
 scripts/mock-mailer/oauth-tokens.local.json
 scripts/mock-mailer/out/
-Invoice - Neway Nexus - Project Maria.rtf
-.~lock.Invoice - Neway Nexus - Project Maria.rtf\#
-Invoice - Neway Nexus - Project Maria.docx
+
+# Local office / report exports
+*.docx
+*.rtf

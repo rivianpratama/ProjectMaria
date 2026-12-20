@@ -41,7 +41,7 @@ You need all of these before you start.
 
 - [ ] **A Google Cloud project with billing enabled**, and your account has **Owner** on it. (Billing must be on even though the bill is tiny — Compute Engine won't create a VM otherwise.)
 - [ ] **Push access to the GitHub repo** `rivianpratama/Project-Maria`.
-- [ ] **A Linq Blue `LINQ_API_TOKEN`** (from the Linq Blue dashboard) and the bot's phone number(s) in E.164 format, e.g. `+14158707772`.
+- [ ] **A Linq Blue `LINQ_API_TOKEN`** (from the Linq Blue dashboard) and the bot's phone number(s) in E.164 format, e.g. `+15551234567`.
 - [ ] **API keys** you'll paste into the VM later. Four are **required**: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `LINQ_API_TOKEN`, and `LINQ_AGENT_BOT_NUMBERS` (comma-separated E.164). These four are exactly what the setup script's closing message tells you to fill in. Optional integrations (Supabase, Gmail OAuth, DealMachine, OpenAI) can be added later.
 
 > [!WARNING]
@@ -398,18 +398,18 @@ LINQ_API_TOKEN=...
 - **`ANTHROPIC_API_KEY`** and **`OPENROUTER_API_KEY`** power the two agents (the Convo and Ops models). Maria will not answer messages without them.
 - **`LINQ_API_TOKEN`** comes from your **Linq Blue** dashboard — it's how Maria sends iMessages back out.
 
-The fourth key, **`LINQ_AGENT_BOT_NUMBERS`**, is the bot's own phone number(s) in **E.164 format** (a `+`, country code, then the number — e.g. `+14158707772`), also from Linq Blue. This tells Maria which inbound messages are meant for her, so getting it right is what makes her respond at all.
+The fourth key, **`LINQ_AGENT_BOT_NUMBERS`**, is the bot's own phone number(s) in **E.164 format** (a `+`, country code, then the number — e.g. `+15551234567`), also from Linq Blue. This tells Maria which inbound messages are meant for her, so getting it right is what makes her respond at all.
 
 > [!IMPORTANT]
 > **This one line is different from the other three.** In the template it ships with a trailing comment:
 > ```
-> LINQ_AGENT_BOT_NUMBERS=          # REQUIRED: comma-separated E.164, e.g. +14158707772
+> LINQ_AGENT_BOT_NUMBERS=          # REQUIRED: comma-separated E.164, e.g. +15551234567
 > ```
 > Do **not** just type after the `=` — that would leave the spaces and the `# REQUIRED...` text glued to your number, and Docker Compose reads this file literally, so the value would become the number *plus* spaces *plus* the comment, which Maria will never match. **Replace the whole line** so it reads exactly:
 > ```
-> LINQ_AGENT_BOT_NUMBERS=+14158707772
+> LINQ_AGENT_BOT_NUMBERS=+15551234567
 > ```
-> with nothing after the number. If you run more than one bot number, separate them with commas and **no spaces**: `LINQ_AGENT_BOT_NUMBERS=+14158707772,+14155551234`.
+> with nothing after the number. If you run more than one bot number, separate them with commas and **no spaces**: `LINQ_AGENT_BOT_NUMBERS=+15551234567,+14155551234`.
 
 Save and exit `nano`: press **Ctrl+O** then **Enter** to write the file, then **Ctrl+X** to close. You'll land back in Cloud Shell.
 
@@ -581,7 +581,7 @@ You set this in the **Linq Blue dashboard** (not in GCP), on the webhook/integra
 > [!WARNING]
 > There is also a `POST /webhook/deepseek` route in the app. That is a **legacy persona** — do **not** point Linq at it. The live Maria agent is plain `/webhook`. (Confirmed in `src/index.ts`: `POST /webhook` is Maria/Convo→Ops; `POST /webhook/deepseek` is labeled "legacy persona".)
 
-> Note: The number you register in Linq must also appear in `LINQ_AGENT_BOT_NUMBERS` in `/opt/maria/.env` (comma-separated E.164, e.g. `+14158707772`). If it does not, Maria will ignore the inbound messages even though the webhook is firing.
+> Note: The number you register in Linq must also appear in `LINQ_AGENT_BOT_NUMBERS` in `/opt/maria/.env` (comma-separated E.164, e.g. `+15551234567`). If it does not, Maria will ignore the inbound messages even though the webhook is firing.
 
 **What success looks like:** From a *different* phone, text the Linq number. Within a few seconds you get a reply back in the thread. To watch it happen server-side, tail the app logs from **Cloud Shell** (over the IAP tunnel):
 

@@ -1,13 +1,13 @@
 import { Request } from 'express';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
-// Auth: DASHBOARD_PASSWORD (default "changeme1234"). A correct login sets a
-// stateless HMAC cookie derived from the password, so sessions survive restarts
-// and rotating the password invalidates every session at once.
+// Auth: DASHBOARD_PASSWORD. A correct login sets a stateless HMAC cookie derived from
+// the password, so sessions survive restarts and rotating the password invalidates every
+// session at once. Fails closed (dashboard locked) when DASHBOARD_PASSWORD is unset.
 
-const PASSWORD = process.env.DASHBOARD_PASSWORD || 'changeme1234';
-const SECRET = createHash('sha256').update(`maria-dashboard-v1:${PASSWORD}`).digest();
-const SESSION_TOKEN = createHmac('sha256', SECRET).update('admin-session').digest('hex');
+const PASSWORD = process.env.DASHBOARD_PASSWORD || '';
+const SECRET = PASSWORD ? createHash('sha256').update(`maria-dashboard-v1:${PASSWORD}`).digest() : null;
+const SESSION_TOKEN = SECRET ? createHmac('sha256', SECRET).update('admin-session').digest('hex') : '';
 const COOKIE = 'maria_dash';
 const COOKIE_MAX_AGE_S = 30 * 24 * 3600;
 
@@ -19,6 +19,7 @@ export function safeEqual(a: string, b: string): boolean {
 }
 
 export function checkPassword(password: string): boolean {
+  if (!PASSWORD) return false;
   return safeEqual(password, PASSWORD);
 }
 
@@ -33,6 +34,7 @@ function cookieValue(req: Request): string | null {
 }
 
 export function authed(req: Request): boolean {
+  if (!SESSION_TOKEN) return false;
   const v = cookieValue(req);
   return !!v && safeEqual(v, SESSION_TOKEN);
 }

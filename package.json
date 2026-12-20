@@ -1,26 +1,24 @@
 {
-  "name": "linq-blue-agent-example",
+  "name": "project-maria",
   "version": "1.0.0",
-  "description": "Example AI agent built on Linq Messaging API - showcases Claude AI integration with iMessage, web search, image generation, and more",
+  "description": "Multi-agent iMessage real-estate operations assistant built on the Linq Blue Messaging API",
   "main": "dist/index.js",
-  "author": "Linq Technologies Incorporated",
+  "author": "Rivian Pratama",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/linq-team/ai-agent-example.git"
+    "url": "https://github.com/rivianpratama/Project-Maria.git"
   },
   "keywords": [
-    "linq",
-    "linq-blue",
+    "project-maria",
+    "real-estate",
+    "multi-agent",
+    "ai-agent",
     "imessage",
-    "claude",
+    "linq-blue",
     "anthropic",
-    "ai",
-    "chatbot",
-    "sms",
-    "messaging",
-    "api",
-    "example",
+    "openrouter",
+    "supabase",
     "typescript"
   ],
   "scripts": {
